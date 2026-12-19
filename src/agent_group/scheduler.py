@@ -108,6 +108,7 @@ class GroupScheduler:
         self._compact_tasks: dict[str, asyncio.Task] = {}
         self._compaction_closed = False
         self._summary_cooldown: dict[str, tuple[float, int]] = {}
+        self._summary_backoff_until: dict[str, float] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
 
     def _supports_kwarg(self, fn: Any, name: str) -> bool:
@@ -2136,6 +2137,8 @@ class GroupScheduler:
             count, chars, last_id = self.store.summary_stats(gid, group.summary_upto_msg_id)
             rotate = self._needs_rotation(session)
             if count and (count > cfg.summary_message_budget or chars > cfg.summary_char_budget or rotate):
+                if time.monotonic() < self._summary_backoff_until.get(gid, 0.0):
+                    return
                 last = self._summary_cooldown.get(gid)
                 if last and time.monotonic() - last[0] < 180 and self.store.summary_stats(gid, last[1])[0] < 10:
                     return
@@ -2146,9 +2149,23 @@ class GroupScheduler:
                 ]
                 if not candidates:
                     return
-                worker = min(candidates, key=lambda m: (m.harness != "openai_compat", m.id != mid))
+                admin_id = getattr(group, "admin_member_id", None)
+                worker = min(
+                    candidates,
+                    key=lambda m: (
+                        bool(admin_id and m.id == admin_id),
+                        m.harness != "openai_compat",
+                        m.id != mid,
+                    ),
+                )
                 self._summary_cooldown[gid] = (time.monotonic(), last_id)
-                await self.summarize_group(gid, worker.id, automatic=True)
+                try:
+                    await self.summarize_group(gid, worker.id, automatic=True)
+                except BaseException:
+                    # Unconditional 5m backoff on failure or CancelledError so bursts cannot spin-restart.
+                    self._summary_backoff_until[gid] = time.monotonic() + 300.0
+                    raise
+                self._summary_backoff_until.pop(gid, None)
                 group = self.store.get_group(gid)
             if not rotate or not group or not group.summary.strip():
                 return
@@ -2262,8 +2279,15 @@ class GroupScheduler:
                         await self.bus.publish("run_updated", started.model_dump(), group_id=group_id)
                     await self._mark_member_run_running(group_id, chosen.id, run.id)
 
-                    on_stream, emit_forced = self._make_stream_emitter(run.id, group_id, chosen.id)
-                    await emit_forced("启动中…", draft_text="")
+                    async def _silent_emit(*_args: Any, **_kwargs: Any) -> None:
+                        return None
+
+                    if automatic:
+                        # Background auto-compaction must not stream ephemeral drafts into chat bubbles.
+                        on_stream, emit_forced = None, _silent_emit
+                    else:
+                        on_stream, emit_forced = self._make_stream_emitter(run.id, group_id, chosen.id)
+                        await emit_forced("启动中…", draft_text="")
 
                     def _on_pid(pid: int) -> None:
                         self.store.update_run(run.id, pid=pid)
@@ -2303,17 +2327,33 @@ class GroupScheduler:
                         if not res.text.strip():
                             res = RunResult(ok=False, error_summary="纪要为空，保留原摘要")
                             break
-                        if messages:
-                            upto = messages[-1].id
-                        messages = next(batches, None)
-                        if messages is None:
+                        next_messages = next(batches, None)
+                        batch_last_id = messages[-1].id if messages else expected
+                        # Commit after each completed message boundary (never half of a split >18k message)
+                        # so cancelling/failing a later batch does not reset progress to 0.
+                        finished_msg_boundary = (
+                            next_messages is None
+                            or (bool(next_messages) and next_messages[0].id > batch_last_id)
+                        )
+                        if finished_msg_boundary and batch_last_id > expected:
+                            if not self.store.save_summary_cas(group_id, expected, previous, batch_last_id, res.text):
+                                res = RunResult(ok=False, error_summary="摘要已被其他任务更新，丢弃过期结果")
+                                break
+                            expected = batch_last_id
+                            previous = res.text
+                            upto = batch_last_id
+                            if automatic:
+                                fresh = self.store.get_group(group_id)
+                                if fresh:
+                                    await self.bus.publish("group_updated", fresh.model_dump(), group_id=group_id)
+                        if next_messages is None:
                             break
+                        # Yield the member lock after committing progress if a normal run queued behind us.
+                        if automatic and finished_msg_boundary and len(self._member_runs.get((group_id, chosen.id), {})) > 1:
+                            break
+                        messages = next_messages
                         prompt = build_summary_prompt(group=current_group, messages=messages, prev_summary=res.text)
                         self.store.update_run(run.id, prompt_text=prompt)
-                    # Commit only after all fragments succeeded. Late arrivals stay outside this snapshot.
-                    if res.ok and not res.cancelled and upto > expected:
-                        if not self.store.save_summary_cas(group_id, expected, previous, upto, res.text):
-                            res = RunResult(ok=False, error_summary="摘要已被其他任务更新，丢弃过期结果")
                     if res.cancelled:
                         stream_closed = True
                         await emit_forced("已取消", draft_text="", done=True, trace=res.trace or None)
