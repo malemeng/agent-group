@@ -130,7 +130,7 @@ def create_app(
             await scheduler.close_compactions()
             store.close()
 
-    app = FastAPI(title="agent-group", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="agent-group", version="0.3.1", lifespan=lifespan)
     app.state.settings = cfg
     app.state.store = store
     app.state.bus = bus
@@ -204,7 +204,7 @@ def create_app(
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "version": "0.3.0"}
+        return {"ok": True, "version": "0.3.1"}
 
     @app.get("/api/health/adapters")
     async def adapters_health():

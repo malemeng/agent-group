@@ -10,13 +10,13 @@
 
 ### 方式 A：免 Python 独立便携包（推荐普通使用）
 
-1. 前往仓库 GitHub Releases 下载 **`agent-group-v0.3.0-win64.zip`** 并解压到任意目录。
+1. 前往仓库 GitHub Releases 下载 **`agent-group-v0.3.1-win64.zip`** 并解压到任意目录。
 2. 双击 **`AgentQQGroup.exe`** 即可静默启动后台服务、托盘图标与独立聊天窗口（无需安装 Python）。
 3. 命令行 / Qoder CN MCP 入口为同目录 **`agent-group.exe`**（`probe` / `serve` / `mcp`）；右键托盘“复制 Qoder MCP 配置”会自动填入其路径与当前端口。
 
 ### 方式 B：便携源码包或 Git Clone（自动创建 `.venv`）
 
-1. 下载 **`agent-group-v0.3.0-source.zip`** 或 `git clone` 本仓库（需本机已安装 **Python 3.11+**）。
+1. 下载 **`agent-group-v0.3.1-source.zip`** 或 `git clone` 本仓库（需本机已安装 **Python 3.11+**）。
 2. 直接双击根目录 **`启动 Agent QQ 群.cmd`**：若不存在 `.venv`，会自动创建虚拟环境并按 `requirements.txt` 安装依赖，然后拉起托盘与窗口。
 3. 也可手动创建虚拟环境：
 
