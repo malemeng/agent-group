@@ -1,0 +1,978 @@
+"""FastAPI REST + SSE server powering the QQ NT Web UI and MCP bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import mimetypes
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from .adapters.models_catalog import get_full_model_catalog
+from .bus import EventBus
+from .config import AppSettings, load_default_members
+from .exporter import export_html, export_json, export_markdown
+from .files import FilePipeline, detect_local_paths_in_text
+from .models import (
+    GoalControl,
+    GoalCreate,
+    GroupAdminUpdate,
+    GroupCreate,
+    GroupMemberOverrideUpdate,
+    GroupUpdate,
+    Member,
+    MemberCloneRequest,
+    MemberCreate,
+    MemberUpdate,
+    MessageCreate,
+    MessageUpdate,
+    OwnerProfileUpdate,
+)
+from .router import parse_mentions
+from .scheduler import GroupScheduler
+from .store import DuplicateMemberError, GroupStore
+
+
+_BUILTIN_AVATAR_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+_MAX_AVATAR_BYTES = 5 * 1024 * 1024
+
+
+def _process_avatar_png(raw: bytes, dest_path: Path) -> None:
+    """EXIF-transpose, center-crop square, resize to 512x512 PNG."""
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode in ("RGBA", "LA", "P"):
+                img = img.convert("RGBA")
+            else:
+                img = img.convert("RGB")
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                raise ValueError("图片尺寸无效")
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            cropped = img.crop((left, top, left + side, top + side))
+            resized = cropped.resize((512, 512), Image.Resampling.LANCZOS)
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            resized.save(dest_path, format="PNG", optimize=True)
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("无法解析图片文件，请上传 PNG / JPG / WebP 图片") from exc
+
+
+def create_app(
+    settings: AppSettings | None = None,
+    *,
+    adapters: dict[str, Any] | None = None,
+) -> FastAPI:
+    cfg = settings or AppSettings()
+    cfg.ensure_dirs()
+    store = GroupStore(cfg.db_path)
+    store.seed_members(load_default_members(cfg.config_path))
+    store.ensure_default_group()
+    bus = EventBus()
+    file_pipe = FilePipeline(cfg)
+    scheduler = GroupScheduler(cfg, store, bus, adapters=adapters)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # Non-blocking initial adapter probe
+        asyncio.create_task(scheduler.probe_all())
+        yield
+        store.close()
+
+    app = FastAPI(title="agent-group", version="0.2.0", lifespan=lifespan)
+    app.state.settings = cfg
+    app.state.store = store
+    app.state.bus = bus
+    app.state.files = file_pipe
+    app.state.scheduler = scheduler
+
+    custom_avatars_dir = cfg.data_dir / "avatars"
+    custom_avatars_dir.mkdir(parents=True, exist_ok=True)
+
+    def _safe_avatar_path(filename: str) -> Path | None:
+        if not filename or "/" in filename or "\\" in filename or ".." in filename or filename.startswith("."):
+            return None
+        if Path(filename).name != filename:
+            return None
+        try:
+            root = custom_avatars_dir.resolve()
+            candidate = (custom_avatars_dir / filename).resolve()
+            if candidate == root or not candidate.is_relative_to(root):
+                return None
+            return candidate
+        except (OSError, ValueError):
+            return None
+
+    async def _save_avatar_upload(file: UploadFile, dest_path: Path) -> None:
+        max_bytes = min(cfg.max_upload_bytes, _MAX_AVATAR_BYTES)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await file.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                await file.close()
+                raise HTTPException(413, f"头像文件过大，超过上限 {max_bytes} bytes")
+            chunks.append(chunk)
+        await file.close()
+        raw = b"".join(chunks)
+        if not raw:
+            raise HTTPException(400, "上传的文件为空")
+        try:
+            await asyncio.to_thread(_process_avatar_png, raw, dest_path)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    # ── Owner Profile ────────────────────────────────────────────────────────
+
+    @app.get("/api/owner")
+    async def get_owner():
+        return store.get_owner_profile().model_dump()
+
+    @app.patch("/api/owner")
+    async def update_owner(patch: OwnerProfileUpdate):
+        updated = store.update_owner_profile(patch)
+        await bus.publish("owner_updated", updated.model_dump())
+        return updated.model_dump()
+
+    @app.post("/api/owner/avatar")
+    async def upload_owner_avatar(file: UploadFile = File(...)):
+        dest_path = _safe_avatar_path("user.png")
+        if dest_path is None:
+            raise HTTPException(400, "头像路径无效")
+        await _save_avatar_upload(file, dest_path)
+        ts = int(time.time() * 1000)
+        avatar_url = f"/api/avatars/user.png?v={ts}"
+        updated = store.update_owner_profile(OwnerProfileUpdate(avatar_url=avatar_url))
+        await bus.publish("owner_updated", updated.model_dump())
+        return updated.model_dump()
+
+    # ── Health & Models ──────────────────────────────────────────────────────
+
+    @app.get("/api/health")
+    async def health():
+        return {"ok": True, "version": "0.2.0"}
+
+    @app.get("/api/health/adapters")
+    async def adapters_health():
+        items = await scheduler.probe_all()
+        return [i.model_dump() for i in items]
+
+    @app.get("/api/models/catalog")
+    async def models_catalog():
+        cat = await asyncio.to_thread(get_full_model_catalog)
+        return {k: [m.model_dump() for m in v] for k, v in cat.items()}
+
+    # ── Groups ───────────────────────────────────────────────────────────────
+
+    @app.get("/api/groups")
+    async def list_groups():
+        groups = store.list_groups()
+        out = []
+        for g in groups:
+            msgs = store.list_messages(g.id, limit=1)
+            last_msg = msgs[-1].model_dump() if msgs else None
+            members = scheduler.enrich_member_views(g.id, store.list_group_members(g.id))
+            out.append(
+                {
+                    **g.model_dump(),
+                    "last_message": last_msg,
+                    "member_count": len(members),
+                    "active_count": sum(1 for m in members if m.runtime_status in ("running", "queued")),
+                    "unread_total": 0,
+                }
+            )
+        return out
+
+    @app.post("/api/groups")
+    async def create_group(payload: GroupCreate):
+        group = store.create_group(payload)
+        await bus.publish("group_created", group.model_dump())
+        return group.model_dump()
+
+    @app.get("/api/groups/{group_id}")
+    async def get_group(group_id: str):
+        g = store.get_group(group_id)
+        if not g:
+            raise HTTPException(404, "群聊不存在")
+        return g.model_dump()
+
+    @app.patch("/api/groups/{group_id}")
+    async def update_group(group_id: str, patch: GroupUpdate):
+        g = store.update_group(group_id, patch)
+        if not g:
+            raise HTTPException(404, "群聊不存在")
+        await bus.publish("group_updated", g.model_dump(), group_id=group_id)
+        return g.model_dump()
+
+    @app.delete("/api/groups/{group_id}")
+    async def delete_group(group_id: str):
+        ok = store.delete_group(group_id)
+        if not ok:
+            raise HTTPException(404, "群聊不存在")
+        scheduler.cleanup_group(group_id)
+        grp_avatar_path = _safe_avatar_path(f"grp-{group_id}.png")
+        if grp_avatar_path and grp_avatar_path.is_file():
+            try:
+                grp_avatar_path.unlink()
+            except OSError:
+                pass
+        return {"ok": True}
+
+    @app.post("/api/groups/{group_id}/avatar")
+    async def upload_group_avatar(group_id: str, file: UploadFile = File(...)):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        dest_path = _safe_avatar_path(f"grp-{group_id}.png")
+        if dest_path is None:
+            raise HTTPException(400, "群 ID 无效")
+        await _save_avatar_upload(file, dest_path)
+        ts = int(time.time() * 1000)
+        avatar_url = f"/api/avatars/grp-{group_id}.png?v={ts}"
+        updated = store.update_group(group_id, GroupUpdate(avatar_url=avatar_url))
+        if not updated:
+            raise HTTPException(404, "群聊不存在")
+        await bus.publish("group_updated", updated.model_dump(), group_id=group_id)
+        return updated.model_dump()
+
+    @app.post("/api/groups/{group_id}/admin")
+    async def set_group_admin(group_id: str, body: GroupAdminUpdate):
+        group = store.get_group(group_id)
+        if not group:
+            raise HTTPException(404, "群聊不存在")
+        fields = body.model_dump(exclude_unset=True)
+        new_mode = fields.get("admin_mode") if fields.get("admin_mode") is not None else group.admin_mode
+        mode_label = "全程主动主持" if new_mode == "proactive" else "轻度主持"
+        notice_text: str | None = None
+
+        if "member_id" in fields:
+            raw_mid = fields["member_id"]
+            mid = raw_mid.strip() if isinstance(raw_mid, str) else None
+            if not mid:
+                updated = store.update_group(
+                    group_id,
+                    GroupUpdate(admin_member_id=None, admin_mode=new_mode),
+                )
+                notice_text = "已卸任群管理员"
+            else:
+                view = store.get_member_view(group_id, mid)
+                if not view:
+                    raise HTTPException(404, "该成员不在当前群聊中")
+                updated = store.update_group(
+                    group_id,
+                    GroupUpdate(admin_member_id=mid, admin_mode=new_mode),
+                )
+                notice_text = f"已任命 {view.display_name} 为群管理员（{mode_label}）"
+        else:
+            updated = store.update_group(group_id, GroupUpdate(admin_mode=new_mode))
+            if updated and updated.admin_member_id and new_mode != group.admin_mode:
+                notice_text = f"群管理员主持强度已切换为{mode_label}"
+
+        if not updated:
+            raise HTTPException(404, "群聊不存在")
+        if notice_text:
+            sys_msg = store.append_message(
+                group_id=group_id,
+                sender_id="system",
+                sender_type="system",
+                msg_type="system",
+                content=notice_text,
+                chain_id=f"adm-{uuid.uuid4().hex[:6]}",
+                hop=0,
+            )
+            await bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+        await bus.publish("group_updated", updated.model_dump(), group_id=group_id)
+        return updated.model_dump()
+
+    @app.post("/api/groups/{group_id}/admin/nudge")
+    async def nudge_group_admin(group_id: str):
+        group = store.get_group(group_id)
+        if not group:
+            raise HTTPException(404, "群聊不存在")
+        if not group.admin_member_id:
+            raise HTTPException(400, "当前群尚未任命群管理员")
+        admin_view = store.get_member_view(group_id, group.admin_member_id)
+        if not admin_view or not admin_view.effective_enabled or admin_view.adapter_type != "cli_worker":
+            raise HTTPException(400, "当前群管理员不可用或未启用")
+        run = await scheduler.trigger_admin_nudge(group_id)
+        if run is None:
+            raise HTTPException(400, "暂无可推进的群聊消息")
+        return {"ok": True, "run": run.model_dump()}
+
+    @app.post("/api/groups/{group_id}/goal")
+    async def start_group_goal(group_id: str, body: GoalCreate):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        try:
+            res = await scheduler.start_goal(
+                group_id,
+                body.goal,
+                max_rounds=body.max_rounds,
+                admin_member_id=body.admin_member_id,
+            )
+            return res["group"]
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/groups/{group_id}/goal/control")
+    async def control_group_goal(group_id: str, body: GoalControl):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        try:
+            res = await scheduler.control_goal(
+                group_id,
+                body.action,
+                add_rounds=body.add_rounds,
+            )
+            return res["group"]
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/groups/{group_id}/continue-relay")
+    async def continue_relay(group_id: str, add_hops: int = Query(default=6, ge=1, le=20)):
+        g, paused_msg_id = store.consume_relay_pause(group_id, add_hops)
+        if not g:
+            raise HTTPException(404, "群聊不存在")
+        if paused_msg_id is None:
+            # Fallback for older DBs / pauses written before paused_trigger_msg_id existed
+            for m in reversed(store.list_messages(group_id, limit=30)):
+                if m.msg_type == "system" and m.metadata.get("reason") == "hop_limit":
+                    raw_tid = m.metadata.get("trigger_msg_id")
+                    if isinstance(raw_tid, int):
+                        paused_msg_id = raw_tid
+                    break
+        sys_msg = store.append_message(
+            group_id=group_id,
+            sender_id="system",
+            sender_type="system",
+            msg_type="system",
+            content=f"已延长自动接力上限（+{add_hops} 轮），当前上限 {g.max_relay_hops + g.relay_hop_offset} 轮。",
+            chain_id=f"resume-{uuid.uuid4().hex[:8]}",
+            hop=0,
+        )
+        await bus.publish("group_updated", g.model_dump(), group_id=group_id)
+        await bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+        dispatched_runs = []
+        if paused_msg_id is not None:
+            trigger_msg = store.get_message(paused_msg_id)
+            if trigger_msg and not trigger_msg.deleted:
+                dispatched_runs = await scheduler.handle_new_message(trigger_msg)
+        return {
+            "group": g.model_dump(),
+            "message": sys_msg.model_dump(),
+            "dispatched_runs": [r.model_dump() for r in dispatched_runs],
+        }
+
+    # ── Members & Models ─────────────────────────────────────────────────────
+
+    @app.get("/api/members")
+    async def list_all_members():
+        return [m.model_dump() for m in store.list_members()]
+
+    @app.post("/api/members")
+    async def create_global_member(payload: MemberCreate):
+        try:
+            m = store.create_member(payload)
+        except DuplicateMemberError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        await bus.publish("member_updated", m.model_dump())
+        return m.model_dump()
+
+    @app.post("/api/members/{member_id}/clone")
+    async def clone_global_member(member_id: str, req: MemberCloneRequest):
+        try:
+            m = store.clone_member(member_id, req)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except DuplicateMemberError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        await bus.publish("member_updated", m.model_dump())
+        return m.model_dump()
+
+    @app.delete("/api/members/{member_id}")
+    async def delete_global_member(member_id: str):
+        affected_groups = store.list_group_ids_with_admin(member_id)
+        ok = store.delete_member(member_id)
+        if not ok:
+            raise HTTPException(404, "成员不存在")
+        avatar_path = _safe_avatar_path(f"{member_id}.png")
+        if avatar_path and avatar_path.is_file():
+            try:
+                avatar_path.unlink()
+            except OSError:
+                pass
+        for gid in affected_groups:
+            g = store.get_group(gid)
+            if g:
+                await bus.publish("group_updated", g.model_dump(), group_id=gid)
+        await bus.publish("member_updated", {"id": member_id, "deleted": True})
+        return {"ok": True}
+
+    @app.post("/api/members/{member_id}/avatar")
+    async def upload_member_avatar(member_id: str, file: UploadFile = File(...)):
+        if not store.get_member(member_id):
+            raise HTTPException(404, "成员不存在")
+        dest_path = _safe_avatar_path(f"{member_id}.png")
+        if dest_path is None:
+            raise HTTPException(400, "成员 ID 无效")
+        await _save_avatar_upload(file, dest_path)
+        ts = int(time.time() * 1000)
+        avatar_url = f"/api/avatars/{member_id}.png?v={ts}"
+        updated = store.update_member(member_id, MemberUpdate(avatar_url=avatar_url))
+        if not updated:
+            raise HTTPException(404, "成员不存在")
+        await bus.publish("member_updated", updated.model_dump())
+        return updated.model_dump()
+
+    @app.get("/api/avatars/{filename}")
+    async def serve_custom_avatar(filename: str):
+        target = _safe_avatar_path(filename)
+        if target is None or not target.is_file():
+            raise HTTPException(404, "头像不存在")
+        media_type = mimetypes.guess_type(target.name)[0] or "image/png"
+        return FileResponse(str(target), media_type=media_type)
+
+    @app.get("/api/avatars-builtin")
+    async def list_builtin_avatars():
+        avatars_dir = cfg.web_dir / "avatars"
+        if not avatars_dir.is_dir():
+            return []
+        items = []
+        for p in sorted(avatars_dir.iterdir(), key=lambda x: x.name.lower()):
+            if p.is_file() and p.suffix.lower() in _BUILTIN_AVATAR_EXTS:
+                items.append({"name": p.name, "url": f"/avatars/{p.name}"})
+        return items
+
+    @app.patch("/api/members/{member_id}")
+    async def update_global_member(member_id: str, patch: MemberUpdate):
+        m = store.update_member(member_id, patch)
+        if not m:
+            raise HTTPException(404, "成员不存在")
+        await bus.publish("member_updated", m.model_dump())
+        return m.model_dump()
+
+    @app.get("/api/groups/{group_id}/members")
+    async def list_group_members(group_id: str):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        views = scheduler.enrich_member_views(group_id, store.list_group_members(group_id))
+        return [v.model_dump() for v in views]
+
+    @app.post("/api/groups/{group_id}/members/add")
+    async def add_member_to_group(group_id: str, body: dict[str, Any]):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        mid = str(body.get("member_id", "")).strip()
+        if not mid:
+            raise HTTPException(400, "缺少 member_id")
+        member = store.get_member(mid)
+        if not member:
+            raise HTTPException(404, "成员不存在")
+        already_in = store.get_member_view(group_id, mid) is not None
+        view = store.add_group_member(group_id, mid)
+        if not view:
+            raise HTTPException(404, "群聊或成员不存在")
+        if not already_in:
+            sys_msg = store.append_message(
+                group_id=group_id,
+                sender_id="system",
+                sender_type="system",
+                msg_type="system",
+                content=f"{member.display_name} 已加入群聊。",
+                chain_id=f"add-{uuid.uuid4().hex[:6]}",
+                hop=0,
+            )
+            await bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+        enriched = scheduler.enrich_member_views(group_id, [view])[0]
+        await bus.publish("member_updated", enriched.model_dump(), group_id=group_id)
+        return enriched.model_dump()
+
+    @app.delete("/api/groups/{group_id}/members/{member_id}")
+    async def remove_member_from_group(group_id: str, member_id: str):
+        group_before = store.get_group(group_id)
+        if not group_before:
+            raise HTTPException(404, "群聊不存在")
+        was_admin = group_before.admin_member_id == member_id
+        member = store.get_member(member_id)
+        display_name = member.display_name if member else member_id
+        ok = store.remove_group_member(group_id, member_id)
+        if not ok:
+            raise HTTPException(404, "该成员不在当前群聊中")
+        sys_msg = store.append_message(
+            group_id=group_id,
+            sender_id="system",
+            sender_type="system",
+            msg_type="system",
+            content=f"{display_name} 已退出群聊。",
+            chain_id=f"rm-{uuid.uuid4().hex[:6]}",
+            hop=0,
+        )
+        await bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+        if was_admin:
+            updated_g = store.get_group(group_id)
+            if updated_g:
+                await bus.publish("group_updated", updated_g.model_dump(), group_id=group_id)
+        await bus.publish("member_updated", {"id": member_id, "group_id": group_id, "removed": True}, group_id=group_id)
+        return {"ok": True, "group_id": group_id, "member_id": member_id}
+
+    @app.patch("/api/groups/{group_id}/members/{member_id}")
+    async def update_group_member(group_id: str, member_id: str, patch: GroupMemberOverrideUpdate):
+        view = store.update_group_member_override(group_id, member_id, patch)
+        if not view:
+            raise HTTPException(404, "群聊或成员不存在")
+        views = scheduler.enrich_member_views(group_id, [view])
+        await bus.publish("member_updated", views[0].model_dump(), group_id=group_id)
+        return views[0].model_dump()
+
+    @app.post("/api/groups/{group_id}/members/join")
+    async def join_member(group_id: str, body: dict[str, Any]):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        mid = str(body.get("member_id", "")).strip().lower()
+        if not mid:
+            raise HTTPException(400, "缺少 member_id")
+        existing = store.get_member(mid)
+        if not existing:
+            existing = store.upsert_member(
+                Member(
+                    id=mid,
+                    display_name=body.get("display_name") or mid,
+                    group_title=body.get("group_title") or "群友",
+                    adapter_type=body.get("adapter_type") or "mcp_live",
+                    harness=body.get("harness") or mid,
+                    color=body.get("color") or "#8b5cf6",
+                    avatar_text=mid[:2].upper(),
+                    avatar_url=body.get("avatar_url"),
+                    role_prompt=body.get("role_prompt") or "",
+                )
+            )
+        else:
+            store.update_member(
+                mid,
+                MemberUpdate(
+                    display_name=body.get("display_name"),
+                    group_title=body.get("group_title"),
+                    role_prompt=body.get("role_prompt"),
+                ),
+            )
+        store.ensure_group_member(group_id, mid)
+        sys_msg = store.append_message(
+            group_id=group_id,
+            sender_id="system",
+            sender_type="system",
+            msg_type="system",
+            content=f"{body.get('display_name') or existing.display_name}（MCP）已进入群聊。",
+            chain_id=f"join-{uuid.uuid4().hex[:6]}",
+            hop=0,
+        )
+        await bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+        view = store.get_member_view(group_id, mid)
+        return view.model_dump() if view else {"ok": True}
+
+    @app.get("/api/groups/{group_id}/members/{member_id}/inbox")
+    async def member_inbox(group_id: str, member_id: str, mark_read: bool = True, limit: int = 30):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        msgs = store.fetch_unread_messages(group_id, member_id, limit=limit)
+        if mark_read and msgs:
+            existing_session = store.get_worker_session(group_id, member_id)
+            member = store.get_member(member_id)
+            keep_resume = bool(
+                member
+                and member.adapter_type == "cli_worker"
+                and existing_session
+                and existing_session.native_session_id
+            )
+            store.advance_cursor(
+                group_id,
+                member_id,
+                last_seen_msg_id=max(m.id for m in msgs),
+                keep_existing_session=True,
+                context_mode=existing_session.context_mode if (keep_resume and existing_session) else "window",
+            )
+        return {
+            "group_id": group_id,
+            "member_id": member_id,
+            "messages": [m.model_dump() for m in msgs],
+            "mentioned": [m.id for m in msgs if member_id.lower() in m.mentions or "all" in m.mentions],
+        }
+
+    @app.post("/api/groups/{group_id}/members/{member_id}/reset-session")
+    async def reset_member_session(group_id: str, member_id: str):
+        store.reset_member_session(group_id, member_id)
+        sys_msg = store.append_message(
+            group_id=group_id,
+            sender_id="system",
+            sender_type="system",
+            msg_type="system",
+            content=f"已重置 {member_id} 的会话记忆，下次发言将按窗口摘要重新加载。",
+            chain_id=f"rst-{uuid.uuid4().hex[:6]}",
+            hop=0,
+        )
+        await bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+        return {"ok": True}
+
+    # ── Files & Attachments ──────────────────────────────────────────────────
+
+    @app.post("/api/groups/{group_id}/files")
+    async def upload_file(group_id: str, file: UploadFile = File(...)):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        max_bytes = cfg.max_upload_bytes
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                await file.close()
+                raise HTTPException(413, f"文件过大，超过上限 {max_bytes} bytes")
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        try:
+            att = await asyncio.to_thread(
+                file_pipe.ingest_upload,
+                group_id,
+                file.filename or "upload",
+                data,
+                file.content_type,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        store.create_attachment(att)
+        await bus.publish("file_added", att.model_dump(), group_id=group_id)
+        return att.model_dump()
+
+    @app.post("/api/groups/{group_id}/files/local-ref")
+    async def attach_local_path(group_id: str, body: dict[str, Any]):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        raw_path = str(body.get("path", "")).strip()
+        if not raw_path:
+            raise HTTPException(400, "缺少 path")
+        att = await asyncio.to_thread(file_pipe.ingest_local_ref, group_id, raw_path)
+        store.create_attachment(att)
+        await bus.publish("file_added", att.model_dump(), group_id=group_id)
+        return att.model_dump()
+
+    @app.get("/api/groups/{group_id}/files")
+    async def list_group_files(group_id: str):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        return [a.model_dump() for a in store.list_group_attachments(group_id)]
+
+    @app.get("/api/files/{att_id}/download")
+    async def download_file(att_id: str):
+        att = store.get_attachment(att_id)
+        if not att or not att.storage_path:
+            raise HTTPException(404, "原文件已不存在")
+        p = Path(att.storage_path)
+        if not p.exists() or not p.is_file():
+            raise HTTPException(404, "原文件已不存在")
+        return FileResponse(str(p), filename=att.original_name, media_type=att.mime_type)
+
+    @app.get("/api/files/{att_id}/thumb")
+    async def file_thumb(att_id: str):
+        att = store.get_attachment(att_id)
+        if not att or not att.thumb_path:
+            raise HTTPException(404, "缩略图不存在")
+        p = Path(att.thumb_path)
+        if not p.exists() or not p.is_file():
+            raise HTTPException(404, "缩略图文件缺失")
+        return FileResponse(str(p), media_type="image/jpeg")
+
+    @app.get("/api/files/{att_id}/preview")
+    async def file_preview(att_id: str):
+        att = store.get_attachment(att_id)
+        if not att:
+            raise HTTPException(404, "附件不存在")
+        return att.model_dump()
+
+    @app.post("/api/files/{att_id}/reparse")
+    async def reparse_file(att_id: str):
+        att = store.get_attachment(att_id)
+        if not att:
+            raise HTTPException(404, "附件不存在")
+        status, parser_used, extracted, meta, thumb = await asyncio.to_thread(file_pipe.reparse, att)
+        updated = store.update_attachment_parse(
+            att_id,
+            parse_status=status,
+            parser_used=parser_used,
+            extracted_text=extracted,
+            extracted_meta=meta,
+            thumb_path=thumb,
+        )
+        return updated.model_dump() if updated else {"ok": False}
+
+    @app.delete("/api/files/{att_id}")
+    async def delete_file(att_id: str):
+        att = store.get_attachment(att_id)
+        if not att:
+            raise HTTPException(404, "附件不存在")
+        file_pipe.remove_thumb_if_exists(att.thumb_path)
+        store.delete_attachment(att_id)
+        return {"ok": True}
+
+    # ── Messages & Search ────────────────────────────────────────────────────
+
+    @app.get("/api/groups/{group_id}/messages")
+    async def list_messages(group_id: str, limit: int = 200, before_id: int | None = None, after_id: int | None = None):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        msgs = store.list_messages(group_id, limit=limit, before_id=before_id, after_id=after_id)
+        return [m.model_dump() for m in msgs]
+
+    @app.post("/api/groups/{group_id}/messages")
+    async def post_message(group_id: str, payload: MessageCreate):
+        group = store.get_group(group_id)
+        if not group:
+            raise HTTPException(404, "群聊不存在")
+
+        att_ids = list(payload.attachment_ids)
+        # Ingest explicit local file paths + auto-detected existing paths in text
+        local_paths = list(payload.local_file_paths)
+        for detected in detect_local_paths_in_text(payload.content):
+            if detected not in local_paths:
+                local_paths.append(detected)
+        for lp in local_paths:
+            att = await asyncio.to_thread(file_pipe.ingest_local_ref, group_id, lp)
+            store.create_attachment(att)
+            att_ids.append(att.id)
+
+        content = payload.content.strip()
+        if not content and not att_ids:
+            raise HTTPException(400, "消息内容和附件不能同时为空")
+        if not content and att_ids:
+            content = "[发送了文件]"
+
+        mentions = parse_mentions(content)
+        chain_id = f"ch-{uuid.uuid4().hex[:8]}"
+        if payload.sender_type == "human":
+            store.reset_relay_offset(group_id)
+            if group.paused and group.goal_status != "waiting_user":
+                store.update_group(group_id, GroupUpdate(paused=False))
+                updated_g = store.get_group(group_id)
+                if updated_g:
+                    await bus.publish("group_updated", updated_g.model_dump(), group_id=group_id)
+
+        msg = store.append_message(
+            group_id=group_id,
+            sender_id=payload.sender_id,
+            sender_type=payload.sender_type,
+            msg_type=payload.msg_type,
+            content=content,
+            mentions=mentions,
+            reply_to_id=payload.reply_to_id,
+            attachment_ids=att_ids,
+            chain_id=chain_id,
+            hop=0,
+            metadata=payload.metadata,
+        )
+        await bus.publish("message", msg.model_dump(), group_id=group_id)
+        runs = await scheduler.handle_new_message(msg)
+        return {"message": msg.model_dump(), "dispatched_runs": [r.model_dump() for r in runs]}
+
+    @app.patch("/api/messages/{message_id}")
+    async def edit_message(message_id: int, patch: MessageUpdate):
+        mentions = parse_mentions(patch.content)
+        msg = store.update_message_content(message_id, patch.content, mentions=mentions)
+        if not msg:
+            raise HTTPException(404, "消息不存在")
+        await bus.publish("message_updated", msg.model_dump(), group_id=msg.group_id)
+        return msg.model_dump()
+
+    @app.delete("/api/messages/{message_id}")
+    async def recall_message(message_id: int):
+        msg = store.soft_delete_message(message_id)
+        if not msg:
+            raise HTTPException(404, "消息不存在")
+        await bus.publish("message_updated", msg.model_dump(), group_id=msg.group_id)
+        return msg.model_dump()
+
+    @app.post("/api/messages/{message_id}/pin")
+    async def pin_message(message_id: int, body: dict[str, Any]):
+        pinned = bool(body.get("pinned", True))
+        msg = store.set_message_pinned(message_id, pinned)
+        if not msg:
+            raise HTTPException(404, "消息不存在")
+        await bus.publish("message_updated", msg.model_dump(), group_id=msg.group_id)
+        return msg.model_dump()
+
+    @app.post("/api/messages/{message_id}/rerun")
+    async def rerun_message(message_id: int):
+        msg = store.get_message(message_id)
+        if not msg:
+            raise HTTPException(404, "消息不存在")
+        runs = await scheduler.handle_new_message(msg, force_relay=True)
+        return {"dispatched_runs": [r.model_dump() for r in runs]}
+
+    @app.get("/api/groups/{group_id}/search")
+    async def search_group(group_id: str, q: str = Query(default=""), limit: int = 50):
+        msgs = store.search_messages(group_id, q, limit=limit)
+        return [m.model_dump() for m in msgs]
+
+    @app.get("/api/search")
+    async def search_all(q: str = Query(default=""), limit: int = 50):
+        msgs = store.search_messages(None, q, limit=limit)
+        return [m.model_dump() for m in msgs]
+
+    # ── Runs & Summary ───────────────────────────────────────────────────────
+
+    @app.get("/api/groups/{group_id}/runs")
+    async def list_runs(group_id: str, limit: int = 80):
+        return [r.model_dump() for r in store.list_runs(group_id, limit=limit)]
+
+    @app.get("/api/runs/{run_id}")
+    async def get_run(run_id: str):
+        r = store.get_run(run_id)
+        if not r:
+            raise HTTPException(404, "Run 不存在")
+        return r.model_dump()
+
+    @app.post("/api/runs/{run_id}/retry")
+    async def retry_run(run_id: str):
+        old = store.get_run(run_id)
+        active_before = (
+            store.find_active_run(old.group_id, old.member_id, old.trigger_msg_id)
+            if old is not None and old.trigger_msg_id is not None
+            else None
+        )
+        new_run = await scheduler.retry_run(run_id)
+        if not new_run:
+            raise HTTPException(404, "无法重试该 Run")
+        data = new_run.model_dump()
+        deduped = bool(
+            (active_before is not None and new_run.id == active_before.id)
+            or (old is not None and new_run.id != old.id and new_run.retry_of_run_id != old.id and new_run.status in ("queued", "running"))
+        )
+        if deduped:
+            data["deduped"] = True
+        return data
+
+    @app.post("/api/runs/{run_id}/cancel")
+    async def cancel_run(run_id: str):
+        ok = await scheduler.cancel_run(run_id)
+        return {"ok": ok}
+
+    @app.post("/api/groups/{group_id}/roundtable")
+    async def start_roundtable(group_id: str, body: dict[str, Any] | None = None):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        payload = body or {}
+        topic = payload.get("topic")
+        if topic is not None and not isinstance(topic, str):
+            raise HTTPException(400, "topic 必须是字符串")
+        member_ids = payload.get("member_ids")
+        if member_ids is not None:
+            if not isinstance(member_ids, list) or not all(isinstance(x, str) for x in member_ids):
+                raise HTTPException(400, "member_ids 必须是字符串列表")
+        raw_rounds = payload.get("rounds", 1)
+        try:
+            rounds_int = int(raw_rounds) if raw_rounds is not None else 1
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "rounds 必须是整数") from exc
+        rounds_clamped = max(1, min(3, rounds_int))
+        try:
+            return await scheduler.start_roundtable(
+                group_id,
+                topic=topic,
+                member_ids=member_ids,
+                rounds=rounds_clamped,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/groups/{group_id}/summarize")
+    async def summarize_group(group_id: str, body: dict[str, Any] | None = None):
+        member_id = (body or {}).get("member_id")
+        try:
+            msg = await scheduler.summarize_group(group_id, member_id=member_id)
+            return msg.model_dump()
+        except Exception as exc:
+            raise HTTPException(500, str(exc)) from exc
+
+    # ── Export / Import ──────────────────────────────────────────────────────
+
+    @app.get("/api/groups/{group_id}/export")
+    async def export_group(group_id: str, format: str = Query(default="md", pattern="^(md|json|html)$")):
+        bundle = store.export_group_bundle(group_id)
+        if not bundle:
+            raise HTTPException(404, "群聊不存在")
+        safe_name = bundle["group"]["id"]
+        if format == "json":
+            return PlainTextResponse(
+                export_json(bundle),
+                media_type="application/json; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{safe_name}.json"'},
+            )
+        if format == "html":
+            return HTMLResponse(
+                export_html(bundle),
+                headers={"Content-Disposition": f'attachment; filename="{safe_name}.html"'},
+            )
+        return PlainTextResponse(
+            export_markdown(bundle),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}.md"'},
+        )
+
+    @app.post("/api/groups/import")
+    async def import_group(body: dict[str, Any]):
+        if not isinstance(body, dict) or "group" not in body:
+            raise HTTPException(400, "无效的群备份 JSON 格式（缺少 group 字段）")
+        group = store.import_group_bundle(body)
+        await bus.publish("group_created", group.model_dump())
+        return group.model_dump()
+
+    # ── SSE Stream ───────────────────────────────────────────────────────────
+
+    @app.get("/api/events")
+    async def sse_events(request: Request, group_id: str | None = None):
+        async def gen():
+            yield "event: connected\ndata: {}\n\n"
+            async for evt in bus.subscribe(group_id=group_id):
+                if await request.is_disconnected():
+                    break
+                yield evt.to_sse()
+
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ── Static Web UI & AI-tan Avatars ───────────────────────────────────────
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon():
+        icon_path = cfg.web_dir / "avatars" / "app_icon.ico"
+        if not icon_path.is_file():
+            raise HTTPException(404, "图标不存在")
+        return FileResponse(str(icon_path), media_type="image/x-icon")
+
+    if cfg.web_dir.is_dir():
+        avatars_dir = cfg.web_dir / "avatars"
+        avatars_dir.mkdir(parents=True, exist_ok=True)
+        app.mount("/avatars", StaticFiles(directory=str(avatars_dir)), name="avatars")
+        app.mount("/", StaticFiles(directory=str(cfg.web_dir), html=True), name="web")
+
+    return app

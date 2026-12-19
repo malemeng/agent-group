@@ -1,0 +1,3467 @@
+/* Agent QQ 群前端（零构建原生 JS，SSE 实时推送） */
+(() => {
+  const state = {
+    groups: [],
+    currentGroupId: null,
+    currentGroup: null,
+    members: [],
+    allMembers: [],
+    owner: { display_name: "群主", avatar_text: "主", color: "#0099ff", avatar_url: null },
+    builtinAvatars: [],
+    builtinAvatarsLoaded: false,
+    modalCleanup: null,
+    messages: [],
+    files: [],
+    runs: [],
+    modelCatalog: {},
+    pendingAttachments: [], // {id, original_name, source_type}
+    replyTo: null,
+    pinnedList: [],
+    pinnedIndex: 0,
+    sse: null,
+    contextMsg: null,
+    drafts: new Map(), // run_id -> { run_id, group_id, member_id, phase, draft_text, trace, startedAt, cancelling }
+    openDraftTraces: new Set(), // run_id toggled open in live draft trace panel
+    openMsgTraces: new Set(), // msg_id toggled open in historical trace accordion
+    draftTimerInterval: null,
+    retryingRuns: new Map(), // run_id -> "pending" | "done"
+    memberUpdatedTimer: null,
+    unmentionedHintData: null, // { groupId, messageId, content }
+    unmentionedHintTimer: null,
+  };
+
+  const EMOJIS = ["😄","😂","🤔","👍","👏","🎉","🔥","💡","✅","⚠️","❌","🐛","🚀","🍚","🐋","🐉","🐱","🌸","✨","👀","🥲","🫡","💪","📌","📎","🧠"];
+  const ROUNDTABLE_DEFAULT_ORDER = ["agy", "dsh", "codex"];
+  const HARNESS_OPTIONS = [
+    { id: "agy", label: "agy (Antigravity)" },
+    { id: "dsh", label: "dsh (DeepSeek Harness)" },
+    { id: "codex", label: "codex (Codex CLI)" },
+    { id: "qoder_cli", label: "qoder_cli (Qoder CLI)" },
+    { id: "openai_compat", label: "openai_compat (OpenAI 兼容 API)" },
+    { id: "mcp_live", label: "mcp_live (MCP 活会话)" },
+  ];
+  const AVATAR_COLORS = ["#0099ff", "#5b8cff", "#00b42a", "#f53f3f", "#ff7d00", "#8b5cf6", "#ec4899", "#0ea5e9", "#14b8a6", "#64748b"];
+  const MEMBER_ID_RE = /^[a-z0-9_-]{1,32}$/;
+  const RP_LABELS = { off: "严肃工程", light: "轻度 RP", rich: "丰富 RP" };
+  const ADMIN_MODE_LABELS = { proactive: "全程主动主持", light: "轻度主持" };
+  const GOAL_STATUS_META = {
+    running: { label: "推进中", cls: "running" },
+    waiting_user: { label: "等群主拍板", cls: "waiting_user" },
+    paused: { label: "已暂停", cls: "paused" },
+    done: { label: "已完成", cls: "done" },
+    idle: { label: "空闲", cls: "idle" },
+  };
+  const STATUS_LABELS = { idle: "在线", queued: "排队中", running: "正在输入…", error: "出错", unavailable: "MCP/未装" };
+  const ACCESS_MODES = {
+    readonly: {
+      icon: "🛡",
+      label: "只读排查",
+      cls: "readonly",
+      wsPrefix: "📁 只读工作区",
+      title: "只读排查：禁止写入与危险参数（默认）",
+    },
+    workspace_write: {
+      icon: "✏️",
+      label: "工作区读写",
+      cls: "workspace_write",
+      wsPrefix: "📁 读写工作区",
+      title: "工作区读写：允许在绑定工作区内编辑文件",
+    },
+    full_access: {
+      icon: "⚡",
+      label: "完全权限",
+      cls: "full_access",
+      wsPrefix: "📁 完全权限工作区",
+      title: "完全权限 (danger-full-access)：允许直接执行命令与写入并跳过审批",
+    },
+  };
+  const TRIGGER_MODES = {
+    smart: {
+      label: "智能接话",
+      cls: "smart",
+      title: "智能接话：无 @ 时自动路由给上一位发言或最相关成员",
+    },
+    mention: {
+      label: "严格 @",
+      cls: "mention",
+      title: "严格 @：只有被 @ 的成员才会回复",
+    },
+    all: {
+      label: "全员",
+      cls: "all",
+      title: "全员回复：人类消息默认触发全部启用成员",
+    },
+  };
+  const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "timeout", "cancelled"]);
+  const TERMINAL_STREAM_PHASES = new Set(["完成", "done", "succeeded", "cancelled", "canceled", "failed", "timeout", "error"]);
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: opts.body instanceof FormData ? undefined : { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try { const j = await res.json(); detail = j.detail || JSON.stringify(j); } catch {}
+      throw new Error(detail);
+    }
+    return res.headers.get("content-type")?.includes("application/json") ? res.json() : res.text();
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (isNaN(d)) return "";
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function fmtSize(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  function fmtElapsed(ms) {
+    const sec = Math.max(0, Math.floor((ms || 0) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = String(sec % 60).padStart(2, "0");
+    return `${m}m${s}s`;
+  }
+
+  function fmtInt(n) {
+    if (n == null || n === "" || isNaN(Number(n))) return "-";
+    return Math.round(Number(n)).toLocaleString("en-US");
+  }
+
+  function computeCacheStats(inputTokens, cacheReadTokens, explicitRate = null) {
+    if (cacheReadTokens == null || cacheReadTokens === "" || isNaN(Number(cacheReadTokens))) return null;
+    const read = Math.max(0, Math.round(Number(cacheReadTokens)));
+    const inp = (inputTokens != null && inputTokens !== "" && !isNaN(Number(inputTokens))) ? Math.max(0, Number(inputTokens)) : null;
+    let pct = null;
+    if (explicitRate != null && explicitRate !== "" && !isNaN(Number(explicitRate))) {
+      const r = Number(explicitRate);
+      pct = Math.max(0, Math.min(100, Math.round(r <= 1 && r > 0 ? r * 100 : r === 0 ? 0 : r)));
+    } else if (inp != null && inp > 0) {
+      const denom = inp >= read ? inp : (inp + read);
+      pct = Math.max(0, Math.min(100, Math.round((read / denom) * 100)));
+    }
+    const countStr = fmtInt(read);
+    const text = pct != null ? `${countStr} (${pct}%)` : countStr;
+    const shortChip = read > 0 ? (pct != null ? `💾 ${pct}%` : `💾 ${countStr}`) : "";
+    const title = pct != null
+      ? `缓存读取 Token: ${countStr}${inp != null ? ` / 输入: ${fmtInt(inp)}` : ""}（命中率 ${pct}%）`
+      : `缓存读取 Token: ${countStr}`;
+    return { read, pct, countStr, text, shortChip, title };
+  }
+
+  function adapterTypeForHarness(harness) {
+    return harness === "mcp_live" ? "mcp_live" : "cli_worker";
+  }
+
+  function isChatNearBottom() {
+    const body = $("chatBody");
+    if (!body) return true;
+    return body.scrollHeight - body.scrollTop - body.clientHeight < 140;
+  }
+
+  function scrollChatBottom() {
+    const body = $("chatBody");
+    if (body) body.scrollTop = body.scrollHeight;
+  }
+
+  function hasAnyMention(text) {
+    const known = new Set(["all", ...state.members.map((m) => String(m.id || "").toLowerCase())]);
+    const re = /(^|[\s(（])@([A-Za-z0-9_-]+)/g;
+    let m;
+    while ((m = re.exec(text || "")) !== null) {
+      if (known.has(m[2].toLowerCase())) return true;
+    }
+    return false;
+  }
+
+  function insertMentionAtCursor(id) {
+    const ta = $("composerInput");
+    const token = `@${id} `;
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? ta.value.length;
+    const before = ta.value.slice(0, start);
+    const after = ta.value.slice(end);
+    const needsLeadingSpace = before.length > 0 && !/[\s(（]$/.test(before);
+    const insert = (needsLeadingSpace ? " " : "") + token;
+    ta.value = before + insert + after;
+    const nextPos = before.length + insert.length;
+    ta.focus();
+    try { ta.setSelectionRange(nextPos, nextPos); } catch {}
+  }
+
+  function getRetryButtonState(runId, defaultLabel = "重试") {
+    const s = state.retryingRuns.get(runId);
+    if (s === "pending") return { disabled: true, label: "重试中…" };
+    if (s === "done") return { disabled: true, label: "已重试" };
+    return { disabled: false, label: defaultLabel };
+  }
+
+  function syncRetryButtons(runId) {
+    document.querySelectorAll(`[data-retry="${CSS.escape(runId)}"], [data-retry-run="${CSS.escape(runId)}"]`).forEach((btn) => {
+      const st = getRetryButtonState(runId, "重试");
+      btn.disabled = st.disabled;
+      btn.textContent = st.label;
+    });
+    const modalBtn = $("rmRetry");
+    if (modalBtn && modalBtn.dataset.runId === runId) {
+      const st = getRetryButtonState(runId, "重新执行");
+      modalBtn.disabled = st.disabled;
+      modalBtn.textContent = st.label;
+    }
+  }
+
+  async function triggerRetry(runId) {
+    if (!runId || state.retryingRuns.has(runId)) return;
+    state.retryingRuns.set(runId, "pending");
+    syncRetryButtons(runId);
+    try {
+      await api(`/api/runs/${runId}/retry`, { method: "POST" });
+      state.retryingRuns.set(runId, "done");
+      syncRetryButtons(runId);
+      setTimeout(() => {
+        if (state.retryingRuns.get(runId) === "done") {
+          state.retryingRuns.delete(runId);
+          syncRetryButtons(runId);
+        }
+      }, 4000);
+      if ($("view-runs").classList.contains("active")) loadRuns();
+      return true;
+    } catch (err) {
+      state.retryingRuns.delete(runId);
+      syncRetryButtons(runId);
+      alert("重试失败：" + err.message);
+      return false;
+    }
+  }
+
+  function memberById(id) {
+    return state.members.find((m) => m.id === id);
+  }
+
+  function renderAvatar(member, sizeCls = "") {
+    if (!member) return `<div class="avatar ${sizeCls}">?</div>`;
+    const bg = member.color || "#0099ff";
+    const fallback = member.avatar_text || member.id.slice(0, 2).toUpperCase();
+    if (member.avatar_url) {
+      return `<div class="avatar ${sizeCls}" style="background:${esc(bg)}"><img src="${esc(member.avatar_url)}" alt="${esc(fallback)}" onerror="this.parentElement.textContent=this.alt" /></div>`;
+    }
+    return `<div class="avatar ${sizeCls}" style="background:${esc(bg)}">${esc(fallback)}</div>`;
+  }
+
+  function renderOwnerAvatar(sizeCls = "") {
+    const o = state.owner || {};
+    const bg = o.color || "#0099ff";
+    const fallback = (o.avatar_text || (o.display_name || "主").slice(0, 1) || "主").slice(0, 4);
+    if (o.avatar_url) {
+      return `<div class="avatar avatar-me ${sizeCls}" style="background:${esc(bg)}"><img src="${esc(o.avatar_url)}" alt="${esc(fallback)}" onerror="this.parentElement.textContent=this.alt" /></div>`;
+    }
+    return `<div class="avatar avatar-me ${sizeCls}" style="background:${esc(bg)}">${esc(fallback)}</div>`;
+  }
+
+  function renderOwnerRail() {
+    const av = $("railOwnerAvatar");
+    const btn = $("railOwnerBtn");
+    const o = state.owner || {};
+    const name = o.display_name || "群主";
+    const bg = o.color || "#0099ff";
+    const fallback = (o.avatar_text || name.slice(0, 1) || "主").slice(0, 4);
+    if (av) {
+      av.style.background = bg;
+      if (o.avatar_url) {
+        av.innerHTML = `<img src="${esc(o.avatar_url)}" alt="${esc(fallback)}" onerror="this.parentElement.textContent=this.alt" />`;
+      } else {
+        av.textContent = fallback;
+      }
+    }
+    if (btn) btn.title = `${name}（点击编辑群主资料卡片）`;
+  }
+
+  function renderGroupAvatar(group, extraCls = "") {
+    const fallback = ((group?.name || "群").slice(0, 1) || "群");
+    if (group?.avatar_url) {
+      return `<div class="avatar-group ${extraCls}"><img src="${esc(group.avatar_url)}" alt="${esc(fallback)}" onerror="this.parentElement.textContent=this.alt" /></div>`;
+    }
+    return `<div class="avatar-group ${extraCls}">${esc(fallback)}</div>`;
+  }
+
+  function isGroupAdmin(memberId) {
+    return !!memberId && !!state.currentGroup?.admin_member_id && state.currentGroup.admin_member_id === memberId;
+  }
+
+  function renderAdminBadge(memberId) {
+    return isGroupAdmin(memberId) ? `<span class="qq-admin-badge" title="群管理员">管理</span>` : "";
+  }
+
+  function renderMarkdown(raw) {
+    let text = esc(raw || "");
+    const codeBlocks = [];
+    text = text.replace(/```([\w-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre><button class="copy-code-btn" data-copy-idx="${idx}">复制</button><code>${code}</code></pre>`);
+      return `\u0000CODE${idx}\u0000`;
+    });
+    text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    text = text.replace(/(^|[\s(（])@([A-Za-z0-9_-]+)/g, `$1<span class="mention-hl">@$2</span>`);
+    text = text.replace(/\n/g, "<br>");
+    text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeBlocks[Number(i)]);
+    return text;
+  }
+
+  function normalizeTrace(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((s) => s && typeof s === "object").map((s, idx) => ({
+      id: String(s.id ?? idx),
+      kind: String(s.kind || "status").toLowerCase(),
+      title: String(s.title ?? ""),
+      detail: String(s.detail ?? ""),
+      status: String(s.status || "done").toLowerCase(),
+      duration_ms: s.duration_ms != null && s.duration_ms !== "" && !isNaN(Number(s.duration_ms))
+        ? Number(s.duration_ms)
+        : null,
+    }));
+  }
+
+  function fmtTraceDuration(ms) {
+    if (ms == null || isNaN(ms) || ms < 0) return "";
+    if (ms < 100) return `${Math.round(ms)}ms`;
+    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+    return fmtElapsed(ms);
+  }
+
+  function getTraceIcon(kind, status) {
+    if (kind === "error" || status === "error") return "❌";
+    if (kind === "thinking") return "💭";
+    if (kind === "tool") return "⚙️";
+    return "ℹ️";
+  }
+
+  function getTraceStatusLabel(status) {
+    if (status === "running") return "执行中";
+    if (status === "error") return "失败";
+    return "完成";
+  }
+
+  function traceHasError(trace) {
+    return trace.some((s) => s.kind === "error" || s.status === "error");
+  }
+
+  function pickHeadlineTraceStep(trace) {
+    for (let i = trace.length - 1; i >= 0; i--) {
+      if (trace[i].status === "running") return trace[i];
+    }
+    return trace[trace.length - 1] || null;
+  }
+
+  function formatTraceHeadlineText(step) {
+    if (!step) return "处理中…";
+    const title = step.title.trim();
+    const detailLine = step.detail.replace(/\s+/g, " ").trim();
+    if (title && detailLine) {
+      const shortDetail = detailLine.length > 72 ? `${detailLine.slice(0, 72)}…` : detailLine;
+      return `${title}: ${shortDetail}`;
+    }
+    return title || (detailLine.length > 84 ? `${detailLine.slice(0, 84)}…` : detailLine) || "处理中…";
+  }
+
+  function renderTraceStepsHtml(trace) {
+    return trace.map((step) => {
+      const statusCls = step.status === "running" ? "running" : (step.status === "error" || step.kind === "error") ? "error" : "done";
+      const icon = getTraceIcon(step.kind, step.status);
+      const dur = fmtTraceDuration(step.duration_ms);
+      const titleText = step.title || (step.kind === "thinking" ? "思考" : step.kind === "tool" ? "工具调用" : step.kind === "error" ? "错误" : "状态");
+      const statusPill = statusCls === "running"
+        ? `<span class="trace-step-status running"><span class="trace-spinner" aria-hidden="true"></span>${getTraceStatusLabel("running")}</span>`
+        : `<span class="trace-step-status ${statusCls}">${getTraceStatusLabel(statusCls)}</span>`;
+      const durHtml = dur ? `<span class="trace-step-dur">${esc(dur)}</span>` : "";
+      const detailTrimmed = step.detail.trim();
+      const detailHtml = detailTrimmed ? `<div class="trace-step-detail">${esc(detailTrimmed)}</div>` : "";
+      return `
+        <div class="trace-step status-${statusCls}">
+          <div class="trace-step-head">
+            <span class="trace-step-icon">${icon}</span>
+            <span class="trace-step-title">${esc(titleText)}</span>
+            <span class="trace-step-meta">${durHtml}${statusPill}</span>
+          </div>
+          ${detailHtml}
+        </div>`;
+    }).join("");
+  }
+
+  function renderLiveTraceSummaryHtml(trace) {
+    const step = pickHeadlineTraceStep(trace);
+    const hasErr = traceHasError(trace);
+    const icon = getTraceIcon(step?.kind, step?.status);
+    const headline = formatTraceHeadlineText(step);
+    const isRunning = step?.status === "running";
+    return `
+      <span class="trace-chevron" aria-hidden="true">▸</span>
+      <span class="trace-summary-icon">${icon}</span>
+      <span class="trace-summary-title" title="${esc(headline)}">${esc(headline)}</span>
+      ${isRunning ? `<span class="trace-spinner" aria-hidden="true"></span>` : ""}
+      ${hasErr ? `<span class="trace-err-dot" title="包含错误步骤"></span>` : ""}
+      <span class="trace-count">${trace.length} 步</span>`;
+  }
+
+  function renderLiveTraceBoxHtml(rawTrace, runId) {
+    const trace = normalizeTrace(rawTrace);
+    if (!trace.length) return "";
+    const hasErr = traceHasError(trace);
+    const isOpen = state.openDraftTraces.has(runId);
+    return `
+      <details class="trace-box trace-live${hasErr ? " has-error" : ""}" data-trace-run-id="${esc(runId)}"${isOpen ? " open" : ""}>
+        <summary class="trace-summary">${renderLiveTraceSummaryHtml(trace)}</summary>
+        <div class="trace-list">${renderTraceStepsHtml(trace)}</div>
+      </details>`;
+  }
+
+  function renderHistoricalTraceBoxHtml(rawTrace, msgId) {
+    const trace = normalizeTrace(rawTrace);
+    if (!trace.length) return "";
+    const hasErr = traceHasError(trace);
+    const isOpen = state.openMsgTraces.has(Number(msgId));
+    const summaryLabel = `思考与操作过程（${trace.length} 步）`;
+    return `
+      <details class="trace-box${hasErr ? " has-error" : ""}" data-trace-msg-id="${esc(msgId)}"${isOpen ? " open" : ""}>
+        <summary class="trace-summary">
+          <span class="trace-chevron" aria-hidden="true">▸</span>
+          <span class="trace-summary-icon">${hasErr ? "⚠️" : "🧠"}</span>
+          <span class="trace-summary-title">${esc(summaryLabel)}</span>
+          ${hasErr ? `<span class="trace-err-dot" title="包含错误步骤"></span>` : ""}
+        </summary>
+        <div class="trace-list">${renderTraceStepsHtml(trace)}</div>
+      </details>`;
+  }
+
+  function bindCopyCodeButtons(root) {
+    if (!root) return;
+    root.querySelectorAll(".copy-code-btn").forEach((btn) => {
+      btn.onclick = async () => {
+        const code = btn.nextElementSibling?.textContent || "";
+        await navigator.clipboard.writeText(code);
+        btn.textContent = "已复制";
+        setTimeout(() => (btn.textContent = "复制"), 1200);
+      };
+    });
+  }
+
+  // ── Loading Data ───────────────────────────────────────────────────────────
+
+  async function init() {
+    bindUI();
+    initEmojis();
+    try {
+      state.modelCatalog = await api("/api/models/catalog");
+    } catch {}
+    await loadOwner();
+    await loadGroups();
+    if (state.groups.length && !state.currentGroupId) {
+      await selectGroup(state.groups[0].id);
+    }
+    connectSSE();
+  }
+
+  async function loadOwner() {
+    try {
+      const o = await api("/api/owner");
+      if (o && typeof o === "object") {
+        state.owner = {
+          display_name: o.display_name || "群主",
+          avatar_text: o.avatar_text || "主",
+          color: o.color || "#0099ff",
+          avatar_url: o.avatar_url || null,
+        };
+      }
+    } catch {}
+    renderOwnerRail();
+  }
+
+  async function loadGroups() {
+    state.groups = await api("/api/groups");
+    renderGroupList();
+  }
+
+  async function selectGroup(groupId) {
+    clearTimeout(state.memberUpdatedTimer);
+    state.memberUpdatedTimer = null;
+    hideUnmentionedHint();
+    state.currentGroupId = groupId;
+    state.pendingAttachments = [];
+    state.replyTo = null;
+    renderPendingFiles();
+    renderReplyBar();
+    const [group, members, messages] = await Promise.all([
+      api(`/api/groups/${groupId}`),
+      api(`/api/groups/${groupId}/members`),
+      api(`/api/groups/${groupId}/messages?limit=200`),
+    ]);
+    if (state.currentGroupId !== groupId) return;
+    state.currentGroup = group;
+    state.members = members;
+    state.messages = messages;
+    renderGroupList();
+    renderGroupHeader();
+    renderMembers();
+    renderMessages(true);
+    renderDrafts(true);
+    updateTypingBar();
+  }
+
+  async function loadFiles() {
+    if (!state.currentGroupId) return;
+    state.files = await api(`/api/groups/${state.currentGroupId}/files`);
+    renderCabinet();
+  }
+
+  async function loadRuns() {
+    if (!state.currentGroupId) return;
+    state.runs = await api(`/api/groups/${state.currentGroupId}/runs`);
+    renderRuns();
+  }
+
+  async function loadAllMembers() {
+    state.allMembers = await api("/api/members");
+    if ($("view-contacts")?.classList.contains("active")) {
+      renderContacts();
+    }
+    return state.allMembers;
+  }
+
+  async function loadBuiltinAvatars(force = false) {
+    if (state.builtinAvatarsLoaded && !force) return state.builtinAvatars;
+    try {
+      const list = await api("/api/avatars-builtin");
+      state.builtinAvatars = Array.isArray(list) ? list : [];
+      state.builtinAvatarsLoaded = true;
+    } catch {
+      state.builtinAvatars = [];
+    }
+    return state.builtinAvatars;
+  }
+
+  async function syncMembersAfterChange() {
+    const tasks = [loadAllMembers().catch(() => {})];
+    const targetGroupId = state.currentGroupId;
+    if (targetGroupId) {
+      tasks.push(
+        api(`/api/groups/${targetGroupId}/members`).then((members) => {
+          if (state.currentGroupId !== targetGroupId) return;
+          state.members = members;
+          renderGroupHeader();
+          renderMembers();
+          renderMessages(false);
+        }).catch(() => {})
+      );
+    }
+    await Promise.all(tasks);
+    if ($("view-contacts")?.classList.contains("active")) renderContacts();
+  }
+
+  // ── SSE ────────────────────────────────────────────────────────────────────
+
+  function connectSSE() {
+    if (state.sse) state.sse.close();
+    const es = new EventSource("/api/events");
+    state.sse = es;
+    const statusEl = $("sseStatus");
+    es.addEventListener("connected", () => {
+      statusEl.textContent = "● 已连接";
+      statusEl.classList.remove("off");
+    });
+    es.onerror = () => {
+      statusEl.textContent = "● 重连中";
+      statusEl.classList.add("off");
+    };
+    es.addEventListener("message", (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.metadata?.run_id) {
+        removeDraft(msg.metadata.run_id);
+      } else if (msg.sender_type === "agent" || msg.sender_type === "error") {
+        removeDraftsForMember(msg.group_id, msg.sender_id);
+      }
+      if (msg.group_id === state.currentGroupId) {
+        if (!state.messages.some((m) => m.id === msg.id)) {
+          state.messages.push(msg);
+          renderMessages(true);
+        }
+      }
+      loadGroups();
+    });
+    es.addEventListener("message_updated", (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.group_id === state.currentGroupId) {
+        const idx = state.messages.findIndex((m) => m.id === msg.id);
+        if (idx >= 0) state.messages[idx] = msg;
+        renderMessages(false);
+      }
+    });
+    es.addEventListener("group_updated", (e) => {
+      const g = JSON.parse(e.data);
+      if (g.id === state.currentGroupId) {
+        const prevAdmin = state.currentGroup?.admin_member_id || null;
+        const prevMode = state.currentGroup?.admin_mode || "proactive";
+        state.currentGroup = g;
+        renderGroupHeader();
+        renderGoalBanner();
+        if (prevAdmin !== (g.admin_member_id || null) || prevMode !== (g.admin_mode || "proactive")) {
+          renderMembers();
+          renderMessages(false);
+          renderDrafts(false);
+        }
+      }
+      loadGroups();
+    });
+    es.addEventListener("owner_updated", (e) => {
+      try {
+        const o = JSON.parse(e.data);
+        if (o && typeof o === "object") {
+          state.owner = {
+            display_name: o.display_name || "群主",
+            avatar_text: o.avatar_text || "主",
+            color: o.color || "#0099ff",
+            avatar_url: o.avatar_url || null,
+          };
+          renderOwnerRail();
+          renderMessages(false);
+        } else {
+          loadOwner().then(() => renderMessages(false));
+        }
+      } catch {
+        loadOwner().then(() => renderMessages(false));
+      }
+    });
+    es.addEventListener("group_created", () => loadGroups());
+    es.addEventListener("run_stream", (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        upsertDraft(d);
+      } catch {}
+    });
+    es.addEventListener("member_status", (e) => {
+      const d = JSON.parse(e.data);
+      if (d.status === "running" && d.active_run_id) {
+        if (!state.drafts.has(d.active_run_id)) {
+          upsertDraft({
+            run_id: d.active_run_id,
+            group_id: d.group_id,
+            member_id: d.member_id,
+            phase: "启动中…",
+            draft_text: "",
+            trace: [],
+            elapsed_ms: 0,
+          });
+        }
+      } else if (d.status !== "queued") {
+        removeDraftsForMember(d.group_id, d.member_id);
+      }
+      if (d.group_id === state.currentGroupId) {
+        const m = memberById(d.member_id);
+        if (m) {
+          m.runtime_status = d.status;
+          m.active_run_id = d.active_run_id;
+          renderMembers();
+          updateTypingBar();
+        }
+      }
+    });
+    es.addEventListener("member_updated", (e) => {
+      const d = JSON.parse(e.data);
+      const targetGroupId = state.currentGroupId;
+      clearTimeout(state.memberUpdatedTimer);
+      state.memberUpdatedTimer = setTimeout(async () => {
+        if ($("view-contacts")?.classList.contains("active")) {
+          loadAllMembers().catch(() => {});
+        }
+        if (!targetGroupId || (d.group_id && d.group_id !== targetGroupId)) return;
+        if (state.currentGroupId !== targetGroupId) return;
+        try {
+          const members = await api(`/api/groups/${targetGroupId}/members`);
+          if (state.currentGroupId !== targetGroupId) return;
+          state.members = members;
+          renderGroupHeader();
+          renderMembers();
+          renderMessages(false);
+        } catch {}
+      }, 150);
+    });
+    for (const evtName of ["member_created", "member_deleted"]) {
+      es.addEventListener(evtName, () => {
+        syncMembersAfterChange();
+      });
+    }
+    es.addEventListener("run_updated", (e) => {
+      try {
+        const r = JSON.parse(e.data);
+        if (r?.id && TERMINAL_RUN_STATUSES.has(r.status)) {
+          removeDraft(r.id);
+        }
+      } catch {}
+      if ($("view-runs").classList.contains("active")) loadRuns();
+    });
+    es.addEventListener("file_added", () => {
+      if ($("view-files").classList.contains("active")) loadFiles();
+    });
+  }
+
+  // ── Rendering ──────────────────────────────────────────────────────────────
+
+  function renderGroupList() {
+    const kw = ($("globalSearchInput").value || "").trim().toLowerCase();
+    const list = state.groups.filter((g) => !kw || g.name.toLowerCase().includes(kw) || (g.last_message?.content || "").toLowerCase().includes(kw));
+    $("groupList").innerHTML = list.map((g) => {
+      const active = g.id === state.currentGroupId ? "active" : "";
+      const last = g.last_message ? `${g.last_message.sender_id}: ${g.last_message.content}` : "暂无消息";
+      const badge = g.active_count > 0 ? `<span class="group-badge">${g.active_count}</span>` : "";
+      return `
+        <div class="group-item ${active}" data-gid="${esc(g.id)}">
+          ${renderGroupAvatar(g)}
+          <div class="group-item-info">
+            <div class="group-item-top">
+              <span class="group-item-name">${esc(g.name)}</span>
+              <span class="group-item-time">${fmtTime(g.last_message?.created_at || g.updated_at)}</span>
+            </div>
+            <div class="group-item-top">
+              <span class="group-item-last">${esc(last)}</span>
+              ${badge}
+            </div>
+          </div>
+        </div>`;
+    }).join("") || `<div style="padding:18px;color:var(--text-muted);text-align:center;font-size:12.5px">没有匹配的群聊</div>`;
+    $("groupList").querySelectorAll(".group-item").forEach((el) => {
+      el.addEventListener("click", () => {
+        switchView("chat");
+        selectGroup(el.dataset.gid);
+      });
+    });
+  }
+
+  function renderGroupHeader() {
+    const g = state.currentGroup;
+    if (!g) return;
+    const accessKey = ACCESS_MODES[g.access_mode] ? g.access_mode : "readonly";
+    const triggerKey = TRIGGER_MODES[g.trigger_mode] ? g.trigger_mode : "smart";
+    const accessMeta = ACCESS_MODES[accessKey];
+    const triggerMeta = TRIGGER_MODES[triggerKey];
+
+    $("chatGroupName").textContent = g.name;
+    $("chatMemberCount").textContent = `(${state.members.length})`;
+    $("chatRpBadge").textContent = RP_LABELS[g.rp_mode] || "轻度 RP";
+
+    const accessPill = $("accessModePill");
+    accessPill.className = `mode-pill access-pill ${accessMeta.cls}`;
+    accessPill.textContent = `${accessMeta.icon} ${accessMeta.label}`;
+    accessPill.title = `${accessMeta.title}（点击修改）`;
+
+    const composerAccess = $("composerAccessBadge");
+    composerAccess.className = `mode-pill access-pill ${accessMeta.cls} composer-access-badge`;
+    composerAccess.textContent = `${accessMeta.icon} ${accessMeta.label}`;
+    composerAccess.title = `${accessMeta.title}（点击修改）`;
+
+    const triggerPill = $("triggerModePill");
+    triggerPill.className = `mode-pill trigger-pill ${triggerMeta.cls}`;
+    triggerPill.textContent = triggerMeta.label;
+    triggerPill.title = `${triggerMeta.title}（点击修改）`;
+    if (triggerKey !== "mention") hideUnmentionedHint();
+
+    const maxH = g.max_relay_hops + (g.relay_hop_offset || 0);
+    const lastHop = state.messages.length ? state.messages[state.messages.length - 1].hop || 0 : 0;
+    const hopEl = $("chatHopBadge");
+    hopEl.textContent = g.paused ? `已暂停 (${lastHop}/${maxH})` : `接力 ${lastHop}/${maxH}`;
+    hopEl.classList.toggle("paused", !!g.paused);
+    $("togglePauseBtn").textContent = g.paused ? "恢复接力" : "暂停接力";
+    $("continueRelayBtn").hidden = !g.paused;
+    const nudgeBtn = $("adminNudgeBtn");
+    if (nudgeBtn) {
+      const adminId = g.admin_member_id || null;
+      nudgeBtn.hidden = !adminId;
+      if (adminId) {
+        const adminMember = memberById(adminId);
+        const modeText = ADMIN_MODE_LABELS[g.admin_mode || "proactive"] || "全程主动主持";
+        nudgeBtn.title = `请群管理员 ${adminMember?.display_name || adminId}（${modeText}）审视进展并推进讨论`;
+      }
+    }
+    $("rightAnnText").textContent = g.announcement || "暂无公告，点击编辑添加。";
+    const wsEl = $("rightWsChip");
+    if (g.workspace_path) {
+      wsEl.hidden = false;
+      wsEl.textContent = `${accessMeta.wsPrefix}: ${g.workspace_path}`;
+    } else {
+      wsEl.hidden = true;
+    }
+    renderGoalBanner();
+  }
+
+  function renderGoalBanner() {
+    const banner = $("goalBanner");
+    if (!banner) return;
+    const g = state.currentGroup;
+    const goalText = (g?.active_goal || "").trim();
+    const status = g?.goal_status || "idle";
+    if (!g || !goalText || status === "idle") {
+      banner.hidden = true;
+      banner.className = "goal-banner";
+      banner.innerHTML = "";
+      return;
+    }
+    const meta = GOAL_STATUS_META[status] || GOAL_STATUS_META.paused;
+    const round = Number(g.goal_round ?? 0);
+    const maxRounds = Number(g.goal_max_rounds ?? 40) || 40;
+    const summaryText = (g.goal_summary || "").trim();
+    const tooltip = summaryText ? `${goalText}\n\n进展摘要：${summaryText}` : goalText;
+    const buttons = [];
+    if (status === "running") {
+      buttons.push(`<button type="button" class="goal-ctl-btn pause" data-goal-action="pause">暂停</button>`);
+    } else if (status === "paused" || status === "waiting_user") {
+      buttons.push(`<button type="button" class="goal-ctl-btn resume" data-goal-action="resume">继续</button>`);
+    }
+    buttons.push(`<button type="button" class="goal-ctl-btn extend" data-goal-action="extend" title="追加 40 轮预算">+40 轮</button>`);
+    if (status !== "done") {
+      buttons.push(`<button type="button" class="goal-ctl-btn done" data-goal-action="done" title="标记目标已完成">完工</button>`);
+    }
+    buttons.push(`<button type="button" class="goal-ctl-btn clear" data-goal-action="clear" title="清空当前目标">清空</button>`);
+
+    banner.className = `goal-banner status-${meta.cls}`;
+    banner.hidden = false;
+    banner.innerHTML = `
+      <span class="goal-status-pill ${esc(meta.cls)}"><span class="goal-status-dot" aria-hidden="true"></span>${esc(meta.label)}</span>
+      <span class="goal-banner-text" title="${esc(tooltip)}">${esc(goalText)}</span>
+      <span class="goal-progress-chip">第 ${esc(round)}/${esc(maxRounds)} 轮</span>
+      <div class="goal-banner-actions">${buttons.join("")}</div>`;
+
+    banner.querySelectorAll("[data-goal-action]").forEach((btn) => {
+      btn.addEventListener("click", () => controlGoal(btn.dataset.goalAction, btn));
+    });
+  }
+
+  async function controlGoal(action, triggerBtn = null) {
+    if (!state.currentGroupId || !action) return;
+    if (action === "clear" && !confirm("确定清空当前长程目标？")) return;
+    const targetGroupId = state.currentGroupId;
+    const banner = $("goalBanner");
+    const allBtns = banner ? [...banner.querySelectorAll("button")] : [];
+    allBtns.forEach((b) => { b.disabled = true; });
+    try {
+      const payload = action === "extend" ? { action, add_rounds: 40 } : { action };
+      const updated = await api(`/api/groups/${targetGroupId}/goal/control`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (updated && typeof updated === "object" && state.currentGroupId === targetGroupId) {
+        state.currentGroup = updated;
+        renderGroupHeader();
+      }
+      loadGroups().catch(() => {});
+      const toastMap = {
+        pause: "已暂停目标推进",
+        resume: "已恢复目标推进",
+        extend: "已追加 +40 轮预算",
+        done: "已标记目标完工",
+        clear: "已清空当前目标",
+      };
+      if (toastMap[action]) showToast(toastMap[action], "success");
+    } catch (err) {
+      showToast(`目标操作失败：${err.message}`, "error");
+      allBtns.forEach((b) => { b.disabled = false; });
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  function renderMentionChipBar() {
+    const bar = $("mentionChipBar");
+    if (!bar) return;
+    const enabledMembers = state.members.filter((m) => m.effective_enabled);
+    const chips = [
+      `<button type="button" class="mention-chip all-chip" data-chip-mention="all" title="@all 触发所有启用成员"><span class="chip-dot" style="background:#0099ff"></span><span>@all</span><span class="chip-sub">全员</span></button>`,
+      ...enabledMembers.map((m) => {
+        const dotColor = m.color || "#0099ff";
+        return `<button type="button" class="mention-chip" data-chip-mention="${esc(m.id)}" title="点击插入 @${esc(m.id)}（${esc(m.display_name)}）"><span class="chip-dot" style="background:${esc(dotColor)}"></span><span>@${esc(m.id)}</span></button>`;
+      }),
+    ];
+    bar.innerHTML = chips.join("");
+    bar.querySelectorAll("[data-chip-mention]").forEach((btn) => {
+      btn.addEventListener("click", () => insertMentionAtCursor(btn.dataset.chipMention));
+    });
+  }
+
+  function renderMembers() {
+    const activeCount = state.members.filter((m) => m.effective_enabled).length;
+    $("rightMemberTitle").textContent = `群成员 ${activeCount}/${state.members.length}`;
+    $("memberList").innerHTML = state.members.map((m) => {
+      const modelTxt = m.adapter_type === "mcp_live" ? "MCP 活会话" : (m.effective_model || "默认模型");
+      const statusCls = m.runtime_status || "idle";
+      return `
+        <div class="member-row" data-mid="${esc(m.id)}" style="opacity:${m.effective_enabled ? 1 : 0.48}">
+          <div class="msg-avatar-wrap">
+            ${renderAvatar(m, "avatar-sm")}
+            <span class="status-dot ${esc(statusCls)}"></span>
+          </div>
+          <div class="member-row-info">
+            <div class="member-row-top">
+              <span class="member-row-name">${esc(m.display_name)}</span>
+              ${renderAdminBadge(m.id)}
+              <span class="qq-title-badge" style="background:${esc(m.color)}">${esc(m.effective_group_title || "群友")}</span>
+            </div>
+            <div class="member-row-sub">${esc(STATUS_LABELS[statusCls] || statusCls)} · ${esc(modelTxt)}</div>
+          </div>
+        </div>`;
+    }).join("");
+    $("memberList").querySelectorAll(".member-row").forEach((el) => {
+      el.addEventListener("click", () => openMemberProfile(el.dataset.mid));
+    });
+    renderMentionChipBar();
+  }
+
+  function renderPinnedStrip() {
+    state.pinnedList = state.messages.filter((m) => m.pinned && !m.deleted);
+    if (!state.pinnedList.length) {
+      $("pinnedStrip").hidden = true;
+      return;
+    }
+    state.pinnedIndex = state.pinnedIndex % state.pinnedList.length;
+    const p = state.pinnedList[state.pinnedIndex];
+    $("pinnedStrip").hidden = false;
+    $("pinnedText").textContent = `${p.sender_id}: ${p.content.replace(/\n/g, " ").slice(0, 90)}`;
+    $("pinnedNextBtn").hidden = state.pinnedList.length <= 1;
+  }
+
+  function renderAttachmentsHtml(atts) {
+    if (!atts || !atts.length) return "";
+    const imgs = [];
+    const cards = [];
+    for (const a of atts) {
+      const isImg = (a.extracted_meta?.is_image || a.mime_type?.startsWith("image/")) && !a.original_name.toLowerCase().endsWith(".svg");
+      if (isImg && a.thumb_path) {
+        imgs.push(`<img class="att-img-only" src="/api/files/${esc(a.id)}/thumb" data-full="/api/files/${esc(a.id)}/download" title="${esc(a.original_name)}" />`);
+      } else {
+        const srcTag = a.source_type === "local_ref" ? "本机路径" : "群文件";
+        const icon = a.original_name.endsWith(".pdf") ? "📕" : /\.(xlsx|xlsm|csv|tsv)$/i.test(a.original_name) ? "📊" : /\.docx?$/i.test(a.original_name) ? "📘" : /\.pptx?$/i.test(a.original_name) ? "📙" : /\.zip$/i.test(a.original_name) ? "🗜️" : "📄";
+        cards.push(`
+          <div class="att-card" data-att-id="${esc(a.id)}">
+            <span style="font-size:20px">${icon}</span>
+            <div class="att-info">
+              <div class="att-name">${esc(a.original_name)}</div>
+              <div class="att-sub">${srcTag} · ${fmtSize(a.size_bytes)} · ${esc(a.parse_status)}</div>
+            </div>
+          </div>`);
+      }
+    }
+    return imgs.join("") + (cards.length ? `<div class="att-list">${cards.join("")}</div>` : "");
+  }
+
+  function renderMessages(scrollBottom) {
+    renderPinnedStrip();
+    const stream = $("messageStream");
+    let lastTs = 0;
+    const html = [];
+    for (const msg of state.messages) {
+      const t = new Date(msg.created_at).getTime();
+      if (!isNaN(t) && t - lastTs > 5 * 60 * 1000) {
+        html.push(`<div class="time-divider">${fmtTime(msg.created_at)}</div>`);
+        lastTs = t;
+      }
+      if (msg.msg_type === "system") {
+        html.push(`<div class="sys-pill" data-mid="${msg.id}">${renderMarkdown(msg.content)}</div>`);
+        continue;
+      }
+      if (msg.msg_type === "summary") {
+        html.push(`<div class="sys-pill summary" data-mid="${msg.id}"><strong>📋 阶段性群总结（${esc(msg.sender_id)}）</strong><div style="margin-top:6px">${renderMarkdown(msg.content)}</div></div>`);
+        continue;
+      }
+      const isMe = msg.sender_type === "human";
+      const isErr = msg.sender_type === "error" || msg.msg_type === "error";
+      const member = isMe ? null : memberById(msg.sender_id);
+      const avatarHtml = isMe
+        ? `<div class="msg-avatar-wrap" data-owner-profile="1" title="点击编辑群主资料卡片">${renderOwnerAvatar()}</div>`
+        : `<div class="msg-avatar-wrap" data-profile="${esc(msg.sender_id)}">${renderAvatar(member)}</div>`;
+      const nick = isMe ? (state.owner?.display_name || "群主") : (member?.display_name || msg.sender_id);
+      const adminBadge = (!isMe) ? renderAdminBadge(msg.sender_id) : "";
+      const badge = (!isMe && member?.effective_group_title)
+        ? `<span class="qq-title-badge" style="background:${esc(member.color)}">${esc(member.effective_group_title)}</span>` : "";
+      const modelChip = (!isMe && msg.metadata?.model_used) ? `<span class="model-chip">${esc(msg.metadata.model_used)}</span>` : "";
+      const cacheStat = (!isMe && Number(msg.metadata?.cache_read_tokens) > 0)
+        ? computeCacheStats(msg.metadata?.input_tokens, msg.metadata?.cache_read_tokens, msg.metadata?.cache_hit_rate)
+        : null;
+      const cacheChip = (cacheStat && cacheStat.shortChip)
+        ? `<span class="cache-chip" title="${esc(cacheStat.title)}">${esc(cacheStat.shortChip)}</span>` : "";
+      const hopChip = msg.hop > 0 ? `<span class="hop-chip">hop ${msg.hop}</span>` : "";
+      const editedTag = msg.edited_at ? `<span class="hop-chip">(已编辑)</span>` : "";
+      const pinTag = msg.pinned ? `<span class="hop-chip">📌</span>` : "";
+      const quoteHtml = msg.reply_to_preview
+        ? `<div class="quote-box" data-jump="${msg.reply_to_preview.id}">${esc(msg.reply_to_preview.sender_id)}: ${esc(msg.reply_to_preview.preview)}</div>` : "";
+      const retrySt = msg.metadata?.run_id ? getRetryButtonState(msg.metadata.run_id, "重试") : null;
+      const errActions = isErr && msg.metadata?.run_id
+        ? `<div class="err-actions"><button data-retry="${esc(msg.metadata.run_id)}" ${retrySt.disabled ? "disabled" : ""}>${esc(retrySt.label)}</button><button data-view-run="${esc(msg.metadata.run_id)}">查看详情</button></div>` : "";
+      const goalSignal = !msg.deleted ? msg.metadata?.goal_signal : null;
+      const goalSignalHtml = goalSignal === "done"
+        ? `<div class="goal-signal-wrap"><span class="goal-signal-badge done">🎯 目标已达成</span></div>`
+        : goalSignal === "need_user"
+          ? `<div class="goal-signal-wrap"><span class="goal-signal-badge need_user">🙋 等待群主拍板</span></div>`
+          : "";
+      const rowCls = ["msg-row", isMe ? "me" : "", isErr ? "error" : "", msg.deleted ? "recalled" : ""].filter(Boolean).join(" ");
+      html.push(`
+        <div class="${rowCls}" id="msg-${msg.id}" data-msg-id="${msg.id}">
+          ${avatarHtml}
+          <div class="msg-col">
+            <div class="msg-meta">
+              ${isMe ? `${pinTag}${editedTag}<span class="msg-nick">${esc(nick)}</span>` : `<span class="msg-nick">${esc(nick)}</span>${adminBadge}${badge}${modelChip}${cacheChip}${hopChip}${editedTag}${pinTag}`}
+            </div>
+            <div class="bubble" data-bubble-id="${msg.id}">
+              ${msg.deleted ? "" : renderHistoricalTraceBoxHtml(msg.metadata?.trace, msg.id)}
+              ${renderMarkdown(msg.content)}
+              ${msg.deleted ? "" : renderAttachmentsHtml(msg.attachments)}
+              ${goalSignalHtml}
+              ${errActions}
+            </div>
+            ${quoteHtml}
+          </div>
+        </div>`);
+    }
+    stream.innerHTML = html.join("");
+
+    // Bind bubble events
+    stream.querySelectorAll("[data-owner-profile]").forEach((el) => {
+      el.addEventListener("click", () => openOwnerProfileModal());
+    });
+    stream.querySelectorAll("[data-profile]").forEach((el) => {
+      el.addEventListener("click", () => openMemberProfile(el.dataset.profile));
+    });
+    stream.querySelectorAll("[data-bubble-id]").forEach((el) => {
+      el.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        const mid = Number(el.dataset.bubbleId);
+        state.contextMsg = state.messages.find((m) => m.id === mid) || null;
+        if (!state.contextMsg) return;
+        const menu = $("msgContextMenu");
+        menu.hidden = false;
+        menu.style.left = `${Math.min(e.clientX, window.innerWidth - 170)}px`;
+        menu.style.top = `${Math.min(e.clientY, window.innerHeight - 250)}px`;
+      });
+    });
+    stream.querySelectorAll("[data-jump]").forEach((el) => {
+      el.addEventListener("click", () => jumpToMessage(Number(el.dataset.jump)));
+    });
+    stream.querySelectorAll("[data-retry]").forEach((el) => {
+      el.addEventListener("click", () => triggerRetry(el.dataset.retry));
+    });
+    stream.querySelectorAll("[data-view-run]").forEach((el) => {
+      el.addEventListener("click", () => openRunModal(el.dataset.viewRun));
+    });
+    stream.querySelectorAll(".att-card").forEach((el) => {
+      el.addEventListener("click", () => openFilePreview(el.dataset.attId));
+    });
+    stream.querySelectorAll(".att-img-only").forEach((el) => {
+      el.addEventListener("click", () => {
+        $("lightboxImg").src = el.dataset.full;
+        $("lightbox").hidden = false;
+      });
+    });
+    stream.querySelectorAll("[data-trace-msg-id]").forEach((det) => {
+      det.addEventListener("toggle", () => {
+        const mid = Number(det.dataset.traceMsgId);
+        if (det.open) state.openMsgTraces.add(mid);
+        else state.openMsgTraces.delete(mid);
+      });
+    });
+    stream.querySelectorAll(".copy-code-btn").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const code = el.nextElementSibling?.textContent || "";
+        await navigator.clipboard.writeText(code);
+        el.textContent = "已复制";
+        setTimeout(() => (el.textContent = "复制"), 1200);
+      });
+    });
+
+    if (scrollBottom) {
+      scrollChatBottom();
+    }
+  }
+
+  // ── Live Streaming Draft Bubbles ───────────────────────────────────────────
+
+  function ensureDraftTimer() {
+    if (state.draftTimerInterval) return;
+    state.draftTimerInterval = setInterval(() => {
+      if (!state.drafts.size) {
+        stopDraftTimer();
+        return;
+      }
+      const container = $("draftStream");
+      if (!container) return;
+      const now = Date.now();
+      for (const draft of state.drafts.values()) {
+        if (draft.group_id !== state.currentGroupId) continue;
+        const timerEl = container.querySelector(`[data-draft-run-id="${CSS.escape(draft.run_id)}"] .draft-timer`);
+        if (timerEl) {
+          timerEl.textContent = fmtElapsed(now - draft.startedAt);
+        }
+      }
+    }, 1000);
+  }
+
+  function stopDraftTimer() {
+    if (state.draftTimerInterval) {
+      clearInterval(state.draftTimerInterval);
+      state.draftTimerInterval = null;
+    }
+  }
+
+  function buildDraftTextHtml(draft) {
+    const phaseText = draft.phase || "思考中…";
+    return draft.draft_text
+      ? `<div class="draft-text">${renderMarkdown(draft.draft_text)}<span class="draft-cursor"></span></div>`
+      : `<div class="draft-placeholder"><span class="draft-dots"><i></i><i></i><i></i></span><span>${esc(phaseText)}</span></div>`;
+  }
+
+  function buildDraftInnerHtml(draft) {
+    const member = memberById(draft.member_id);
+    const nick = member?.display_name || draft.member_id;
+    const badge = member?.effective_group_title
+      ? `<span class="qq-title-badge" style="background:${esc(member.color)}">${esc(member.effective_group_title)}</span>`
+      : "";
+    const elapsed = fmtElapsed(Date.now() - draft.startedAt);
+    const phaseText = draft.phase || "思考中…";
+    const traceHtml = renderLiveTraceBoxHtml(draft.trace, draft.run_id);
+    const bodyHtml = buildDraftTextHtml(draft);
+    return `
+      <div class="msg-avatar-wrap" data-draft-profile="${esc(draft.member_id)}">${renderAvatar(member)}</div>
+      <div class="msg-col">
+        <div class="msg-meta">
+          <span class="msg-nick">${esc(nick)}</span>${renderAdminBadge(draft.member_id)}${badge}
+          <span class="draft-phase-badge"><span class="draft-pulse-dot"></span><span class="draft-phase-text">${esc(phaseText)}</span></span>
+          <span class="draft-timer">${esc(elapsed)}</span>
+          <button type="button" class="draft-cancel-btn" data-draft-cancel="${esc(draft.run_id)}" ${draft.cancelling ? "disabled" : ""}>${draft.cancelling ? "取消中…" : "取消"}</button>
+        </div>
+        <div class="bubble draft-bubble">
+          <div class="draft-trace-slot">${traceHtml}</div>
+          <div class="draft-text-slot">${bodyHtml}</div>
+        </div>
+      </div>`;
+  }
+
+  function bindDraftTraceToggle(det, runId) {
+    if (!det || det.dataset.traceBound === "1") return;
+    det.dataset.traceBound = "1";
+    det.addEventListener("toggle", () => {
+      if (det.open) state.openDraftTraces.add(runId);
+      else state.openDraftTraces.delete(runId);
+    });
+  }
+
+  function bindDraftElementEvents(el, draft) {
+    const prof = el.querySelector("[data-draft-profile]");
+    if (prof) prof.onclick = () => openMemberProfile(draft.member_id);
+    const cancelBtn = el.querySelector("[data-draft-cancel]");
+    if (cancelBtn) {
+      cancelBtn.onclick = async () => {
+        if (draft.cancelling) return;
+        draft.cancelling = true;
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = "取消中…";
+        try {
+          await api(`/api/runs/${draft.run_id}/cancel`, { method: "POST" });
+          removeDraft(draft.run_id);
+        } catch (err) {
+          draft.cancelling = false;
+          cancelBtn.disabled = false;
+          cancelBtn.textContent = "取消";
+          alert("取消失败：" + err.message);
+        }
+      };
+    }
+    bindDraftTraceToggle(el.querySelector("[data-trace-run-id]"), draft.run_id);
+    bindCopyCodeButtons(el.querySelector(".draft-text-slot"));
+  }
+
+  function upsertDraft(data) {
+    if (!data?.run_id) return;
+    const phaseRaw = String(data.phase || "").trim();
+    if (data.done === true || TERMINAL_STREAM_PHASES.has(phaseRaw.toLowerCase()) || TERMINAL_STREAM_PHASES.has(phaseRaw)) {
+      removeDraft(data.run_id);
+      return;
+    }
+    const existing = state.drafts.get(data.run_id);
+    const elapsedMs = Math.max(0, Number(data.elapsed_ms) || 0);
+    const incomingTrace = Array.isArray(data.trace) ? normalizeTrace(data.trace) : null;
+    const draft = existing
+      ? {
+          ...existing,
+          phase: phaseRaw || existing.phase,
+          draft_text: data.draft_text !== undefined && data.draft_text !== null ? String(data.draft_text) : existing.draft_text,
+          trace: incomingTrace !== null ? incomingTrace : existing.trace,
+          member_id: data.member_id || existing.member_id,
+          group_id: data.group_id || existing.group_id,
+        }
+      : {
+          run_id: data.run_id,
+          group_id: data.group_id,
+          member_id: data.member_id,
+          phase: phaseRaw || "启动中…",
+          draft_text: data.draft_text != null ? String(data.draft_text) : "",
+          trace: incomingTrace || [],
+          startedAt: Date.now() - elapsedMs,
+          cancelling: false,
+        };
+    if (!existing && data.elapsed_ms == null) {
+      draft.startedAt = Date.now();
+    }
+    state.drafts.set(draft.run_id, draft);
+    ensureDraftTimer();
+
+    if (draft.group_id !== state.currentGroupId) return;
+    const container = $("draftStream");
+    if (!container) return;
+    const nearBottom = isChatNearBottom();
+    const traceSig = JSON.stringify(draft.trace);
+    const bodySig = draft.draft_text ? `text:${draft.draft_text}` : `ph:${draft.phase || "思考中…"}`;
+    let el = container.querySelector(`[data-draft-run-id="${CSS.escape(draft.run_id)}"]`);
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "msg-row draft";
+      el.dataset.draftRunId = draft.run_id;
+      el.dataset.traceSig = traceSig;
+      el.dataset.bodySig = bodySig;
+      el.innerHTML = buildDraftInnerHtml(draft);
+      bindDraftElementEvents(el, draft);
+      container.appendChild(el);
+    } else {
+      const phaseEl = el.querySelector(".draft-phase-text");
+      if (phaseEl) phaseEl.textContent = draft.phase || "思考中…";
+      const timerEl = el.querySelector(".draft-timer");
+      if (timerEl) timerEl.textContent = fmtElapsed(Date.now() - draft.startedAt);
+      if (el.dataset.traceSig !== traceSig) {
+        const traceSlot = el.querySelector(".draft-trace-slot");
+        if (traceSlot) {
+          if (!draft.trace.length) {
+            traceSlot.innerHTML = "";
+          } else {
+            const det = traceSlot.querySelector("details.trace-live");
+            if (det) {
+              det.classList.toggle("has-error", traceHasError(draft.trace));
+              const summaryEl = det.querySelector(".trace-summary");
+              if (summaryEl) summaryEl.innerHTML = renderLiveTraceSummaryHtml(draft.trace);
+              const listEl = det.querySelector(".trace-list");
+              if (listEl) {
+                const stickBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 28;
+                const prevTop = listEl.scrollTop;
+                listEl.innerHTML = renderTraceStepsHtml(draft.trace);
+                listEl.scrollTop = stickBottom ? listEl.scrollHeight : prevTop;
+              }
+            } else {
+              traceSlot.innerHTML = renderLiveTraceBoxHtml(draft.trace, draft.run_id);
+              bindDraftTraceToggle(traceSlot.querySelector("details.trace-live"), draft.run_id);
+            }
+          }
+        }
+        el.dataset.traceSig = traceSig;
+      }
+      if (el.dataset.bodySig !== bodySig) {
+        const textSlot = el.querySelector(".draft-text-slot");
+        if (textSlot) {
+          textSlot.innerHTML = buildDraftTextHtml(draft);
+          bindCopyCodeButtons(textSlot);
+        }
+        el.dataset.bodySig = bodySig;
+      }
+    }
+    updateTypingBar();
+    if (nearBottom) scrollChatBottom();
+  }
+
+  function removeDraft(runId) {
+    if (!runId) return;
+    const existed = state.drafts.delete(runId);
+    state.openDraftTraces.delete(runId);
+    const container = $("draftStream");
+    if (container) {
+      const el = container.querySelector(`[data-draft-run-id="${CSS.escape(runId)}"]`);
+      if (el) el.remove();
+    }
+    if (!state.drafts.size) stopDraftTimer();
+    if (existed) updateTypingBar();
+  }
+
+  function removeDraftsForMember(groupId, memberId) {
+    if (!memberId) return;
+    const toRemove = [];
+    for (const d of state.drafts.values()) {
+      if (d.member_id === memberId && (!groupId || d.group_id === groupId)) {
+        toRemove.push(d.run_id);
+      }
+    }
+    for (const rid of toRemove) removeDraft(rid);
+  }
+
+  function renderDrafts(scrollBottom = false) {
+    const container = $("draftStream");
+    if (!container) return;
+    container.innerHTML = "";
+    for (const draft of state.drafts.values()) {
+      if (draft.group_id !== state.currentGroupId) continue;
+      const el = document.createElement("div");
+      el.className = "msg-row draft";
+      el.dataset.draftRunId = draft.run_id;
+      el.dataset.traceSig = JSON.stringify(normalizeTrace(draft.trace));
+      el.dataset.bodySig = draft.draft_text ? `text:${draft.draft_text}` : `ph:${draft.phase || "思考中…"}`;
+      el.innerHTML = buildDraftInnerHtml(draft);
+      bindDraftElementEvents(el, draft);
+      container.appendChild(el);
+    }
+    if (state.drafts.size) ensureDraftTimer();
+    if (scrollBottom) scrollChatBottom();
+  }
+
+  function updateTypingBar() {
+    const draftRunIds = new Set();
+    for (const d of state.drafts.values()) {
+      if (d.group_id === state.currentGroupId) draftRunIds.add(d.run_id);
+    }
+    const pending = state.members.filter((m) => {
+      if (m.runtime_status === "queued") return true;
+      if (m.runtime_status === "running" && (!m.active_run_id || !draftRunIds.has(m.active_run_id))) return true;
+      return false;
+    });
+    const bar = $("typingBar");
+    if (!pending.length) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const names = pending.map((m) => `${esc(m.display_name)}(${m.runtime_status === "running" ? "思考中" : "排队"})`).join("、");
+    bar.innerHTML = `<span>⏳ ${names}</span>` + pending.filter((m) => m.active_run_id).map(
+      (m) => `<button class="mini-link-btn" data-cancel-run="${esc(m.active_run_id)}">取消 ${esc(m.id)}</button>`
+    ).join(" ");
+    bar.querySelectorAll("[data-cancel-run]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        el.disabled = true;
+        try {
+          await api(`/api/runs/${el.dataset.cancelRun}/cancel`, { method: "POST" });
+        } finally {
+          el.disabled = false;
+        }
+      });
+    });
+  }
+
+  function jumpToMessage(msgId) {
+    const el = $(`msg-${msgId}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.add("highlight");
+    setTimeout(() => el.classList.remove("highlight"), 1400);
+  }
+
+  // ── Composer ───────────────────────────────────────────────────────────────
+
+  function renderPendingFiles() {
+    const bar = $("pendingFilesBar");
+    if (!state.pendingAttachments.length) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    bar.innerHTML = state.pendingAttachments.map((a, idx) => {
+      const cls = a.source_type === "local_ref" ? "pending-chip local" : "pending-chip";
+      const tag = a.source_type === "local_ref" ? "本地路径" : "上传";
+      return `<span class="${cls}">📎 ${esc(a.original_name)} <small>[${tag}]</small><button class="chip-close" data-rm="${idx}">×</button></span>`;
+    }).join("");
+    bar.querySelectorAll("[data-rm]").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.pendingAttachments.splice(Number(el.dataset.rm), 1);
+        renderPendingFiles();
+      });
+    });
+  }
+
+  function renderReplyBar() {
+    const bar = $("replyPreviewBar");
+    if (!state.replyTo) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    $("replyPreviewText").textContent = `回复 ${state.replyTo.sender_id}: ${state.replyTo.content.slice(0, 80)}`;
+  }
+
+  async function uploadFiles(fileList) {
+    if (!state.currentGroupId || !fileList?.length) return;
+    for (const file of fileList) {
+      const fd = new FormData();
+      fd.append("file", file);
+      const att = await api(`/api/groups/${state.currentGroupId}/files`, { method: "POST", body: fd });
+      state.pendingAttachments.push(att);
+    }
+    renderPendingFiles();
+  }
+
+  function showUnmentionedHint(groupId, messageId, content) {
+    clearTimeout(state.unmentionedHintTimer);
+    state.unmentionedHintData = { groupId, messageId, content };
+    const hint = $("unmentionedHint");
+    const btn = $("sendToAllBtn");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "发给 @all";
+    }
+    if (hint) hint.hidden = false;
+    state.unmentionedHintTimer = setTimeout(() => {
+      hideUnmentionedHint();
+    }, 12000);
+  }
+
+  function hideUnmentionedHint() {
+    clearTimeout(state.unmentionedHintTimer);
+    state.unmentionedHintTimer = null;
+    state.unmentionedHintData = null;
+    const hint = $("unmentionedHint");
+    if (hint) hint.hidden = true;
+  }
+
+  async function sendToAllFromHint() {
+    const info = state.unmentionedHintData;
+    if (!info || info.groupId !== state.currentGroupId) {
+      hideUnmentionedHint();
+      return;
+    }
+    const btn = $("sendToAllBtn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "发送中…";
+    }
+    const clean = String(info.content || "").replace(/\s+/g, " ").trim();
+    const snippet = clean.length > 160 ? `${clean.slice(0, 160)}…` : clean;
+    try {
+      await api(`/api/groups/${info.groupId}/messages`, {
+        method: "POST",
+        body: JSON.stringify({
+          sender_id: "user",
+          sender_type: "human",
+          content: snippet ? `@all ${snippet}` : "@all 请看上面这条消息",
+          reply_to_id: info.messageId || null,
+        }),
+      });
+      hideUnmentionedHint();
+    } catch (err) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "发给 @all";
+      }
+      alert("发送失败：" + err.message);
+    }
+  }
+
+  async function sendMessage() {
+    if (!state.currentGroupId) return;
+    const targetGroupId = state.currentGroupId;
+    const triggerMode = state.currentGroup?.trigger_mode || "smart";
+    const input = $("composerInput");
+    const rawValue = input.value;
+    const content = rawValue.trim();
+    const prevPending = state.pendingAttachments;
+    const attachment_ids = prevPending.map((a) => a.id);
+    if (!content && !attachment_ids.length) return;
+    const prevReply = state.replyTo;
+    const reply_to_id = prevReply?.id || null;
+    const hasMention = hasAnyMention(content);
+    if (hasMention) hideUnmentionedHint();
+    input.value = "";
+    state.pendingAttachments = [];
+    state.replyTo = null;
+    renderPendingFiles();
+    renderReplyBar();
+    $("mentionPopover").hidden = true;
+    try {
+      const res = await api(`/api/groups/${targetGroupId}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ sender_id: "user", sender_type: "human", content, reply_to_id, attachment_ids }),
+      });
+      if (
+        triggerMode === "mention" &&
+        !hasMention &&
+        !(res?.dispatched_runs?.length) &&
+        state.currentGroupId === targetGroupId
+      ) {
+        showUnmentionedHint(targetGroupId, res?.message?.id || null, res?.message?.content || content);
+      }
+    } catch (err) {
+      input.value = input.value ? `${rawValue}\n${input.value}` : rawValue;
+      state.pendingAttachments = [...prevPending, ...state.pendingAttachments];
+      if (!state.replyTo) state.replyTo = prevReply;
+      renderPendingFiles();
+      renderReplyBar();
+      alert("发送失败：" + err.message);
+    }
+  }
+
+  // ── Secondary Views ────────────────────────────────────────────────────────
+
+  function switchView(name) {
+    document.querySelectorAll(".rail-btn[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
+    document.querySelectorAll(".view-pane").forEach((p) => p.classList.toggle("active", p.id === `view-${name}`));
+    if (name === "contacts") loadAllMembers();
+    if (name === "files") loadFiles();
+    if (name === "runs") loadRuns();
+    if (name === "settings") loadAdaptersPane();
+  }
+
+  function renderContacts() {
+    const container = $("contactsList");
+    if (!container) return;
+    const kw = ($("contactsSearchInput")?.value || "").trim().toLowerCase();
+    const inGroupSet = new Set(state.members.map((m) => m.id));
+    const list = state.allMembers.filter((m) => {
+      if (!kw) return true;
+      return [m.id, m.display_name, m.group_title, m.harness, m.model, m.api_base]
+        .some((v) => String(v || "").toLowerCase().includes(kw));
+    });
+    const countTag = $("contactsCountTag");
+    if (countTag) countTag.textContent = `(${state.allMembers.length})`;
+
+    if (!list.length) {
+      container.innerHTML = `<div class="contacts-empty">${state.allMembers.length ? "没有匹配的员工" : "通讯录为空，点击右上角「＋ 新建员工」创建第一位成员。"}</div>`;
+      return;
+    }
+
+    container.innerHTML = `<div class="contacts-grid">${list.map((m) => {
+      const harness = m.harness || m.adapter_type || "cli_worker";
+      const modelTxt = m.adapter_type === "mcp_live" ? "MCP 活会话" : (m.model || "默认模型");
+      const inCurrent = state.currentGroupId && inGroupSet.has(m.id);
+      const rolePreview = (m.role_prompt || "").trim();
+      return `
+        <div class="contact-card" data-cid="${esc(m.id)}">
+          <div class="contact-card-head">
+            ${renderAvatar(m, "avatar-lg")}
+            <div class="contact-card-identity">
+              <div class="contact-name-row">
+                <span class="contact-name" title="${esc(m.display_name)}">${esc(m.display_name)}</span>
+                ${m.group_title ? `<span class="qq-title-badge" style="background:${esc(m.color || "#0099ff")}">${esc(m.group_title)}</span>` : ""}
+              </div>
+              <div class="contact-meta-tags">
+                <span class="contact-id">@${esc(m.id)}</span>
+                <span class="harness-chip ${esc(harness)}">${esc(harness)}</span>
+                ${inCurrent ? `<span class="in-group-tag">已在当前群</span>` : ""}
+              </div>
+            </div>
+          </div>
+          <div class="contact-detail-box">
+            <div class="contact-detail-line"><span class="label">模型</span><code title="${esc(modelTxt)}">${esc(modelTxt)}</code></div>
+            ${m.api_base ? `<div class="contact-detail-line"><span class="label">API</span><code title="${esc(m.api_base)}">${esc(m.api_base)}</code></div>` : ""}
+            ${m.api_key_env ? `<div class="contact-detail-line"><span class="label">KeyEnv</span><code>${esc(m.api_key_env)}</code></div>` : ""}
+            <div class="contact-detail-line"><span class="label">超时</span><span>${esc(m.timeout_sec ?? 180)}s · ${esc(m.adapter_type || "cli_worker")}</span></div>
+          </div>
+          ${rolePreview ? `<div class="contact-role-preview" title="${esc(rolePreview)}">${esc(rolePreview)}</div>` : ""}
+          <div class="contact-card-actions">
+            <button type="button" class="mini-btn" data-c-edit="${esc(m.id)}">编辑</button>
+            <button type="button" class="mini-btn" data-c-avatar="${esc(m.id)}">换头像</button>
+            <button type="button" class="mini-btn" data-c-clone="${esc(m.id)}">克隆</button>
+            <button type="button" class="mini-btn" data-c-invite="${esc(m.id)}" ${(!state.currentGroupId || inCurrent) ? "disabled" : ""}>${inCurrent ? "已在群" : "拉入当前群"}</button>
+            <button type="button" class="mini-btn danger" data-c-del="${esc(m.id)}">删除</button>
+          </div>
+        </div>`;
+    }).join("")}</div>`;
+
+    container.querySelectorAll("[data-c-edit]").forEach((btn) => {
+      btn.onclick = () => {
+        const m = state.allMembers.find((x) => x.id === btn.dataset.cEdit);
+        if (m) openEmployeeModal("edit", m);
+      };
+    });
+    container.querySelectorAll("[data-c-avatar]").forEach((btn) => {
+      btn.onclick = () => {
+        const m = state.allMembers.find((x) => x.id === btn.dataset.cAvatar);
+        if (m) openAvatarPickerModal(m);
+      };
+    });
+    container.querySelectorAll("[data-c-clone]").forEach((btn) => {
+      btn.onclick = () => {
+        const m = state.allMembers.find((x) => x.id === btn.dataset.cClone);
+        if (m) openEmployeeModal("clone", m);
+      };
+    });
+    container.querySelectorAll("[data-c-invite]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!state.currentGroupId) return showToast("请先选择一个群聊", "error");
+        const mid = btn.dataset.cInvite;
+        btn.disabled = true;
+        try {
+          await api(`/api/groups/${state.currentGroupId}/members/add`, {
+            method: "POST",
+            body: JSON.stringify({ member_id: mid }),
+          });
+          showToast(`已将 @${mid} 拉入当前群`, "success");
+          await syncMembersAfterChange();
+        } catch (err) {
+          btn.disabled = false;
+          showToast(`拉入失败：${err.message}`, "error");
+        }
+      };
+    });
+    container.querySelectorAll("[data-c-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        const mid = btn.dataset.cDel;
+        const m = state.allMembers.find((x) => x.id === mid);
+        if (!confirm(`确定永久删除员工「${m?.display_name || mid}」(@${mid})？\n该操作会将其从通讯录及所有群聊中移除。`)) return;
+        btn.disabled = true;
+        try {
+          await api(`/api/members/${mid}`, { method: "DELETE" });
+          showToast(`已删除员工 @${mid}`, "success");
+          await syncMembersAfterChange();
+        } catch (err) {
+          btn.disabled = false;
+          showToast(`删除失败：${err.message}`, "error");
+        }
+      };
+    });
+  }
+
+  function renderCabinet() {
+    const filter = $("cabinetFilter").value;
+    const items = state.files.filter((a) => {
+      if (filter === "all") return true;
+      if (filter === "local_ref") return a.source_type === "local_ref";
+      if (filter === "image") return a.extracted_meta?.is_image || a.mime_type?.startsWith("image/");
+      if (filter === "doc") return /\.(pdf|docx?|xlsx?|xlsm|pptx?)$/i.test(a.original_name);
+      if (filter === "code") return !/\.(pdf|docx?|xlsx?|xlsm|pptx?|zip|png|jpg|jpeg|webp|gif|bmp)$/i.test(a.original_name);
+      return true;
+    });
+    $("cabinetList").innerHTML = items.length ? `<div class="file-grid">${items.map((a) => `
+      <div class="file-card">
+        <div class="file-card-top">
+          ${a.thumb_path ? `<img src="/api/files/${esc(a.id)}/thumb" style="width:44px;height:44px;border-radius:8px;object-fit:cover" />` : `<span style="font-size:26px">📄</span>`}
+          <div class="att-info">
+            <div class="att-name">${esc(a.original_name)}</div>
+            <div class="att-sub">${a.source_type === "local_ref" ? "本机路径" : "上传"} · ${fmtSize(a.size_bytes)} · ${esc(a.parse_status)}</div>
+          </div>
+        </div>
+        <div style="font-size:11px;color:var(--text-muted);word-break:break-all">${esc(a.storage_path)}</div>
+        <div class="file-card-actions">
+          <button class="mini-btn" data-prev="${esc(a.id)}">预览解析</button>
+          <a class="mini-btn" style="text-decoration:none" href="/api/files/${esc(a.id)}/download">下载</a>
+          <button class="mini-btn" data-quote-att="${esc(a.id)}">引用到群</button>
+          <button class="mini-btn" data-reparse="${esc(a.id)}">重解析</button>
+          <button class="mini-btn" style="color:var(--danger)" data-del-att="${esc(a.id)}">删除</button>
+        </div>
+      </div>`).join("")}</div>` : `<div style="color:var(--text-muted)">群文件柜为空，拖文件进聊天窗即可上传。</div>`;
+
+    $("cabinetList").querySelectorAll("[data-prev]").forEach((b) => b.onclick = () => openFilePreview(b.dataset.prev));
+    $("cabinetList").querySelectorAll("[data-reparse]").forEach((b) => b.onclick = async () => {
+      await api(`/api/files/${b.dataset.reparse}/reparse`, { method: "POST" });
+      loadFiles();
+    });
+    $("cabinetList").querySelectorAll("[data-del-att]").forEach((b) => b.onclick = async () => {
+      await api(`/api/files/${b.dataset.delAtt}`, { method: "DELETE" });
+      loadFiles();
+    });
+    $("cabinetList").querySelectorAll("[data-quote-att]").forEach((b) => b.onclick = () => {
+      const att = state.files.find((x) => x.id === b.dataset.quoteAtt);
+      if (att) {
+        state.pendingAttachments.push(att);
+        renderPendingFiles();
+        switchView("chat");
+      }
+    });
+  }
+
+  function renderRuns() {
+    $("runsTableWrap").innerHTML = state.runs.length ? `
+      <table class="data-table">
+        <thead><tr><th>成员</th><th>模型</th><th>状态</th><th>轮次</th><th>耗时</th><th>Token (入/出)</th><th>缓存命中</th><th>时间</th><th>操作</th></tr></thead>
+        <tbody>
+        ${state.runs.map((r) => {
+          const cs = computeCacheStats(r.input_tokens, r.cache_read_tokens, r.cache_hit_rate);
+          const cacheHtml = cs
+            ? (cs.pct != null
+                ? `${esc(cs.countStr)} (<span class="cache-stat-pct">${cs.pct}%</span>)`
+                : esc(cs.countStr))
+            : "-";
+          return `
+          <tr>
+            <td>${esc(r.member_id)}</td>
+            <td>${esc(r.model_used || "默认")}</td>
+            <td><span class="status-pill ${esc(r.status)}">${esc(r.status)}</span></td>
+            <td>hop ${r.hop}</td>
+            <td>${r.duration_ms != null ? (r.duration_ms / 1000).toFixed(1) + "s" : "-"}</td>
+            <td>${r.input_tokens != null ? fmtInt(r.input_tokens) : "-"} / ${r.output_tokens != null ? fmtInt(r.output_tokens) : "-"}</td>
+            <td class="cache-stat-cell" title="${cs ? esc(cs.title) : ""}">${cacheHtml}</td>
+            <td>${fmtTime(r.created_at)}</td>
+            <td>
+              <button class="mini-link-btn" data-open-run="${esc(r.id)}">详情</button>
+              ${r.status === "running" || r.status === "queued"
+                ? `<button class="mini-link-btn" style="color:var(--danger);margin-left:6px" data-kill-run="${esc(r.id)}">取消</button>`
+                : (() => {
+                    const st = getRetryButtonState(r.id, "重试");
+                    return `<button class="mini-link-btn" style="margin-left:6px" data-retry-run="${esc(r.id)}" ${st.disabled ? "disabled" : ""}>${esc(st.label)}</button>`;
+                  })()}
+            </td>
+          </tr>`;
+        }).join("")}
+        </tbody>
+      </table>` : `<div style="color:var(--text-muted)">暂无运行记录。</div>`;
+    $("runsTableWrap").querySelectorAll("[data-open-run]").forEach((b) => b.onclick = () => openRunModal(b.dataset.openRun));
+    $("runsTableWrap").querySelectorAll("[data-kill-run]").forEach((b) => b.onclick = async () => {
+      b.disabled = true;
+      try { await api(`/api/runs/${b.dataset.killRun}/cancel`, { method: "POST" }); loadRuns(); }
+      finally { b.disabled = false; }
+    });
+    $("runsTableWrap").querySelectorAll("[data-retry-run]").forEach((b) => b.onclick = () => triggerRetry(b.dataset.retryRun));
+  }
+
+  async function loadAdaptersPane() {
+    $("adaptersPane").innerHTML = `<div style="color:var(--text-muted)">正在探测本机 Harness…</div>`;
+    const list = await api("/api/health/adapters");
+    state.modelCatalog = await api("/api/models/catalog");
+    const mcpSnippet = JSON.stringify({
+      mcpServers: {
+        "agent-group": {
+          command: "f:\\dev\\agent-group\\.venv\\Scripts\\python.exe",
+          args: ["-m", "agent_group", "mcp"],
+          env: { AGENT_GROUP_URL: window.location.origin }
+        }
+      }
+    }, null, 2);
+    $("adaptersPane").innerHTML = list.map((a) => `
+      <div class="adapter-card">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <strong>${esc(a.harness)}</strong>
+          <span class="status-pill ${a.available ? "succeeded" : "cancelled"}">${a.available ? "可用" : "未安装 / MCP 模式"}</span>
+        </div>
+        <div style="font-size:12.5px;color:var(--text-sub);margin-top:6px">${esc(a.detail)}</div>
+        ${a.binary_path ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">路径: <code>${esc(a.binary_path)}</code> ${a.version ? `· 版本: ${esc(a.version)}` : ""}</div>` : ""}
+        <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">发现可选模型数: ${a.models?.length || 0}</div>
+      </div>`).join("") + `
+      <div class="adapter-card">
+        <strong>Qoder CN / 桌面端活会话 MCP 接入配置</strong>
+        <div style="font-size:12.5px;color:var(--text-sub);margin:6px 0">将以下配置填入 Qoder CN / Antigravity / Codex 的 MCP 设置，即可让桌面活会话进群发言：</div>
+        <pre>${esc(mcpSnippet)}</pre>
+      </div>`;
+  }
+
+  // ── Modals ─────────────────────────────────────────────────────────────────
+
+  function openModal(title, bodyHtml, opts = {}) {
+    if (typeof state.modalCleanup === "function") {
+      try { state.modalCleanup(); } catch {}
+      state.modalCleanup = null;
+    }
+    $("modalTitle").textContent = title;
+    $("modalBody").innerHTML = bodyHtml;
+    $("modalCard").classList.toggle("wide", !!opts.wide);
+    $("modalBackdrop").hidden = false;
+  }
+  function showToast(message, type = "info", durationMs = 3200) {
+    const container = $("toastContainer");
+    if (!container) return;
+    const el = document.createElement("div");
+    el.className = `toast-item ${type}`;
+    el.textContent = String(message || "");
+    container.appendChild(el);
+    setTimeout(() => {
+      el.classList.add("leaving");
+      setTimeout(() => el.remove(), 220);
+    }, durationMs);
+  }
+
+  function closeModal() {
+    if (typeof state.modalCleanup === "function") {
+      try { state.modalCleanup(); } catch {}
+      state.modalCleanup = null;
+    }
+    $("modalCard").classList.remove("wide");
+    $("modalBackdrop").hidden = true;
+  }
+
+  function buildGroupedModelSelectHtml(selectId, options, currentVal, placeholderText) {
+    const groups = new Map();
+    for (const o of options) {
+      const gname = o.group || "可选模型";
+      if (!groups.has(gname)) groups.set(gname, []);
+      groups.get(gname).push(o);
+    }
+    const optsHtml = [`<option value="">${esc(placeholderText)}</option>`];
+    const hasCurrent = options.some((o) => o.id === currentVal);
+    if (currentVal && !hasCurrent) {
+      optsHtml.push(`<option value="${esc(currentVal)}" selected>${esc(currentVal)}（自定义）</option>`);
+    }
+    for (const [gname, list] of groups.entries()) {
+      const inner = list.map((o) => `<option value="${esc(o.id)}" ${o.id === currentVal ? "selected" : ""}>${esc(o.label)}</option>`).join("");
+      optsHtml.push(`<optgroup label="${esc(gname)}">${inner}</optgroup>`);
+    }
+    return `<select id="${esc(selectId)}">${optsHtml.join("")}</select>`;
+  }
+
+  function renderAvatarEditorPreview(el, { url, color, text }) {
+    if (!el) return;
+    el.style.background = color || "#0099ff";
+    if (url) {
+      el.innerHTML = `<img src="${esc(url)}" alt="${esc(text || "?")}" onerror="this.parentElement.textContent=this.alt" />`;
+    } else {
+      el.textContent = text || "?";
+    }
+  }
+
+  function buildBuiltinAvatarGridHtml(avatars, selectedUrl) {
+    if (!avatars.length) return `<span class="form-hint">暂无内置头像</span>`;
+    return avatars.map((a) => `
+      <button type="button" class="builtin-avatar-opt${selectedUrl === a.url ? " selected" : ""}" data-builtin-url="${esc(a.url)}" title="${esc(a.name)}">
+        <img src="${esc(a.url)}" alt="${esc(a.name)}" />
+        <span>${esc(a.name.replace(/\.[^.]+$/, ""))}</span>
+      </button>`).join("");
+  }
+
+  async function openOwnerProfileModal() {
+    const avatars = await loadBuiltinAvatars();
+    const o = state.owner || {};
+    let selectedUrl = o.avatar_url || null;
+    let selectedColor = o.color || "#0099ff";
+    let pendingFile = null;
+    let previewObjectUrl = null;
+
+    openModal("群主资料卡片", `
+      <div class="avatar-editor-box">
+        <div class="avatar-preview-col">
+          <div class="avatar avatar-me avatar-lg" id="ownPreview" style="background:${esc(selectedColor)}"></div>
+          <span class="form-hint" id="ownAvatarStatus">${selectedUrl ? "已选图片" : "色块文字"}</span>
+        </div>
+        <div class="avatar-controls-col">
+          <div class="avatar-upload-row">
+            <button type="button" class="mini-btn" id="ownUploadBtn">上传本地图片</button>
+            <input type="file" id="ownFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+            <button type="button" class="mini-btn" id="ownClearBtn">仅用色块文字</button>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-field">
+              <label>群主昵称</label>
+              <input id="ownName" maxlength="32" value="${esc(o.display_name || "群主")}" placeholder="群主" />
+            </div>
+            <div class="form-field">
+              <label>头像文字（最多 4 字）</label>
+              <input id="ownText" maxlength="4" value="${esc(o.avatar_text || "主")}" placeholder="主" />
+            </div>
+          </div>
+          <div class="color-swatch-row" id="ownSwatches">
+            ${AVATAR_COLORS.map((c) => `<button type="button" class="color-swatch${c.toLowerCase() === selectedColor.toLowerCase() ? " active" : ""}" data-swatch="${c}" style="background:${c}" title="${c}"></button>`).join("")}
+            <input type="color" id="ownColorInput" value="${esc(selectedColor)}" title="自定义颜色" style="width:26px;height:22px;padding:0;border:none;background:transparent;cursor:pointer" />
+          </div>
+        </div>
+      </div>
+      <div class="form-field">
+        <label>选择内置头像</label>
+        <div class="builtin-avatar-grid" id="ownBuiltins">${buildBuiltinAvatarGridHtml(avatars, selectedUrl)}</div>
+      </div>
+      <div class="modal-form-error" id="ownErr" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="mini-btn" id="ownCancel">取消</button>
+        <button type="button" class="btn-primary" id="ownSave">保存资料</button>
+      </div>
+    `);
+
+    const revokePreview = () => {
+      if (previewObjectUrl) {
+        URL.revokeObjectURL(previewObjectUrl);
+        previewObjectUrl = null;
+      }
+    };
+    state.modalCleanup = revokePreview;
+
+    const refreshPreview = () => {
+      const nameVal = ($("ownName").value || "").trim() || "群主";
+      const txt = ($("ownText").value || "").trim() || nameVal.slice(0, 1) || "主";
+      renderAvatarEditorPreview($("ownPreview"), {
+        url: previewObjectUrl || selectedUrl,
+        color: selectedColor,
+        text: txt,
+      });
+      $("ownAvatarStatus").textContent = pendingFile ? "待上传本地图" : selectedUrl ? "已选图片" : "色块文字";
+      $("ownBuiltins").querySelectorAll(".builtin-avatar-opt").forEach((el) => {
+        el.classList.toggle("selected", !pendingFile && el.dataset.builtinUrl === selectedUrl);
+      });
+      $("ownSwatches").querySelectorAll(".color-swatch").forEach((el) => {
+        el.classList.toggle("active", el.dataset.swatch.toLowerCase() === selectedColor.toLowerCase());
+      });
+    };
+    refreshPreview();
+
+    $("ownUploadBtn").onclick = () => $("ownFileInput").click();
+    $("ownFileInput").onchange = (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      revokePreview();
+      pendingFile = f;
+      previewObjectUrl = URL.createObjectURL(f);
+      refreshPreview();
+    };
+    $("ownClearBtn").onclick = () => {
+      revokePreview();
+      pendingFile = null;
+      selectedUrl = null;
+      $("ownFileInput").value = "";
+      refreshPreview();
+    };
+    $("ownName").oninput = refreshPreview;
+    $("ownText").oninput = refreshPreview;
+    $("ownColorInput").oninput = (e) => { selectedColor = e.target.value; refreshPreview(); };
+    $("ownSwatches").querySelectorAll(".color-swatch").forEach((sw) => {
+      sw.onclick = () => {
+        selectedColor = sw.dataset.swatch;
+        $("ownColorInput").value = selectedColor;
+        refreshPreview();
+      };
+    });
+    $("ownBuiltins").querySelectorAll(".builtin-avatar-opt").forEach((btn) => {
+      btn.onclick = () => {
+        revokePreview();
+        pendingFile = null;
+        selectedUrl = btn.dataset.builtinUrl;
+        $("ownFileInput").value = "";
+        refreshPreview();
+      };
+    });
+    $("ownCancel").onclick = closeModal;
+    $("ownSave").onclick = async () => {
+      const btn = $("ownSave");
+      const errBox = $("ownErr");
+      errBox.hidden = true;
+      const displayName = ($("ownName").value || "").trim() || "群主";
+      const avatarText = ($("ownText").value || "").trim() || displayName.slice(0, 1) || "主";
+      btn.disabled = true;
+      btn.textContent = "保存中…";
+      try {
+        let updated;
+        if (pendingFile) {
+          await api("/api/owner", {
+            method: "PATCH",
+            body: JSON.stringify({
+              display_name: displayName,
+              avatar_text: avatarText,
+              color: selectedColor,
+            }),
+          });
+          const fd = new FormData();
+          fd.append("file", pendingFile);
+          updated = await api("/api/owner/avatar", { method: "POST", body: fd });
+        } else {
+          updated = await api("/api/owner", {
+            method: "PATCH",
+            body: JSON.stringify({
+              display_name: displayName,
+              avatar_text: avatarText,
+              color: selectedColor,
+              avatar_url: selectedUrl || "",
+            }),
+          });
+        }
+        if (updated && typeof updated === "object") {
+          state.owner = {
+            display_name: updated.display_name || displayName,
+            avatar_text: updated.avatar_text || avatarText,
+            color: updated.color || selectedColor,
+            avatar_url: updated.avatar_url || null,
+          };
+        }
+        renderOwnerRail();
+        renderMessages(false);
+        closeModal();
+        showToast("已更新群主资料卡片", "success");
+      } catch (err) {
+        errBox.textContent = `保存失败：${err.message}`;
+        errBox.hidden = false;
+        btn.disabled = false;
+        btn.textContent = "保存资料";
+      }
+    };
+  }
+
+  async function openAvatarPickerModal(member) {
+    if (!member) return;
+    const avatars = await loadBuiltinAvatars();
+    let selectedUrl = member.avatar_url || null;
+    let selectedColor = member.color || "#0099ff";
+    let pendingFile = null;
+    let previewObjectUrl = null;
+
+    openModal(`更换头像 · ${member.display_name}`, `
+      <div class="avatar-editor-box">
+        <div class="avatar-preview-col">
+          <div class="avatar avatar-lg" id="avPickPreview" style="background:${esc(selectedColor)}"></div>
+          <span class="form-hint">512×512 PNG</span>
+        </div>
+        <div class="avatar-controls-col">
+          <div class="avatar-upload-row">
+            <button type="button" class="mini-btn" id="avPickUploadBtn">上传本地图片</button>
+            <input type="file" id="avPickFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+            <button type="button" class="mini-btn" id="avPickClearBtn">仅用色块文字</button>
+          </div>
+          <div class="form-field">
+            <label>头像文字（最多 2-3 字）</label>
+            <input id="avPickText" maxlength="4" value="${esc(member.avatar_text || member.id.slice(0, 2).toUpperCase())}" />
+          </div>
+          <div class="color-swatch-row" id="avPickSwatches">
+            ${AVATAR_COLORS.map((c) => `<button type="button" class="color-swatch${c === selectedColor ? " active" : ""}" data-swatch="${c}" style="background:${c}" title="${c}"></button>`).join("")}
+            <input type="color" id="avPickColorInput" value="${esc(selectedColor)}" title="自定义颜色" style="width:26px;height:22px;padding:0;border:none;background:transparent;cursor:pointer" />
+          </div>
+        </div>
+      </div>
+      <div class="form-field">
+        <label>选择内置头像</label>
+        <div class="builtin-avatar-grid" id="avPickBuiltins">${buildBuiltinAvatarGridHtml(avatars, selectedUrl)}</div>
+      </div>
+      <div class="modal-form-error" id="avPickErr" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="mini-btn" id="avPickCancel">取消</button>
+        <button type="button" class="btn-primary" id="avPickSave">保存头像</button>
+      </div>
+    `);
+
+    const revokePreview = () => {
+      if (previewObjectUrl) {
+        URL.revokeObjectURL(previewObjectUrl);
+        previewObjectUrl = null;
+      }
+    };
+    state.modalCleanup = revokePreview;
+
+    const refreshPreview = () => {
+      const txt = ($("avPickText").value || "").trim() || member.id.slice(0, 2).toUpperCase();
+      renderAvatarEditorPreview($("avPickPreview"), { url: previewObjectUrl || selectedUrl, color: selectedColor, text: txt });
+      $("avPickBuiltins").querySelectorAll(".builtin-avatar-opt").forEach((el) => {
+        el.classList.toggle("selected", !pendingFile && el.dataset.builtinUrl === selectedUrl);
+      });
+      $("avPickSwatches").querySelectorAll(".color-swatch").forEach((el) => {
+        el.classList.toggle("active", el.dataset.swatch.toLowerCase() === selectedColor.toLowerCase());
+      });
+    };
+    refreshPreview();
+
+    $("avPickUploadBtn").onclick = () => $("avPickFileInput").click();
+    $("avPickFileInput").onchange = (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      revokePreview();
+      pendingFile = f;
+      previewObjectUrl = URL.createObjectURL(f);
+      refreshPreview();
+    };
+    $("avPickClearBtn").onclick = () => {
+      revokePreview();
+      pendingFile = null;
+      selectedUrl = null;
+      $("avPickFileInput").value = "";
+      refreshPreview();
+    };
+    $("avPickText").oninput = refreshPreview;
+    $("avPickColorInput").oninput = (e) => { selectedColor = e.target.value; refreshPreview(); };
+    $("avPickSwatches").querySelectorAll(".color-swatch").forEach((sw) => {
+      sw.onclick = () => {
+        selectedColor = sw.dataset.swatch;
+        $("avPickColorInput").value = selectedColor;
+        refreshPreview();
+      };
+    });
+    $("avPickBuiltins").querySelectorAll(".builtin-avatar-opt").forEach((btn) => {
+      btn.onclick = () => {
+        revokePreview();
+        pendingFile = null;
+        selectedUrl = btn.dataset.builtinUrl;
+        $("avPickFileInput").value = "";
+        refreshPreview();
+      };
+    });
+    $("avPickCancel").onclick = closeModal;
+    $("avPickSave").onclick = async () => {
+      const btn = $("avPickSave");
+      const errBox = $("avPickErr");
+      errBox.hidden = true;
+      btn.disabled = true;
+      btn.textContent = "保存中…";
+      try {
+        const avatarText = ($("avPickText").value || "").trim() || member.id.slice(0, 2).toUpperCase();
+        if (pendingFile) {
+          await api(`/api/members/${member.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ color: selectedColor, avatar_text: avatarText }),
+          });
+          const fd = new FormData();
+          fd.append("file", pendingFile);
+          await api(`/api/members/${member.id}/avatar`, { method: "POST", body: fd });
+        } else {
+          await api(`/api/members/${member.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({
+              color: selectedColor,
+              avatar_text: avatarText,
+              avatar_url: selectedUrl || "",
+            }),
+          });
+        }
+        await syncMembersAfterChange();
+        closeModal();
+        showToast(`已更新「${member.display_name}」的头像`, "success");
+      } catch (err) {
+        errBox.textContent = `保存失败：${err.message}`;
+        errBox.hidden = false;
+        btn.disabled = false;
+        btn.textContent = "保存头像";
+      }
+    };
+  }
+
+  async function openEmployeeModal(mode = "create", member = null) {
+    const isEdit = mode === "edit";
+    const isClone = mode === "clone";
+    const avatars = await loadBuiltinAvatars();
+
+    const defaultId = isEdit
+      ? member.id
+      : isClone
+        ? `${member.id}-copy`.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32)
+        : "";
+    const defaultName = isEdit
+      ? member.display_name
+      : isClone
+        ? `${member.display_name} 副本`
+        : "";
+    const defaultTitle = (isEdit || isClone) ? (member.group_title || "") : "";
+    let currentHarness = (isEdit || isClone) ? (member.harness || "codex") : "codex";
+    const defaultModel = (isEdit || isClone) ? (member.model || "") : "";
+    const defaultApiBase = (isEdit || isClone) ? (member.api_base || "") : "";
+    const defaultApiKeyEnv = (isEdit || isClone) ? (member.api_key_env || "") : "";
+    const defaultRole = (isEdit || isClone) ? (member.role_prompt || "") : "";
+    const defaultTimeout = (isEdit || isClone) ? (member.timeout_sec ?? 180) : 180;
+    let selectedColor = (isEdit || isClone) ? (member.color || "#0099ff") : "#0099ff";
+    let selectedAvatarUrl = (isEdit || isClone) ? (member.avatar_url || null) : null;
+    const defaultAvatarText = (isEdit || isClone) ? (member.avatar_text || "") : "";
+    let pendingAvatarFile = null;
+    let previewObjectUrl = null;
+
+    const modalTitle = isEdit
+      ? `编辑员工 · ${member.display_name}`
+      : isClone
+        ? `克隆员工 · 来自 @${member.id}`
+        : "新建员工（空白表单）";
+
+    const harnessOptionsHtml = HARNESS_OPTIONS.map((h) => `<option value="${esc(h.id)}" ${h.id === currentHarness ? "selected" : ""}>${esc(h.label)}</option>`).join("");
+    // Include custom harness if an existing member uses one outside the default list
+    const extraHarnessHtml = HARNESS_OPTIONS.some((h) => h.id === currentHarness)
+      ? ""
+      : `<option value="${esc(currentHarness)}" selected>${esc(currentHarness)}（当前）</option>`;
+
+    openModal(modalTitle, `
+      <div class="form-grid-2">
+        <div class="form-field">
+          <label>员工 ID（必填，[a-z0-9_-]{1,32}）</label>
+          <input id="empId" value="${esc(defaultId)}" placeholder="如：deepseek-r1 / reviewer_a" ${isEdit ? "readonly" : ""} />
+        </div>
+        <div class="form-field">
+          <label>昵称（必填）</label>
+          <input id="empName" value="${esc(defaultName)}" placeholder="群聊显示名称" />
+        </div>
+      </div>
+      <div class="form-grid-2">
+        <div class="form-field">
+          <label>专属头衔</label>
+          <input id="empTitle" value="${esc(defaultTitle)}" placeholder="如：群主助理 / 审查员" />
+        </div>
+        <div class="form-field">
+          <label>超时时间（秒）</label>
+          <input id="empTimeout" type="number" min="10" max="1800" value="${esc(defaultTimeout)}" />
+        </div>
+      </div>
+      <div class="form-grid-2">
+        <div class="form-field">
+          <label>底座 Harness</label>
+          <select id="empHarness">${extraHarnessHtml}${harnessOptionsHtml}</select>
+        </div>
+        <div class="form-field">
+          <label>接入类型（自动联动）</label>
+          <div class="adapter-auto-badge" id="empAdapterBadge">${esc(adapterTypeForHarness(currentHarness))}</div>
+        </div>
+      </div>
+      <div class="form-field" id="empModelField">
+        <label>模型（按渠道下拉选择，或手动输入）</label>
+        <div id="empModelSelectWrap"></div>
+        <input id="empModelInput" value="${esc(defaultModel)}" placeholder="留空表示跟随底座默认模型；也可直接输入 provider/model" />
+      </div>
+      <div class="openai-compat-box" id="empOpenaiBox" ${currentHarness === "openai_compat" ? "" : "hidden"}>
+        <div class="sec-label">OpenAI 兼容 API 配置（仅存环境变量名，不存明文 API Key）</div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label>API Base URL</label>
+            <input id="empApiBase" value="${esc(defaultApiBase)}" placeholder="https://api.deepseek.com/v1" />
+          </div>
+          <div class="form-field">
+            <label>API Key 环境变量名</label>
+            <input id="empApiKeyEnv" value="${esc(defaultApiKeyEnv)}" placeholder="DEEPSEEK_API_KEY（本地端点可留空）" />
+          </div>
+        </div>
+      </div>
+      <div class="form-field">
+        <label>RP 性格与职责人设</label>
+        <textarea id="empRole" rows="4" placeholder="描述该员工的性格、口吻、擅长领域与分工…">${esc(defaultRole)}</textarea>
+      </div>
+      <div class="form-field">
+        <label>头像设置（支持上传本地图片自动裁 512×512 PNG / 内置头像 / 色块文字）</label>
+        <div class="avatar-editor-box">
+          <div class="avatar-preview-col">
+            <div class="avatar avatar-lg" id="empAvatarPreview" style="background:${esc(selectedColor)}"></div>
+            <span class="form-hint" id="empAvatarStatus">${selectedAvatarUrl ? "已选图片" : "色块文字"}</span>
+          </div>
+          <div class="avatar-controls-col">
+            <div class="avatar-upload-row">
+              <button type="button" class="mini-btn" id="empUploadAvatarBtn">上传本地图片</button>
+              <input type="file" id="empAvatarFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+              <button type="button" class="mini-btn" id="empClearAvatarBtn">仅用色块文字</button>
+              <input id="empAvatarText" maxlength="4" value="${esc(defaultAvatarText)}" placeholder="文字如 AI" style="width:84px;padding:4px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg-panel);font-size:12px" />
+            </div>
+            <div class="color-swatch-row" id="empColorSwatches">
+              ${AVATAR_COLORS.map((c) => `<button type="button" class="color-swatch${c.toLowerCase() === selectedColor.toLowerCase() ? " active" : ""}" data-swatch="${c}" style="background:${c}" title="${c}"></button>`).join("")}
+              <input type="color" id="empColorInput" value="${esc(selectedColor)}" title="自定义颜色" style="width:26px;height:22px;padding:0;border:none;background:transparent;cursor:pointer" />
+            </div>
+            <div class="builtin-avatar-grid" id="empBuiltinAvatars">${buildBuiltinAvatarGridHtml(avatars, selectedAvatarUrl)}</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-form-error" id="empFormErr" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="mini-btn" id="empCancelBtn">取消</button>
+        <button type="button" class="btn-primary" id="empSaveBtn">${isEdit ? "保存修改" : isClone ? "克隆员工" : "创建员工"}</button>
+      </div>
+    `, { wide: true });
+
+    const revokePreview = () => {
+      if (previewObjectUrl) {
+        URL.revokeObjectURL(previewObjectUrl);
+        previewObjectUrl = null;
+      }
+    };
+    state.modalCleanup = revokePreview;
+
+    const rebuildModelSelect = (harness) => {
+      const wrap = $("empModelSelectWrap");
+      const isMcp = harness === "mcp_live";
+      if (isMcp) {
+        wrap.innerHTML = `<div class="form-hint">MCP 活会话由桌面端自行控制模型，无需在此指定。</div>`;
+        $("empModelInput").placeholder = "MCP 活会话由桌面端控制";
+        return;
+      }
+      const options = state.modelCatalog[harness] || [];
+      wrap.innerHTML = buildGroupedModelSelectHtml("empModelSelect", options, $("empModelInput").value.trim(), "跟随底座默认 / 下拉按渠道选择");
+      $("empModelInput").placeholder = harness === "openai_compat"
+        ? "如 deepseek-chat / gpt-4o-mini / qwen2.5-coder"
+        : "留空表示跟随底座默认模型；也可直接输入 provider/model";
+      const sel = $("empModelSelect");
+      if (sel) sel.onchange = () => { $("empModelInput").value = sel.value; };
+    };
+
+    const syncHarnessUI = () => {
+      const h = $("empHarness").value;
+      currentHarness = h;
+      $("empAdapterBadge").textContent = adapterTypeForHarness(h);
+      $("empOpenaiBox").hidden = h !== "openai_compat";
+      rebuildModelSelect(h);
+    };
+
+    const refreshAvatarPreview = () => {
+      const idVal = ($("empId").value || "").trim();
+      const txt = ($("empAvatarText").value || "").trim() || (idVal ? idVal.slice(0, 2).toUpperCase() : "AI");
+      renderAvatarEditorPreview($("empAvatarPreview"), {
+        url: previewObjectUrl || selectedAvatarUrl,
+        color: selectedColor,
+        text: txt,
+      });
+      $("empAvatarStatus").textContent = pendingAvatarFile ? "待上传本地图" : selectedAvatarUrl ? "已选图片" : "色块文字";
+      $("empBuiltinAvatars").querySelectorAll(".builtin-avatar-opt").forEach((el) => {
+        el.classList.toggle("selected", !pendingAvatarFile && el.dataset.builtinUrl === selectedAvatarUrl);
+      });
+      $("empColorSwatches").querySelectorAll(".color-swatch").forEach((el) => {
+        el.classList.toggle("active", el.dataset.swatch.toLowerCase() === selectedColor.toLowerCase());
+      });
+    };
+
+    syncHarnessUI();
+    refreshAvatarPreview();
+
+    $("empHarness").onchange = syncHarnessUI;
+    $("empId").oninput = refreshAvatarPreview;
+    $("empAvatarText").oninput = refreshAvatarPreview;
+    $("empUploadAvatarBtn").onclick = () => $("empAvatarFileInput").click();
+    $("empAvatarFileInput").onchange = (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      revokePreview();
+      pendingAvatarFile = f;
+      previewObjectUrl = URL.createObjectURL(f);
+      refreshAvatarPreview();
+    };
+    $("empClearAvatarBtn").onclick = () => {
+      revokePreview();
+      pendingAvatarFile = null;
+      selectedAvatarUrl = null;
+      $("empAvatarFileInput").value = "";
+      refreshAvatarPreview();
+    };
+    $("empColorInput").oninput = (e) => { selectedColor = e.target.value; refreshAvatarPreview(); };
+    $("empColorSwatches").querySelectorAll(".color-swatch").forEach((sw) => {
+      sw.onclick = () => {
+        selectedColor = sw.dataset.swatch;
+        $("empColorInput").value = selectedColor;
+        refreshAvatarPreview();
+      };
+    });
+    $("empBuiltinAvatars").querySelectorAll(".builtin-avatar-opt").forEach((btn) => {
+      btn.onclick = () => {
+        revokePreview();
+        pendingAvatarFile = null;
+        selectedAvatarUrl = btn.dataset.builtinUrl;
+        $("empAvatarFileInput").value = "";
+        refreshAvatarPreview();
+      };
+    });
+    $("empCancelBtn").onclick = closeModal;
+
+    $("empSaveBtn").onclick = async () => {
+      const errBox = $("empFormErr");
+      errBox.hidden = true;
+      const id = ($("empId").value || "").trim().toLowerCase();
+      const displayName = ($("empName").value || "").trim();
+      const groupTitle = ($("empTitle").value || "").trim() || "群友";
+      const harness = $("empHarness").value;
+      const adapterType = adapterTypeForHarness(harness);
+      const modelVal = ($("empModelInput").value || "").trim();
+      const apiBaseVal = harness === "openai_compat" ? (($("empApiBase").value || "").trim() || null) : null;
+      const apiKeyEnvVal = harness === "openai_compat" ? (($("empApiKeyEnv").value || "").trim() || null) : null;
+      const rolePrompt = $("empRole").value || "";
+      const timeoutSec = Math.max(10, Math.min(1800, Number($("empTimeout").value) || 180));
+      const avatarText = ($("empAvatarText").value || "").trim() || id.slice(0, 2).toUpperCase();
+
+      if (!isEdit && !MEMBER_ID_RE.test(id)) {
+        errBox.textContent = "员工 ID 格式不正确：仅支持小写字母、数字、下划线和短横线（1-32 位）。";
+        errBox.hidden = false;
+        return;
+      }
+      if (!displayName) {
+        errBox.textContent = "请填写员工昵称。";
+        errBox.hidden = false;
+        return;
+      }
+
+      const btn = $("empSaveBtn");
+      btn.disabled = true;
+      btn.textContent = "提交中…";
+      try {
+        let targetId = id;
+        if (mode === "create") {
+          await api("/api/members", {
+            method: "POST",
+            body: JSON.stringify({
+              id,
+              display_name: displayName,
+              group_title: groupTitle,
+              adapter_type: adapterType,
+              harness,
+              color: selectedColor,
+              avatar_text: avatarText,
+              avatar_url: selectedAvatarUrl,
+              role_prompt: rolePrompt,
+              model: modelVal || null,
+              api_base: apiBaseVal,
+              api_key_env: apiKeyEnvVal,
+              timeout_sec: timeoutSec,
+            }),
+          });
+        } else if (mode === "clone") {
+          const cloned = await api(`/api/members/${member.id}/clone`, {
+            method: "POST",
+            body: JSON.stringify({
+              new_id: id,
+              display_name: displayName,
+              group_title: groupTitle,
+              model: modelVal || null,
+              role_prompt: rolePrompt,
+            }),
+          });
+          targetId = cloned?.id || id;
+          await api(`/api/members/${targetId}`, {
+            method: "PATCH",
+            body: JSON.stringify({
+              harness,
+              adapter_type: adapterType,
+              color: selectedColor,
+              avatar_text: avatarText,
+              avatar_url: selectedAvatarUrl || "",
+              api_base: apiBaseVal,
+              clear_api_base: !apiBaseVal,
+              api_key_env: apiKeyEnvVal,
+              clear_api_key_env: !apiKeyEnvVal,
+              timeout_sec: timeoutSec,
+            }),
+          });
+        } else {
+          await api(`/api/members/${member.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({
+              display_name: displayName,
+              group_title: groupTitle,
+              adapter_type: adapterType,
+              harness,
+              color: selectedColor,
+              avatar_text: avatarText,
+              avatar_url: selectedAvatarUrl || "",
+              role_prompt: rolePrompt,
+              model: modelVal || null,
+              clear_model: !modelVal,
+              api_base: apiBaseVal,
+              clear_api_base: !apiBaseVal,
+              api_key_env: apiKeyEnvVal,
+              clear_api_key_env: !apiKeyEnvVal,
+              timeout_sec: timeoutSec,
+            }),
+          });
+          targetId = member.id;
+        }
+
+        if (pendingAvatarFile) {
+          const fd = new FormData();
+          fd.append("file", pendingAvatarFile);
+          await api(`/api/members/${targetId}/avatar`, { method: "POST", body: fd });
+        }
+
+        await syncMembersAfterChange();
+        closeModal();
+        showToast(
+          mode === "create" ? `已创建员工 @${targetId}` : mode === "clone" ? `已克隆生成 @${targetId}` : `已保存 @${targetId}`,
+          "success"
+        );
+      } catch (err) {
+        errBox.textContent = `操作失败：${err.message}`;
+        errBox.hidden = false;
+        btn.disabled = false;
+        btn.textContent = isEdit ? "保存修改" : isClone ? "克隆员工" : "创建员工";
+      }
+    };
+  }
+
+  async function openInviteMemberModal() {
+    if (!state.currentGroupId) {
+      showToast("请先选择一个群聊", "error");
+      return;
+    }
+    await loadAllMembers();
+    const inGroupIds = new Set(state.members.map((m) => m.id));
+    const candidates = state.allMembers.filter((m) => !inGroupIds.has(m.id));
+    if (!candidates.length) {
+      openModal("拉人进群", `
+        <div class="contacts-empty" style="padding:20px 8px">
+          通讯录中所有员工都已在本群内啦。
+        </div>
+        <div class="modal-actions" style="justify-content:space-between">
+          <button type="button" class="mini-btn" id="invNewEmpBtn">＋ 新建员工</button>
+          <button type="button" class="btn-primary" id="invCloseBtn">关闭</button>
+        </div>
+      `);
+      $("invCloseBtn").onclick = closeModal;
+      $("invNewEmpBtn").onclick = () => openEmployeeModal("create");
+      return;
+    }
+
+    openModal(`拉人进群 · ${state.currentGroup?.name || ""}`, `
+      <div class="form-hint">勾选要拉入本群的通讯录员工：</div>
+      <div class="invite-checklist" id="inviteChecklist">
+        ${candidates.map((m) => `
+          <label class="invite-check-row" data-inv-row="${esc(m.id)}">
+            <input type="checkbox" value="${esc(m.id)}" />
+            ${renderAvatar(m, "avatar-sm")}
+            <div class="invite-check-info">
+              <div class="invite-check-top">
+                <strong>${esc(m.display_name)}</strong>
+                <span class="contact-id">@${esc(m.id)}</span>
+                ${m.group_title ? `<span class="qq-title-badge" style="background:${esc(m.color || "#0099ff")}">${esc(m.group_title)}</span>` : ""}
+                <span class="harness-chip ${esc(m.harness || "")}">${esc(m.harness || m.adapter_type)}</span>
+              </div>
+              <div class="invite-check-sub">${esc(m.adapter_type === "mcp_live" ? "MCP 活会话" : (m.model || "默认模型"))}${m.api_base ? ` · ${esc(m.api_base)}` : ""}</div>
+            </div>
+          </label>`).join("")}
+      </div>
+      <div class="modal-form-error" id="invErr" hidden></div>
+      <div class="modal-actions" style="justify-content:space-between">
+        <button type="button" class="mini-btn" id="invNewEmpBtn">＋ 新建员工</button>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="mini-btn" id="invCancelBtn">取消</button>
+          <button type="button" class="btn-primary" id="invConfirmBtn" disabled>拉入所选 (0)</button>
+        </div>
+      </div>
+    `);
+
+    const syncInvBtn = () => {
+      const checked = [...$("inviteChecklist").querySelectorAll('input[type="checkbox"]:checked')];
+      $("inviteChecklist").querySelectorAll(".invite-check-row").forEach((row) => {
+        row.classList.toggle("checked", !!row.querySelector("input")?.checked);
+      });
+      const btn = $("invConfirmBtn");
+      btn.disabled = checked.length === 0;
+      btn.textContent = `拉入所选 (${checked.length})`;
+    };
+    $("inviteChecklist").querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      cb.addEventListener("change", syncInvBtn);
+    });
+    $("invCancelBtn").onclick = closeModal;
+    $("invNewEmpBtn").onclick = () => openEmployeeModal("create");
+    $("invConfirmBtn").onclick = async () => {
+      const ids = [...$("inviteChecklist").querySelectorAll('input[type="checkbox"]:checked')].map((i) => i.value);
+      if (!ids.length) return;
+      const btn = $("invConfirmBtn");
+      const errBox = $("invErr");
+      errBox.hidden = true;
+      btn.disabled = true;
+      btn.textContent = "拉入中…";
+      const results = await Promise.allSettled(
+        ids.map((mid) => api(`/api/groups/${state.currentGroupId}/members/add`, {
+          method: "POST",
+          body: JSON.stringify({ member_id: mid }),
+        }))
+      );
+      const okCount = results.filter((r) => r.status === "fulfilled").length;
+      const failed = results.filter((r) => r.status === "rejected");
+      await syncMembersAfterChange();
+      if (failed.length) {
+        errBox.textContent = `成功拉入 ${okCount} 人，失败 ${failed.length} 人：${failed[0].reason?.message || "未知错误"}`;
+        errBox.hidden = false;
+        btn.disabled = false;
+        syncInvBtn();
+      } else {
+        closeModal();
+        showToast(`已拉入 ${okCount} 位员工进群`, "success");
+      }
+    };
+  }
+
+  async function openMemberProfile(memberId) {
+    const m = memberById(memberId);
+    if (!m) return;
+    const options = state.modelCatalog[m.harness] || [];
+    const isMcp = m.adapter_type === "mcp_live";
+    const isAdmin = isGroupAdmin(m.id);
+    const groupSelectHtml = isMcp ? "" : buildGroupedModelSelectHtml("pfGroupModelSelect", options, m.model_override || "", "跟随全局默认 / 下拉按渠道选择");
+    const globalSelectHtml = isMcp ? "" : buildGroupedModelSelectHtml("pfGlobalModelSelect", options, m.model || "", "跟随 CLI 默认 / 下拉按渠道选择");
+    openModal(`群资料卡片 · ${m.display_name}`, `
+      <div class="profile-hero">
+        ${renderAvatar(m, "avatar-lg")}
+        <div>
+          <div style="font-size:16px;font-weight:700;display:flex;align-items:center;gap:6px;flex-wrap:wrap">${esc(m.display_name)}${renderAdminBadge(m.id)}<span class="qq-title-badge" style="background:${esc(m.color)}">${esc(m.effective_group_title)}</span></div>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:3px">@${esc(m.id)} · ${esc(m.harness || m.adapter_type)} · ${esc(m.adapter_type)} · 会话模式: ${esc(m.context_mode)}</div>
+        </div>
+      </div>
+      <div class="profile-actions-bar">
+        <button type="button" class="mini-btn" id="pfChangeAvatar">换头像</button>
+        <button type="button" class="mini-btn admin-btn" id="pfToggleAdmin">${isAdmin ? "卸任管理员" : "设为群管理员"}</button>
+        <button type="button" class="mini-btn" id="pfCloneEmp">克隆员工</button>
+        <button type="button" class="mini-btn danger" id="pfKickMember">请出本群</button>
+      </div>
+      <div class="form-field">
+        <label>本群专属头衔</label>
+        <input id="pfTitle" value="${esc(m.title_override || m.group_title)}" />
+      </div>
+      <div class="form-field">
+        <label>模型（本群覆盖，留空则用全局默认：${esc(m.model || "CLI 默认")}）</label>
+        ${groupSelectHtml}
+        <input id="pfGroupModel" value="${esc(m.model_override || "")}" placeholder="${isMcp ? "MCP 活会话由桌面端控制" : "已选完整 provider/model，也可手动输入"}" />
+      </div>
+      <div class="form-field">
+        <label>全局默认模型</label>
+        ${globalSelectHtml}
+        <input id="pfGlobalModel" value="${esc(m.model || "")}" placeholder="留空表示跟随 CLI 默认模型" />
+      </div>
+      <div class="form-field">
+        <label>RP 性格与职责人设（本群）</label>
+        <textarea id="pfRole" rows="4">${esc(m.effective_role_prompt)}</textarea>
+      </div>
+      <div class="form-field" style="flex-direction:row;align-items:center;gap:14px">
+        <label><input id="pfEnabled" type="checkbox" ${m.effective_enabled ? "checked" : ""} /> 启用该成员</label>
+        <label style="margin-left:auto">超时(秒) <input id="pfTimeout" type="number" min="10" max="1800" value="${m.timeout_sec}" style="width:84px" /></label>
+      </div>
+      <div class="modal-actions" style="justify-content:space-between">
+        <button class="mini-btn" id="pfResetSession">重置会话记忆</button>
+        <div style="display:flex;gap:8px">
+          <button class="mini-btn" id="pfCancel">关闭</button>
+          <button class="btn-primary" id="pfSave">保存</button>
+        </div>
+      </div>
+    `);
+    $("pfCancel").onclick = closeModal;
+    $("pfChangeAvatar").onclick = () => openAvatarPickerModal(m);
+    $("pfToggleAdmin").onclick = async () => {
+      const btn = $("pfToggleAdmin");
+      btn.disabled = true;
+      try {
+        const payload = isAdmin
+          ? { member_id: null }
+          : { member_id: m.id, admin_mode: state.currentGroup?.admin_mode || "proactive" };
+        const updatedGroup = await api(`/api/groups/${state.currentGroupId}/admin`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (updatedGroup && typeof updatedGroup === "object") {
+          state.currentGroup = updatedGroup;
+        }
+        renderGroupHeader();
+        renderMembers();
+        renderMessages(false);
+        renderDrafts(false);
+        loadGroups().catch(() => {});
+        closeModal();
+        showToast(isAdmin ? `已卸任「${m.display_name}」的群管理员` : `已任命「${m.display_name}」为群管理员`, "success");
+      } catch (err) {
+        btn.disabled = false;
+        showToast(`操作失败：${err.message}`, "error");
+      }
+    };
+    $("pfCloneEmp").onclick = () => openEmployeeModal("clone", m);
+    $("pfKickMember").onclick = async () => {
+      if (!confirm(`确定将「${m.display_name}」(@${m.id}) 请出本群？\n（仅移出当前群聊，不会从通讯录删除。）`)) return;
+      try {
+        await api(`/api/groups/${state.currentGroupId}/members/${m.id}`, { method: "DELETE" });
+        await syncMembersAfterChange();
+        closeModal();
+        showToast(`已将 @${m.id} 请出本群`, "success");
+      } catch (err) {
+        showToast(`操作失败：${err.message}`, "error");
+      }
+    };
+    const gSel = $("pfGroupModelSelect");
+    if (gSel) gSel.onchange = () => { $("pfGroupModel").value = gSel.value; };
+    const glSel = $("pfGlobalModelSelect");
+    if (glSel) glSel.onchange = () => { $("pfGlobalModel").value = glSel.value; };
+    $("pfResetSession").onclick = async () => {
+      await api(`/api/groups/${state.currentGroupId}/members/${m.id}/reset-session`, { method: "POST" });
+      closeModal();
+    };
+    $("pfSave").onclick = async () => {
+      const gmVal = $("pfGlobalModel").value.trim();
+      await api(`/api/members/${m.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ model: gmVal || null, clear_model: !gmVal, timeout_sec: Number($("pfTimeout").value) || 180 }),
+      });
+      const ovVal = $("pfGroupModel").value.trim();
+      await api(`/api/groups/${state.currentGroupId}/members/${m.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          model_override: ovVal || null,
+          clear_model_override: !ovVal,
+          title_override: $("pfTitle").value.trim() || null,
+          role_override: $("pfRole").value,
+          enabled_override: $("pfEnabled").checked,
+        }),
+      });
+      state.members = await api(`/api/groups/${state.currentGroupId}/members`);
+      renderMembers();
+      closeModal();
+    };
+  }
+
+  async function openRunModal(runId) {
+    const r = await api(`/api/runs/${runId}`);
+    const cs = computeCacheStats(r.input_tokens, r.cache_read_tokens, r.cache_hit_rate);
+    const cacheDetail = cs ? `${cs.countStr} / ${cs.pct != null ? cs.pct + "%" : "-"}` : "- / -";
+    openModal(`Run 详情 · ${r.id}`, `
+      <div style="font-size:12.5px">成员: <strong>${esc(r.member_id)}</strong> · 模型: <code>${esc(r.model_used || "default")}</code> · 状态: <span class="status-pill ${esc(r.status)}">${esc(r.status)}</span></div>
+      <div style="font-size:12px;color:var(--text-muted)">耗时: ${r.duration_ms ?? "-"} ms · Token 入/出: ${r.input_tokens != null ? fmtInt(r.input_tokens) : "-"} / ${r.output_tokens != null ? fmtInt(r.output_tokens) : "-"} · 缓存读取 Token / 命中率: <span class="${cs && cs.pct != null ? "cache-stat-pct" : ""}">${esc(cacheDetail)}</span></div>
+      ${r.error_summary ? `<div style="color:var(--danger);font-size:12.5px">错误: ${esc(r.error_summary)}</div>` : ""}
+      <div class="form-field"><label>完整 Prompt</label><div class="code-box">${esc(r.prompt_text || "(空)")}</div></div>
+      <div class="form-field"><label>Stdout</label><div class="code-box">${esc(r.stdout_text || "(空)")}</div></div>
+      <div class="form-field"><label>Stderr</label><div class="code-box">${esc(r.stderr_text || "(空)")}</div></div>
+      <div class="modal-actions">
+        ${r.status === "running" || r.status === "queued"
+          ? `<button class="btn-danger" id="rmCancel">取消任务</button>`
+          : (() => {
+              const st = getRetryButtonState(runId, "重新执行");
+              return `<button class="btn-primary" id="rmRetry" data-run-id="${esc(runId)}" ${st.disabled ? "disabled" : ""}>${esc(st.label)}</button>`;
+            })()}
+      </div>
+    `);
+    const rc = $("rmCancel");
+    if (rc) rc.onclick = async () => {
+      rc.disabled = true;
+      try { await api(`/api/runs/${runId}/cancel`, { method: "POST" }); closeModal(); }
+      finally { rc.disabled = false; }
+    };
+    const rr = $("rmRetry");
+    if (rr) rr.onclick = async () => {
+      const ok = await triggerRetry(runId);
+      if (ok) closeModal();
+    };
+  }
+
+  async function openFilePreview(attId) {
+    const a = await api(`/api/files/${attId}/preview`);
+    openModal(`文件预览 · ${a.original_name}`, `
+      <div style="font-size:12px;color:var(--text-sub)">类型: ${a.source_type === "local_ref" ? "本机路径引用" : "群文件柜上传"} · ${fmtSize(a.size_bytes)} · 解析器: <code>${esc(a.parser_used)}</code> · 状态: ${esc(a.parse_status)}</div>
+      <div style="font-size:11.5px;color:var(--text-muted);word-break:break-all">原件: ${esc(a.storage_path)}</div>
+      ${a.thumb_path ? `<img src="/api/files/${esc(a.id)}/thumb" style="max-width:100%;max-height:220px;object-fit:contain;border-radius:8px;background:var(--bg-hover)" />` : ""}
+      <div class="code-box">${esc(a.extracted_text || "(无提取文本)")}</div>
+      <div class="modal-actions">
+        <a class="btn-primary" style="text-decoration:none" href="/api/files/${esc(a.id)}/download">下载原件</a>
+      </div>
+    `);
+  }
+
+  function buildGroupModeFieldsHtml(prefix, triggerMode = "smart", accessMode = "readonly") {
+    const tVal = TRIGGER_MODES[triggerMode] ? triggerMode : "smart";
+    const aVal = ACCESS_MODES[accessMode] ? accessMode : "readonly";
+    return `
+      <div class="form-field">
+        <label>触发模式（无 @ 时如何路由）</label>
+        <select id="${prefix}TriggerMode">
+          <option value="smart" ${tVal === "smart" ? "selected" : ""}>智能接话（默认：自动路由给上一位或相关成员）</option>
+          <option value="mention" ${tVal === "mention" ? "selected" : ""}>严格 @（只有被 @ 的成员才会回复）</option>
+          <option value="all" ${tVal === "all" ? "selected" : ""}>全员回复（每条消息默认触发全部启用成员）</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>工作区权限模式</label>
+        <select id="${prefix}AccessMode">
+          <option value="readonly" ${aVal === "readonly" ? "selected" : ""}>🛡 只读排查（默认：禁止写入与危险参数）</option>
+          <option value="workspace_write" ${aVal === "workspace_write" ? "selected" : ""}>✏️ 工作区读写（允许修改绑定工作区内的文件）</option>
+          <option value="full_access" ${aVal === "full_access" ? "selected" : ""}>⚡ 完全权限（danger-full-access）</option>
+        </select>
+      </div>
+      <div class="access-warning-box" id="${prefix}AccessWarn" ${aVal === "full_access" ? "" : "hidden"}>
+        ⚠️ <strong>高风险提示（danger-full-access）：</strong>完全权限模式会放开 CLI 危险参数（如 <code>danger-full-access</code>、<code>--dangerously-skip-permissions</code>），Agent 可直接执行命令、修改/删除文件且跳过审批。仅在你完全信任当前群聊与任务时开启！
+      </div>
+    `;
+  }
+
+  function bindAccessWarnToggle(prefix) {
+    const sel = $(`${prefix}AccessMode`);
+    const warn = $(`${prefix}AccessWarn`);
+    if (sel && warn) {
+      sel.onchange = () => { warn.hidden = sel.value !== "full_access"; };
+    }
+  }
+
+  function openGroupSettings(focusFieldId = null) {
+    const g = state.currentGroup;
+    if (!g) return;
+    const prevAvatarUrl = g.avatar_url || null;
+    const prevAdminId = g.admin_member_id || null;
+    const prevAdminMode = g.admin_mode || "proactive";
+    let selectedAvatarUrl = prevAvatarUrl;
+    let pendingAvatarFile = null;
+    let previewObjectUrl = null;
+    let avatarDirty = false;
+
+    const adminOptionsHtml = [
+      `<option value="" ${!prevAdminId ? "selected" : ""}>无（不设群管理员）</option>`,
+      ...state.members.map((m) => {
+        const hint = m.adapter_type === "mcp_live" ? "（MCP 活会话）" : !m.effective_enabled ? "（已禁用）" : "";
+        return `<option value="${esc(m.id)}" ${m.id === prevAdminId ? "selected" : ""}>${esc(m.display_name)} (@${esc(m.id)})${hint}</option>`;
+      }),
+    ].join("");
+
+    openModal("群设置", `
+      <div class="form-field">
+        <label>群头像</label>
+        <div class="avatar-editor-box">
+          <div class="avatar-preview-col">
+            <div class="avatar-group avatar-group-lg" id="gsAvatarPreview"></div>
+            <span class="form-hint" id="gsAvatarStatus">${prevAvatarUrl ? "已设置图片" : "默认首字"}</span>
+          </div>
+          <div class="avatar-controls-col">
+            <div class="avatar-upload-row">
+              <button type="button" class="mini-btn" id="gsAvatarUploadBtn">上传群头像</button>
+              <input type="file" id="gsAvatarFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+              <button type="button" class="mini-btn" id="gsAvatarBuiltinBtn">选内置图</button>
+              <button type="button" class="mini-btn" id="gsAvatarResetBtn">恢复默认</button>
+            </div>
+            <div class="form-hint">圆角方形 QQ 群头像，上传图片自动裁切为 512×512 PNG。</div>
+          </div>
+        </div>
+        <div class="builtin-avatar-grid" id="gsAvatarBuiltins" style="margin-top:6px" hidden></div>
+      </div>
+      <div class="form-field"><label>群名称</label><input id="gsName" value="${esc(g.name)}" /></div>
+      <div class="form-field"><label>群公告</label><textarea id="gsAnn" rows="3">${esc(g.announcement)}</textarea></div>
+      <div class="form-field"><label>绑定工作区路径（可选）</label><input id="gsWs" value="${esc(g.workspace_path || "")}" placeholder="如 F:\\dev\\my-project" /></div>
+      <div class="form-grid-2">
+        <div class="form-field">
+          <label>群管理员</label>
+          <select id="gsAdminMember">${adminOptionsHtml}</select>
+        </div>
+        <div class="form-field">
+          <label>主持强度</label>
+          <select id="gsAdminMode">
+            <option value="proactive" ${prevAdminMode === "proactive" ? "selected" : ""}>全程主动主持（默认）</option>
+            <option value="light" ${prevAdminMode === "light" ? "selected" : ""}>轻度主持</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-hint" style="margin-top:-6px">全程主动主持：其他成员回复未 @ 时自动请管理员审视并推进或收口；轻度主持：仅无 @ 发消息路由或点「推进」按钮时主持。</div>
+      ${buildGroupModeFieldsHtml("gs", g.trigger_mode || "smart", g.access_mode || "readonly")}
+      <div class="form-field">
+        <label>RP 氛围模式</label>
+        <select id="gsRp">
+          <option value="light" ${g.rp_mode === "light" ? "selected" : ""}>轻度 RP（推荐：自然 AI 娘性格 + 清晰结论）</option>
+          <option value="rich" ${g.rp_mode === "rich" ? "selected" : ""}>丰富 RP（更鲜活互怼接梗 + 保证事实准确）</option>
+          <option value="off" ${g.rp_mode === "off" ? "selected" : ""}>严肃工程（关闭角色口癖）</option>
+        </select>
+      </div>
+      <div class="form-field"><label>自动接力轮数上限</label><input id="gsHops" type="number" min="1" max="50" value="${g.max_relay_hops}" /></div>
+      <div class="modal-form-error" id="gsErr" hidden></div>
+      <div class="modal-actions" style="justify-content:space-between">
+        <button class="btn-danger" id="gsDel">删除群聊</button>
+        <div style="display:flex;gap:8px">
+          <button class="mini-btn" id="gsCancel">取消</button>
+          <button class="btn-primary" id="gsSave">保存</button>
+        </div>
+      </div>
+    `);
+
+    const revokePreview = () => {
+      if (previewObjectUrl) {
+        URL.revokeObjectURL(previewObjectUrl);
+        previewObjectUrl = null;
+      }
+    };
+    state.modalCleanup = revokePreview;
+
+    const refreshGroupAvatarPreview = () => {
+      const previewEl = $("gsAvatarPreview");
+      const fallback = (($("gsName")?.value || g.name || "群").trim().slice(0, 1) || "群");
+      const url = previewObjectUrl || selectedAvatarUrl;
+      if (previewEl) {
+        if (url) {
+          previewEl.innerHTML = `<img src="${esc(url)}" alt="${esc(fallback)}" onerror="this.parentElement.textContent=this.alt" />`;
+        } else {
+          previewEl.textContent = fallback;
+        }
+      }
+      const statusEl = $("gsAvatarStatus");
+      if (statusEl) {
+        statusEl.textContent = pendingAvatarFile ? "待上传本地图" : selectedAvatarUrl ? "已设置图片" : "默认首字";
+      }
+      $("gsAvatarBuiltins")?.querySelectorAll(".builtin-avatar-opt").forEach((el) => {
+        el.classList.toggle("selected", !pendingAvatarFile && el.dataset.builtinUrl === selectedAvatarUrl);
+      });
+    };
+    refreshGroupAvatarPreview();
+
+    const bindBuiltinClickHandlers = () => {
+      $("gsAvatarBuiltins")?.querySelectorAll(".builtin-avatar-opt").forEach((btn) => {
+        btn.onclick = () => {
+          revokePreview();
+          pendingAvatarFile = null;
+          selectedAvatarUrl = btn.dataset.builtinUrl;
+          avatarDirty = true;
+          $("gsAvatarFileInput").value = "";
+          refreshGroupAvatarPreview();
+        };
+      });
+    };
+
+    $("gsName").oninput = refreshGroupAvatarPreview;
+    $("gsAvatarUploadBtn").onclick = () => $("gsAvatarFileInput").click();
+    $("gsAvatarFileInput").onchange = (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      revokePreview();
+      pendingAvatarFile = f;
+      avatarDirty = true;
+      previewObjectUrl = URL.createObjectURL(f);
+      refreshGroupAvatarPreview();
+    };
+    $("gsAvatarBuiltinBtn").onclick = async () => {
+      const grid = $("gsAvatarBuiltins");
+      if (!grid) return;
+      if (!grid.hidden) {
+        grid.hidden = true;
+        return;
+      }
+      const avatars = await loadBuiltinAvatars();
+      grid.innerHTML = buildBuiltinAvatarGridHtml(avatars, pendingAvatarFile ? null : selectedAvatarUrl);
+      bindBuiltinClickHandlers();
+      grid.hidden = false;
+    };
+    $("gsAvatarResetBtn").onclick = () => {
+      revokePreview();
+      pendingAvatarFile = null;
+      selectedAvatarUrl = null;
+      avatarDirty = true;
+      $("gsAvatarFileInput").value = "";
+      refreshGroupAvatarPreview();
+    };
+    $("gsCancel").onclick = closeModal;
+
+    bindAccessWarnToggle("gs");
+    if (focusFieldId && $(focusFieldId)) {
+      setTimeout(() => $(focusFieldId)?.focus(), 30);
+    }
+    $("gsSave").onclick = async () => {
+      const btn = $("gsSave");
+      const errBox = $("gsErr");
+      errBox.hidden = true;
+      btn.disabled = true;
+      btn.textContent = "保存中…";
+      try {
+        const patchBody = {
+          name: $("gsName").value.trim() || g.name,
+          announcement: $("gsAnn").value,
+          workspace_path: $("gsWs").value.trim() || null,
+          trigger_mode: $("gsTriggerMode").value,
+          access_mode: $("gsAccessMode").value,
+          rp_mode: $("gsRp").value,
+          max_relay_hops: Number($("gsHops").value) || 6,
+        };
+        if (avatarDirty && !pendingAvatarFile) {
+          patchBody.avatar_url = selectedAvatarUrl || "";
+        }
+        let latestGroup = await api(`/api/groups/${g.id}`, {
+          method: "PATCH",
+          body: JSON.stringify(patchBody),
+        });
+        if (pendingAvatarFile) {
+          const fd = new FormData();
+          fd.append("file", pendingAvatarFile);
+          latestGroup = await api(`/api/groups/${g.id}/avatar`, { method: "POST", body: fd });
+        }
+        const nextAdminId = ($("gsAdminMember").value || "").trim() || null;
+        const nextAdminMode = $("gsAdminMode").value || "proactive";
+        if (nextAdminId !== prevAdminId || nextAdminMode !== prevAdminMode) {
+          latestGroup = await api(`/api/groups/${g.id}/admin`, {
+            method: "POST",
+            body: JSON.stringify({ member_id: nextAdminId, admin_mode: nextAdminMode }),
+          });
+        }
+        if (latestGroup && typeof latestGroup === "object" && state.currentGroupId === g.id) {
+          state.currentGroup = latestGroup;
+        }
+        await loadGroups();
+        renderGroupHeader();
+        renderMembers();
+        renderMessages(false);
+        renderDrafts(false);
+        closeModal();
+        showToast("已保存群设置", "success");
+      } catch (err) {
+        errBox.textContent = `保存失败：${err.message}`;
+        errBox.hidden = false;
+        btn.disabled = false;
+        btn.textContent = "保存";
+      }
+    };
+    $("gsDel").onclick = async () => {
+      if (!confirm("确定删除该群聊及全部历史记录？")) return;
+      await api(`/api/groups/${g.id}`, { method: "DELETE" });
+      state.currentGroupId = null;
+      await loadGroups();
+      if (state.groups.length) await selectGroup(state.groups[0].id);
+      closeModal();
+    };
+  }
+
+  async function openNewGroupModal() {
+    if (!state.allMembers || !state.allMembers.length) {
+      try { state.allMembers = await api("/api/members"); } catch {}
+    }
+    const roster = state.allMembers || [];
+    const memberChecks = roster.length ? roster.map((m) => `
+      <label class="invite-row" style="padding:5px 8px">
+        <input type="checkbox" class="ng-member-cb" value="${esc(m.id)}" />
+        ${renderAvatar(m, "avatar-sm")}
+        <span style="flex:1;min-width:0"><strong>${esc(m.display_name)}</strong> <small style="color:var(--text-muted)">@${esc(m.id)} · ${esc(m.harness)}</small></span>
+      </label>`).join("") : `<div style="font-size:12px;color:var(--text-muted)">通讯录暂无员工</div>`;
+    openModal("新建协作群", `
+      <div class="form-field"><label>群名称</label><input id="ngName" placeholder="如：架构评审群 / 周末闲聊群" /></div>
+      <div class="form-field">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <label>选择初始群成员（留空则创建空群，之后可点 + 拉人）</label>
+          <span style="display:flex;gap:8px">
+            <button type="button" class="mini-link-btn" id="ngSelectAll">全选</button>
+            <button type="button" class="mini-link-btn" id="ngSelectNone">清空</button>
+          </span>
+        </div>
+        <div class="invite-list" style="max-height:170px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:4px">${memberChecks}</div>
+      </div>
+      <div class="form-field"><label>群公告（可选）</label><textarea id="ngAnn" rows="2"></textarea></div>
+      <div class="form-field"><label>绑定工作区（可选）</label><input id="ngWs" placeholder="如 F:\\dev\\agent-group" /></div>
+      ${buildGroupModeFieldsHtml("ng", "smart", "readonly")}
+      <div class="form-field"><label>RP 模式</label><select id="ngRp"><option value="light">轻度 RP（默认）</option><option value="rich">丰富 RP</option><option value="off">严肃工程</option></select></div>
+      <div class="form-field"><label>自动接力上限（轮）</label><input id="ngHops" type="number" min="1" max="50" value="6" /></div>
+      <div class="modal-actions"><button class="btn-primary" id="ngCreate">创建</button></div>
+    `);
+    bindAccessWarnToggle("ng");
+    const selAll = $("ngSelectAll");
+    const selNone = $("ngSelectNone");
+    if (selAll) selAll.onclick = () => document.querySelectorAll(".ng-member-cb").forEach((cb) => { cb.checked = true; });
+    if (selNone) selNone.onclick = () => document.querySelectorAll(".ng-member-cb").forEach((cb) => { cb.checked = false; });
+    $("ngCreate").onclick = async () => {
+      const member_ids = [...document.querySelectorAll(".ng-member-cb:checked")].map((cb) => cb.value);
+      const g = await api("/api/groups", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("ngName").value.trim() || "新协作群",
+          announcement: $("ngAnn").value,
+          workspace_path: $("ngWs").value.trim() || null,
+          trigger_mode: $("ngTriggerMode").value,
+          access_mode: $("ngAccessMode").value,
+          rp_mode: $("ngRp").value,
+          max_relay_hops: Number($("ngHops").value) || 6,
+          member_ids,
+        }),
+      });
+      closeModal();
+      await loadGroups();
+      await selectGroup(g.id);
+      switchView("chat");
+    };
+  }
+
+  function getRoundtableCandidates() {
+    const workers = state.members.filter((m) => m.adapter_type === "cli_worker");
+    const orderRank = (id) => {
+      const idx = ROUNDTABLE_DEFAULT_ORDER.indexOf(String(id || "").toLowerCase());
+      return idx === -1 ? ROUNDTABLE_DEFAULT_ORDER.length : idx;
+    };
+    return [...workers].sort((a, b) => {
+      const ra = orderRank(a.id);
+      const rb = orderRank(b.id);
+      if (ra !== rb) return ra - rb;
+      return String(a.id).localeCompare(String(b.id));
+    });
+  }
+
+  function openRoundtableModal() {
+    if (!state.currentGroupId) {
+      showToast("请先选择一个群聊", "error");
+      return;
+    }
+    const candidates = getRoundtableCandidates();
+    if (!candidates.length) {
+      showToast("当前群聊没有可用的 CLI Worker 成员", "error");
+      return;
+    }
+    const composerEl = $("composerInput");
+    const initialTopic = (composerEl?.value || "").trim();
+    const fromComposer = initialTopic.length > 0;
+
+    const memberCheckboxesHtml = candidates.map((m) => {
+      const checked = !!m.effective_enabled;
+      const disabledTag = checked ? "" : `<span class="rt-member-tag">已禁用</span>`;
+      const dotColor = m.color || "#0099ff";
+      return `
+        <label class="rt-member-item${checked ? " checked" : ""}" data-rt-label="${esc(m.id)}">
+          <input type="checkbox" name="rtMember" value="${esc(m.id)}" ${checked ? "checked" : ""} />
+          <span class="rt-member-dot" style="background:${esc(dotColor)}"></span>
+          <span class="rt-member-id">${esc(m.id)}</span>
+          <span class="rt-member-nick">${esc(m.display_name)}</span>
+          ${disabledTag}
+        </label>`;
+    }).join("");
+
+    openModal("🎙 圆桌互评", `
+      <div class="rt-desc">
+        按所选顺序让成员依次发言并评述上一位观点（不会额外乱发 @ 接力；点击「暂停接力」可随时中断）。
+      </div>
+      <div class="form-field">
+        <label for="rtTopic">讨论议题（可选，留空则直接围绕最近聊天上下文互评）</label>
+        <textarea id="rtTopic" rows="3" placeholder="输入希望各位依次讨论与互评的议题，留空则评述最新群消息…">${esc(initialTopic)}</textarea>
+      </div>
+      <div class="form-field">
+        <label>发言顺序勾选 <span class="rt-order-preview" id="rtOrderPreview"></span></label>
+        <div class="rt-member-list" id="rtMemberList">${memberCheckboxesHtml}</div>
+      </div>
+      <div class="rt-inline-row">
+        <div class="rt-rounds-wrap">
+          <label for="rtRounds" style="font-size:12.5px;font-weight:600;color:var(--text-sub)">轮数</label>
+          <select id="rtRounds">
+            <option value="1" selected>1 轮</option>
+            <option value="2">2 轮</option>
+            <option value="3">3 轮</option>
+          </select>
+        </div>
+        <span class="rt-tip">支持实时思考与工具调用 trace</span>
+      </div>
+      <div class="rt-error-box" id="rtErrorBox" hidden></div>
+      <div class="modal-actions">
+        <button class="mini-btn" type="button" id="rtCancelBtn">取消</button>
+        <button class="btn-primary" type="button" id="rtStartBtn">开始圆桌</button>
+      </div>
+    `);
+
+    const syncOrderPreview = () => {
+      const checkedIds = [...$("rtMemberList").querySelectorAll('input[name="rtMember"]:checked')].map((i) => i.value);
+      $("rtMemberList").querySelectorAll(".rt-member-item").forEach((lbl) => {
+        const cb = lbl.querySelector('input[name="rtMember"]');
+        lbl.classList.toggle("checked", !!cb?.checked);
+      });
+      $("rtOrderPreview").textContent = checkedIds.length ? checkedIds.join(" → ") : "请至少选择 1 位成员";
+      $("rtStartBtn").disabled = checkedIds.length === 0;
+      if (checkedIds.length > 0 && $("rtErrorBox")) $("rtErrorBox").hidden = true;
+    };
+
+    $("rtMemberList").querySelectorAll('input[name="rtMember"]').forEach((cb) => {
+      cb.addEventListener("change", syncOrderPreview);
+    });
+    syncOrderPreview();
+
+    $("rtCancelBtn").onclick = closeModal;
+    setTimeout(() => $("rtTopic")?.focus(), 25);
+
+    $("rtStartBtn").onclick = async () => {
+      const memberIds = [...$("rtMemberList").querySelectorAll('input[name="rtMember"]:checked')].map((i) => i.value);
+      const errBox = $("rtErrorBox");
+      if (!memberIds.length) {
+        errBox.textContent = "请至少勾选 1 位发言成员。";
+        errBox.hidden = false;
+        return;
+      }
+      const topic = ($("rtTopic").value || "").trim();
+      const rounds = Math.min(3, Math.max(1, Number($("rtRounds").value) || 1));
+      const payload = { member_ids: memberIds, rounds };
+      if (topic) payload.topic = topic;
+
+      const btn = $("rtStartBtn");
+      btn.disabled = true;
+      btn.textContent = "启动中…";
+      errBox.hidden = true;
+
+      try {
+        const res = await api(`/api/groups/${state.currentGroupId}/roundtable`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (fromComposer && topic && composerEl && composerEl.value.trim() === initialTopic) {
+          composerEl.value = "";
+        }
+        closeModal();
+        const orderText = Array.isArray(res?.order) && res.order.length ? res.order.join(" → ") : memberIds.join(" → ");
+        showToast(`已开启圆桌互评（${orderText}，共 ${res?.rounds || rounds} 轮）`, "success");
+      } catch (err) {
+        const msg = err?.message || "请求失败";
+        errBox.textContent = `开启圆桌失败：${msg}`;
+        errBox.hidden = false;
+        showToast(`开启圆桌失败：${msg}`, "error");
+        btn.disabled = false;
+        btn.textContent = "开始圆桌";
+      }
+    };
+  }
+
+  function openGoalModal() {
+    if (!state.currentGroupId) {
+      showToast("请先选择一个群聊", "error");
+      return;
+    }
+    const g = state.currentGroup;
+    const workers = state.members.filter((m) => m.effective_enabled && m.adapter_type === "cli_worker");
+    if (!workers.length) {
+      showToast("当前群聊没有可用的启用 CLI Worker 作为管理员", "error");
+      return;
+    }
+    const composerEl = $("composerInput");
+    const initialGoal = (composerEl?.value || "").trim();
+    const fromComposer = initialGoal.length > 0;
+    const defaultAdminId = (g?.admin_member_id && workers.some((m) => m.id === g.admin_member_id))
+      ? g.admin_member_id
+      : workers[0].id;
+    const adminOptionsHtml = workers.map((m) => {
+      const modelTxt = m.effective_model || "默认模型";
+      return `<option value="${esc(m.id)}" ${m.id === defaultAdminId ? "selected" : ""}>${esc(m.display_name)} (@${esc(m.id)}) · ${esc(modelTxt)}</option>`;
+    }).join("");
+
+    openModal("🎯 设定长程目标", `
+      <div class="rt-desc">
+        将目标交给群管理员持续推进：管理员会自动派工、审视成员回复并推进下一轮；遇到需要你拍板的决策或目标达成时会主动停下提示。
+      </div>
+      <div class="form-field">
+        <label for="goalInput">长程目标</label>
+        <textarea id="goalInput" rows="4" placeholder="描述你想达成的目标、验收标准或约束条件…">${esc(initialGoal)}</textarea>
+      </div>
+      <div class="form-grid-2">
+        <div class="form-field">
+          <label for="goalAdminSelect">主持人 / 管理员</label>
+          <select id="goalAdminSelect">${adminOptionsHtml}</select>
+        </div>
+        <div class="form-field">
+          <label for="goalMaxRounds">轮数预算（默认 40）</label>
+          <input id="goalMaxRounds" type="number" min="1" max="200" value="40" />
+        </div>
+      </div>
+      <div class="rt-error-box" id="goalErrorBox" hidden></div>
+      <div class="modal-actions">
+        <button class="mini-btn" type="button" id="goalCancelBtn">取消</button>
+        <button class="btn-primary" type="button" id="goalSubmitBtn">交给管理员推进</button>
+      </div>
+    `);
+
+    $("goalCancelBtn").onclick = closeModal;
+    setTimeout(() => $("goalInput")?.focus(), 25);
+
+    $("goalSubmitBtn").onclick = async () => {
+      const goal = ($("goalInput").value || "").trim();
+      const errBox = $("goalErrorBox");
+      if (!goal) {
+        errBox.textContent = "请先输入长程目标内容。";
+        errBox.hidden = false;
+        $("goalInput").focus();
+        return;
+      }
+      const adminMemberId = ($("goalAdminSelect").value || "").trim() || defaultAdminId;
+      const maxRounds = Math.min(200, Math.max(1, Math.round(Number($("goalMaxRounds").value) || 40)));
+      const targetGroupId = state.currentGroupId;
+      const btn = $("goalSubmitBtn");
+      btn.disabled = true;
+      btn.textContent = "启动中…";
+      errBox.hidden = true;
+
+      try {
+        const updated = await api(`/api/groups/${targetGroupId}/goal`, {
+          method: "POST",
+          body: JSON.stringify({
+            goal,
+            max_rounds: maxRounds,
+            admin_member_id: adminMemberId,
+          }),
+        });
+        if (fromComposer && composerEl && composerEl.value.trim() === initialGoal) {
+          composerEl.value = "";
+        }
+        if (updated && typeof updated === "object" && state.currentGroupId === targetGroupId) {
+          state.currentGroup = updated;
+        }
+        renderGroupHeader();
+        renderMembers();
+        renderMessages(false);
+        renderDrafts(false);
+        loadGroups().catch(() => {});
+        closeModal();
+        showToast(`已交给 @${adminMemberId} 推进长程目标（预算 ${maxRounds} 轮）`, "success");
+      } catch (err) {
+        const msg = err?.message || "请求失败";
+        errBox.textContent = `启动目标失败：${msg}`;
+        errBox.hidden = false;
+        showToast(`启动目标失败：${msg}`, "error");
+        btn.disabled = false;
+        btn.textContent = "交给管理员推进";
+      }
+    };
+  }
+
+  function openLocalPathModal() {
+    openModal("附加本机路径引用（只读）", `
+      <div style="font-size:12px;color:var(--text-sub)">输入本机任意文件绝对路径，框架将按只读方式自动识别编码并解析内容摘要（不复制原件）。</div>
+      <div class="form-field"><label>文件绝对路径</label><input id="lpInput" placeholder='例如 F:\\docs\\方案.pdf 或 "F:\\dev\\app.py"' /></div>
+      <div class="modal-actions"><button class="btn-primary" id="lpAttach">附加</button></div>
+    `);
+    $("lpAttach").onclick = async () => {
+      const p = $("lpInput").value.trim();
+      if (!p) return;
+      const att = await api(`/api/groups/${state.currentGroupId}/files/local-ref`, {
+        method: "POST", body: JSON.stringify({ path: p }),
+      });
+      state.pendingAttachments.push(att);
+      renderPendingFiles();
+      closeModal();
+      switchView("chat");
+    };
+  }
+
+  // ── Mention & Emoji Popovers ───────────────────────────────────────────────
+
+  function initEmojis() {
+    $("emojiPopover").innerHTML = EMOJIS.map((e) => `<button type="button">${e}</button>`).join("");
+    $("emojiPopover").querySelectorAll("button").forEach((b) => {
+      b.onclick = () => {
+        $("composerInput").value += b.textContent;
+        $("emojiPopover").hidden = true;
+        $("composerInput").focus();
+      };
+    });
+  }
+
+  function showMentionPopover() {
+    const pop = $("mentionPopover");
+    const items = [
+      { id: "all", display_name: "所有人 (自动 Worker)", color: "#0099ff", avatar_text: "ALL" },
+      ...state.members.filter((m) => m.effective_enabled),
+    ];
+    pop.innerHTML = items.map((m) => `
+      <button class="mention-item" type="button" data-mid="${esc(m.id)}">
+        ${m.id === "all" ? `<div class="avatar avatar-sm" style="background:#0099ff">全</div>` : renderAvatar(m, "avatar-sm")}
+        <span><strong>@${esc(m.id)}</strong> <small style="color:var(--text-muted)">${esc(m.display_name)}</small></span>
+      </button>`).join("");
+    pop.querySelectorAll(".mention-item").forEach((b) => {
+      b.onclick = () => {
+        const ta = $("composerInput");
+        if (ta.value.endsWith("@")) ta.value = ta.value.slice(0, -1);
+        ta.value += `@${b.dataset.mid} `;
+        pop.hidden = true;
+        ta.focus();
+      };
+    });
+    pop.hidden = false;
+  }
+
+  // ── Event Bindings ─────────────────────────────────────────────────────────
+
+  function bindUI() {
+    document.querySelectorAll(".rail-btn[data-view]").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
+    $("railOwnerBtn").onclick = () => openOwnerProfileModal();
+    $("themeToggle").onclick = () => {
+      const html = document.documentElement;
+      html.dataset.theme = html.dataset.theme === "dark" ? "light" : "dark";
+    };
+    $("globalSearchInput").addEventListener("input", renderGroupList);
+    $("newGroupBtn").onclick = openNewGroupModal;
+    $("importGroupBtn").onclick = () => $("importFileInput").click();
+    $("importFileInput").onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      const bundle = JSON.parse(await f.text());
+      const g = await api("/api/groups/import", { method: "POST", body: JSON.stringify(bundle) });
+      await loadGroups();
+      await selectGroup(g.id);
+      e.target.value = "";
+    };
+    $("groupSettingsBtn").onclick = () => openGroupSettings();
+    $("editAnnBtn").onclick = () => openGroupSettings("gsAnn");
+    $("chatRpBadge").onclick = () => openGroupSettings("gsRp");
+    $("accessModePill").onclick = () => openGroupSettings("gsAccessMode");
+    $("composerAccessBadge").onclick = () => openGroupSettings("gsAccessMode");
+    $("triggerModePill").onclick = () => openGroupSettings("gsTriggerMode");
+    $("sendToAllBtn").onclick = sendToAllFromHint;
+    $("dismissUnmentionedBtn").onclick = hideUnmentionedHint;
+    $("toggleRightPaneBtn").onclick = () => $("app").classList.toggle("hide-right");
+    $("togglePauseBtn").onclick = async () => {
+      await api(`/api/groups/${state.currentGroupId}`, { method: "PATCH", body: JSON.stringify({ paused: !state.currentGroup.paused }) });
+    };
+    $("continueRelayBtn").onclick = async () => {
+      await api(`/api/groups/${state.currentGroupId}/continue-relay?add_hops=6`, { method: "POST" });
+    };
+    $("adminNudgeBtn").onclick = async () => {
+      if (!state.currentGroupId) return;
+      const btn = $("adminNudgeBtn");
+      btn.disabled = true;
+      const prev = btn.textContent;
+      btn.textContent = "推进中…";
+      try {
+        await api(`/api/groups/${state.currentGroupId}/admin/nudge`, { method: "POST" });
+        showToast("已请群管理员审视进展并推进讨论", "success");
+      } catch (err) {
+        showToast(`推进失败：${err.message}`, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prev;
+      }
+    };
+    $("roundtableHeaderBtn").onclick = openRoundtableModal;
+    $("roundtableComposerBtn").onclick = openRoundtableModal;
+    $("goalBtn").onclick = openGoalModal;
+    $("summarizeBtn").onclick = async () => {
+      if (!confirm("调用默认可用 Worker 生成本群阶段性总结并置顶？")) return;
+      $("summarizeBtn").disabled = true;
+      try { await api(`/api/groups/${state.currentGroupId}/summarize`, { method: "POST", body: JSON.stringify({}) }); }
+      catch (err) { alert("总结失败：" + err.message); }
+      finally { $("summarizeBtn").disabled = false; }
+    };
+    $("exportBtn").onclick = (e) => { e.stopPropagation(); $("exportMenu").hidden = !$("exportMenu").hidden; };
+    $("exportMenu").querySelectorAll("button").forEach((b) => {
+      b.onclick = () => {
+        window.open(`/api/groups/${state.currentGroupId}/export?format=${b.dataset.export}`, "_blank");
+        $("exportMenu").hidden = true;
+      };
+    });
+    $("openSearchBtn").onclick = () => {
+      $("inGroupSearchStrip").hidden = !$("inGroupSearchStrip").hidden;
+      if (!$("inGroupSearchStrip").hidden) $("inGroupSearchInput").focus();
+    };
+    $("closeInGroupSearchBtn").onclick = () => { $("inGroupSearchStrip").hidden = true; $("searchResultsDrawer").hidden = true; };
+    $("runInGroupSearchBtn").onclick = async () => {
+      const q = $("inGroupSearchInput").value.trim();
+      const hits = await api(`/api/groups/${state.currentGroupId}/search?q=${encodeURIComponent(q)}`);
+      const drawer = $("searchResultsDrawer");
+      drawer.hidden = false;
+      drawer.innerHTML = hits.length ? hits.map((h) => `<div class="search-hit" data-hit="${h.id}"><strong>${esc(h.sender_id)}</strong>: ${esc(h.content.slice(0, 120))}</div>`).join("") : `<div style="font-size:12px;color:var(--text-muted)">未找到匹配消息</div>`;
+      drawer.querySelectorAll("[data-hit]").forEach((el) => el.onclick = () => jumpToMessage(Number(el.dataset.hit)));
+    };
+    $("pinnedText").onclick = () => { const p = state.pinnedList[state.pinnedIndex]; if (p) jumpToMessage(p.id); };
+    $("pinnedNextBtn").onclick = () => { state.pinnedIndex += 1; renderPinnedStrip(); };
+    $("sendBtn").onclick = sendMessage;
+    $("composerInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+      else if (e.key === "Escape") { $("mentionPopover").hidden = true; $("emojiPopover").hidden = true; }
+    });
+    $("composerInput").addEventListener("input", (e) => {
+      if (e.target.value.endsWith("@")) showMentionPopover();
+    });
+    $("composerInput").addEventListener("paste", async (e) => {
+      const files = [...(e.clipboardData?.files || [])];
+      if (files.length) {
+        e.preventDefault();
+        await uploadFiles(files);
+      }
+    });
+    $("uploadFileBtn").onclick = () => $("fileUploadInput").click();
+    $("cabinetUploadBtn").onclick = () => $("fileUploadInput").click();
+    $("fileUploadInput").onchange = async (e) => { await uploadFiles(e.target.files); e.target.value = ""; if ($("view-files").classList.contains("active")) loadFiles(); };
+    $("localPathBtn").onclick = openLocalPathModal;
+    $("cabinetLocalRefBtn").onclick = openLocalPathModal;
+    $("emojiBtn").onclick = (e) => { e.stopPropagation(); $("emojiPopover").hidden = !$("emojiPopover").hidden; };
+    $("mentionQuickBtn").onclick = (e) => { e.stopPropagation(); showMentionPopover(); };
+    $("cancelReplyBtn").onclick = () => { state.replyTo = null; renderReplyBar(); };
+    $("cabinetFilter").onchange = renderCabinet;
+    $("refreshRunsBtn").onclick = loadRuns;
+    $("refreshContactsBtn").onclick = loadAllMembers;
+    $("newMemberBtn").onclick = () => openEmployeeModal("create");
+    $("contactsSearchInput").addEventListener("input", renderContacts);
+    $("inviteMemberBtn").onclick = openInviteMemberModal;
+    $("reprobeBtn").onclick = loadAdaptersPane;
+    $("modalCloseBtn").onclick = closeModal;
+    $("modalBackdrop").addEventListener("click", (e) => { if (e.target === $("modalBackdrop")) closeModal(); });
+    $("lightbox").onclick = () => { $("lightbox").hidden = true; };
+
+    // Drag & drop upload
+    const chatBody = $("chatBody");
+    const overlay = $("dropOverlay");
+    chatBody.addEventListener("dragover", (e) => { e.preventDefault(); overlay.hidden = false; });
+    chatBody.addEventListener("dragleave", (e) => { if (e.target === chatBody) overlay.hidden = true; });
+    chatBody.addEventListener("drop", async (e) => {
+      e.preventDefault(); overlay.hidden = true;
+      await uploadFiles(e.dataTransfer?.files);
+    });
+
+    // Global click dismiss popovers
+    document.addEventListener("click", () => {
+      $("msgContextMenu").hidden = true;
+      $("exportMenu").hidden = true;
+      $("emojiPopover").hidden = true;
+      $("mentionPopover").hidden = true;
+    });
+
+    // Context menu actions
+    $("msgContextMenu").querySelectorAll("button").forEach((btn) => {
+      btn.onclick = async () => {
+        const m = state.contextMsg;
+        if (!m) return;
+        const act = btn.dataset.act;
+        if (act === "copy") await navigator.clipboard.writeText(m.content);
+        else if (act === "reply") { state.replyTo = m; renderReplyBar(); $("composerInput").focus(); }
+        else if (act === "pin") await api(`/api/messages/${m.id}/pin`, { method: "POST", body: JSON.stringify({ pinned: !m.pinned }) });
+        else if (act === "edit") {
+          const updated = prompt("编辑消息：", m.content);
+          if (updated != null && updated.trim()) await api(`/api/messages/${m.id}`, { method: "PATCH", body: JSON.stringify({ content: updated }) });
+        } else if (act === "rerun") await api(`/api/messages/${m.id}/rerun`, { method: "POST" });
+        else if (act === "view_run") {
+          if (m.metadata?.run_id) openRunModal(m.metadata.run_id);
+          else alert("这条消息没有关联的 Run 记录。");
+        } else if (act === "delete") await api(`/api/messages/${m.id}`, { method: "DELETE" });
+      };
+    });
+  }
+
+  init();
+})();

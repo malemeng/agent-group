@@ -1,0 +1,485 @@
+"""Context builder supporting dual-layer memory, attachments, and RP modes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from .models import Attachment, Group, MemberView, Message, WorkerSession
+from .workspace_index import (
+    _MAX_MATCH_FILES,
+    _MAX_TREE_DEPTH,
+    _MAX_TREE_ENTRIES,
+    _extract_keywords,
+    _find_matching_snippets,
+    _walk_tree,
+    build_workspace_context,
+)
+
+RP_INSTRUCTIONS = {
+    "off": (
+        "【表达模式：严肃工程】保持专业、克制、直接的工程协作语气，不要使用角色口癖或撒娇语气。"
+    ),
+    "light": (
+        "【表达模式：轻度 RP 群聊】请自然融入你的角色性格与群友语气（像熟人技术 QQ 群聊天），"
+        "允许适度的个性化口吻或轻巧玩梗，但不要喧宾夺主——技术结论、风险点、引用依据必须清晰准确。"
+    ),
+    "rich": (
+        "【表达模式：丰富 RP 群聊】请鲜活地扮演你的 AI 娘人设，积极与群里其他 AI 娘（如大肥鱼/白龙前辈/双子星猫娘/千问大小姐）自然互动、接梗或轻轻吐槽，"
+        "同时绝不牺牲技术判断的真实性与严谨度。"
+    ),
+}
+
+
+def _format_attachments(attachments: list[Attachment], *, native_images: bool) -> str:
+    if not attachments:
+        return ""
+    lines = ["【本条消息附带文件】"]
+    for idx, att in enumerate(attachments, start=1):
+        src_label = "本地路径引用" if att.source_type == "local_ref" else "群文件柜上传"
+        meta = att.extracted_meta or {}
+        is_img = bool(meta.get("is_image")) or att.mime_type.startswith("image/")
+        lines.append(
+            f"{idx}. {att.original_name} ({src_label}, {att.size_bytes} B, 状态={att.parse_status}, 解析器={att.parser_used})"
+        )
+        lines.append(f"   原件路径: {att.storage_path}")
+        if is_img and native_images and not att.original_name.lower().endswith(".svg"):
+            lines.append("   [已通过原生多模态参数直接传入原图]")
+        if att.extracted_text:
+            text = att.extracted_text.strip()
+            if len(text) > 5000:
+                text = text[:5000] + "\n   ... [摘要已截断，完整内容请按原件路径只读查看]"
+            lines.append("   内容摘要:")
+            for sub in text.splitlines():
+                lines.append(f"   {sub}")
+    return "\n".join(lines)
+
+
+def _format_message_block(msg: Message, *, native_images: bool) -> str:
+    reply_hint = ""
+    if msg.reply_to_preview:
+        reply_hint = f" [回复 {msg.reply_to_preview['sender_id']}: {msg.reply_to_preview['preview'][:60]}]"
+    header = f"[#{msg.id}] {msg.sender_id} (hop {msg.hop}){reply_hint}:"
+    parts = [header, msg.content.strip()]
+    if msg.attachments:
+        parts.append(_format_attachments(msg.attachments, native_images=native_images))
+    return "\n".join(parts)
+
+
+def _format_workspace_status(group: Group) -> str:
+    mode = group.access_mode or "readonly"
+    if group.workspace_path:
+        if mode == "full_access":
+            return f"当前群工作区: {group.workspace_path}｜权限模式: full_access（完全权限 / danger-full-access，请谨慎操作，修改前简要说明改动）"
+        if mode == "workspace_write":
+            return f"当前群工作区: {group.workspace_path}｜权限模式: workspace_write（允许在工作区内读写文件）"
+        return f"当前群工作区: {group.workspace_path}｜权限模式: readonly（只读排查，严禁修改、创建或删除任何文件）"
+    if mode == "full_access":
+        return "当前群未绑定工作区｜权限模式: full_access（仅依据群消息与附件讨论；除非用户明确要求，不要擅自改动本机文件）"
+    if mode == "workspace_write":
+        return "当前群未绑定工作区｜权限模式: workspace_write（仅依据群消息与附件讨论）"
+    return "当前群未绑定工作区｜权限模式: readonly（仅依据群消息与附件讨论，严禁修改任何本地文件）"
+
+
+def _build_roster_entries(all_members: list[MemberView]) -> list[tuple[str, str, str]]:
+    return sorted(
+        (m.id, m.display_name, m.effective_group_title)
+        for m in all_members
+        if m.effective_enabled
+    )
+
+
+def _format_roster(all_members: list[MemberView]) -> str:
+    return ", ".join(
+        f"@{mid}（{name} / 头衔:{title}）"
+        for mid, name, title in _build_roster_entries(all_members)
+    )
+
+
+def _build_rules(access_mode: str) -> list[str]:
+    rules = [
+        "1. 像真实 QQ 群发言一样直接输出你的回复正文，不要包裹多余解释或 JSON。",
+        "2. 积极协作与接力：在正文里写 @成员id 会唤醒对方接话。当另一位群友的视角、反驳、边界检查或验证确实能让结论更扎实、少走弯路时，请主动 @ 她并一句话交代希望她接什么（全局架构/方案→@agy，实现细节/边界与性价比→@dsh，代码审查/测试与验证→@codex，整理待办清单→@qoder）。普通寒暄或顺带提及请用昵称且不要加 @；也不要在没有新问题或新信息时把刚发言完的人原样 @ 回去。",
+        "3. 保持精炼高信息密度（通常 3–10 句，除非对方明确要求详细方案/清单）。",
+    ]
+    if access_mode == "readonly":
+        rules.append(
+            "4. 当前为只读模式（readonly）：无头模式下不要执行会触发权限弹窗的 shell 命令；请优先直接利用下方附带的工作区索引/匹配片段或附件摘要进行分析，如确实需要更多源码细节，请直接请用户把具体文件拖进群里或贴出路径。"
+        )
+    return rules
+
+
+def _has_active_goal(group: Group) -> bool:
+    return bool(
+        (getattr(group, "active_goal", None) or "").strip()
+        and getattr(group, "goal_status", "idle") in ("running", "waiting_user")
+    )
+
+
+def _build_goal_block(group: Group) -> str:
+    goal_text = (getattr(group, "active_goal", None) or "").strip()
+    goal_round = int(getattr(group, "goal_round", 0) or 0)
+    goal_max = int(getattr(group, "goal_max_rounds", 40) or 40)
+    status = getattr(group, "goal_status", "idle")
+    status_note = "（等待群主拍板）" if status == "waiting_user" else ""
+    return f"【当前托管目标（第 {goal_round}/{goal_max} 轮）】{status_note}\n{goal_text}"
+
+
+def _build_goal_admin_protocol() -> str:
+    return (
+        "【长程目标主持人协议】\n"
+        "当前群已开启长程目标托管。请你作为主持人自主端到端推进该目标直至完成，不要停留在空泛讨论。\n"
+        "每次发言，你必须严格执行以下三选一：\n"
+        "1. 派发具体下一步任务：在正文里使用 `@成员id` 明确指派对象、具体交付物与验收标准（对方完成后会自动汇报给你）。\n"
+        "2. 向群主求助：仅当卡在需要群主拍板的真实决策或缺少密钥/权限时，说明问题与选项，并在回复末尾附上 `[[NEED_USER]]`。\n"
+        "3. 确认目标达成：仅在核实目标已真正完成并通过验收后，给出简洁总结，并在回复末尾附上 `[[GOAL_DONE]]`。"
+    )
+
+
+def _build_goal_auto_start_hint() -> str:
+    return (
+        "【自然语言自动立项】\n"
+        "- 普通闲聊或简单问答（如“在吗”、单次咨询），直接自然回复即可，不要立项。\n"
+        "- 若群主是在让你端到端推进多步骤任务/目标（如“帮我完成……”、“推进……”、“把……修好/做完”），"
+        "请在回复中附上 `[[GOAL_START: 一句话简短目标]]`，同时用 `@成员id` 开始分工；"
+        "系统会自动开启 40 轮长程目标托管并追踪进度。"
+    )
+
+
+def _build_nl_actions_protocol() -> str:
+    return (
+        "【自然语言指令执行协议｜nl_actions_v1】\n"
+        "当群主明确要求执行群管理/目标/成员/配置操作时，请在回复末尾附上一行或多行 `[[ACTION: {...}]]` JSON 指令；系统会自动剥离标签并执行（闲聊或仅咨询时严禁输出）：\n"
+        "- 目标：`goal_start`(goal,max_rounds=40)｜`goal_pause`｜`goal_resume`｜`goal_extend`(add_rounds=40)｜`goal_done`｜`goal_clear`\n"
+        "- 协作：`start_roundtable`(topic?,member_ids?,rounds=1)｜`summarize_group`(member_id?)｜`search_messages`(query)｜`pause_relay`(paused)｜`continue_relay`(add_hops=6)\n"
+        "- 群配置：`update_group`(name?,announcement?,workspace_path?,rp_mode?,trigger_mode?,max_relay_hops?)｜`set_access_mode`(access_mode: readonly/workspace_write/full_access)｜`set_admin`(member_id,admin_mode?)\n"
+        "- 成员：`add_member_to_group`(member_id)｜`remove_member_from_group`(member_id)｜`set_member_model`(member_id,model,scope=\"group\"|\"global\")｜`set_member_title`(member_id,title)｜`set_member_role`(member_id,role_prompt)｜`reset_member_session`(member_id)\n"
+        "- 通讯录：`create_member`(id,display_name,harness,model?,group_title?,role_prompt?,api_base?,api_key_env?)｜`clone_member`(source_id,new_id,display_name?,model?,role_prompt?)\n"
+        "- 高风险（必先确认）：`delete_group`(group_id?)｜`delete_member`(member_id)｜`delete_file`(attachment_id)｜`set_access_mode`→`full_access`\n"
+        "- 规则：高风险操作**首轮严禁附带标签**，必须先复述具体对象与风险并请群主回复「确认」；仅在群主下一条明确确认后，才输出带 `\"confirmed\": true` 的标签执行。"
+    )
+
+
+def _build_admin_instructions(admin_mode: str) -> str:
+    mode_label = "全程主动主持（proactive）" if admin_mode != "light" else "轻度主持（light）"
+    return (
+        f"【群管理员职责｜{mode_label}】\n"
+        "你当前是本群的「群管理员」。\n"
+        "- 职责：负责拆解需求、点名员工分工（在正文里使用 @成员id 唤醒对方）、跟进讨论进度、检查遗漏并做阶段性收口总结；并在群主明确要求时通过下方 `[[ACTION: {...}]]` 协议代为执行群管理与配置指令。\n"
+        "- 权限边界：未收到群主明确要求前严禁擅自改动群配置、成员或权限；涉及高风险操作必须先复述风险并等待群主回复「确认」一次后再带 `\"confirmed\": true` 执行。\n"
+        "- 收口准则：若目标已达成、已有明确可执行结论，或关键分歧需要群主拍板，请明确写出“结论已收敛，请群主拍板”，并且**不要**再 @ 其他人。"
+    )
+
+
+def _build_system_header(
+    group: Group,
+    member: MemberView,
+    all_members: list[MemberView],
+    *,
+    is_admin: bool = False,
+    admin_mode: str = "proactive",
+) -> str:
+    """Build byte-stable system header (no timestamps, hops, or dynamic counts)."""
+    roster = _format_roster(all_members)
+    rp_guide = RP_INSTRUCTIONS.get(group.rp_mode, RP_INSTRUCTIONS["light"])
+    access_mode = group.access_mode or "readonly"
+    ws_line = _format_workspace_status(group)
+    rules = _build_rules(access_mode)
+
+    system_parts = [
+        f"你正在参加跨 Harness 协作 QQ 群「{group.name}」。",
+        f"你的群内身份: @{member.id}（{member.display_name}，专属头衔：{member.effective_group_title}）。",
+        member.effective_role_prompt.strip(),
+        _build_admin_instructions(admin_mode) if is_admin else "",
+        _build_nl_actions_protocol() if is_admin else "",
+        _build_goal_admin_protocol()
+        if (is_admin and _has_active_goal(group))
+        else (
+            _build_goal_auto_start_hint()
+            if (is_admin and getattr(group, "goal_status", "idle") in ("idle", "done"))
+            else ""
+        ),
+        rp_guide,
+        f"群成员名单: {roster}",
+        ws_line,
+        "群聊规则:",
+        *rules,
+    ]
+    if group.announcement.strip():
+        system_parts.append(f"群公告: {group.announcement.strip()}")
+    return "\n".join(p for p in system_parts if p)
+
+
+def compute_header_hash(
+    group: Group,
+    member: MemberView,
+    all_members: list[MemberView],
+    *,
+    is_admin: bool = False,
+    admin_mode: str = "proactive",
+) -> str:
+    """SHA-256 of canonical system header fields for cache-friendly resume deltas."""
+    payload = {
+        "group_name": group.name,
+        "member_id": member.id,
+        "member_display_name": member.display_name,
+        "member_title": member.effective_group_title,
+        "role_prompt": (member.effective_role_prompt or "").strip(),
+        "rp_mode": group.rp_mode or "light",
+        "roster": _build_roster_entries(all_members),
+        "announcement": (group.announcement or "").strip(),
+        "workspace_path": (group.workspace_path or "").strip(),
+        "access_mode": group.access_mode or "readonly",
+        "is_admin": bool(is_admin),
+        "admin_mode": admin_mode or "proactive",
+        "active_goal": (getattr(group, "active_goal", None) or "").strip(),
+        "goal_protocol_active": _has_active_goal(group),
+        "goal_can_auto_start": bool(is_admin and getattr(group, "goal_status", "idle") in ("idle", "done")),
+        "nl_actions_v1": bool(is_admin),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def compute_ws_tree_hash(workspace_path: str | None) -> str:
+    """SHA-256 of the bounded directory tree string from workspace_index when bound."""
+    if not workspace_path:
+        return ""
+    try:
+        root = Path(workspace_path)
+        if not root.exists() or not root.is_dir():
+            return ""
+        tree_lines, truncated = _walk_tree(root, max_depth=_MAX_TREE_DEPTH, max_entries=_MAX_TREE_ENTRIES)
+    except OSError:
+        return ""
+    canonical = f"{root}\n{int(truncated)}\n" + "\n".join(tree_lines)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _build_ws_snippets_only(workspace_path: str, query: str) -> str:
+    if not workspace_path or not query:
+        return ""
+    try:
+        root = Path(workspace_path)
+        if not root.exists() or not root.is_dir():
+            return ""
+        keywords = _extract_keywords(query)
+        if not keywords:
+            return ""
+        snippets = _find_matching_snippets(root, keywords, max_files=_MAX_MATCH_FILES)
+    except OSError:
+        return ""
+    if not snippets:
+        return ""
+    return "关键词匹配片段（只读预览）:\n" + "\n\n".join(snippets)
+
+
+def build_member_prompt(
+    *,
+    group: Group,
+    member: MemberView,
+    all_members: list[MemberView],
+    trigger_msg: Message,
+    messages: list[Message],
+    session: WorkerSession | None,
+    use_resume: bool,
+    native_images: bool,
+    roundtable_hint: str | None = None,
+    is_admin: bool = False,
+    admin_mode: str = "proactive",
+    admin_review_hint: str | None = None,
+) -> str:
+    """Build either cache-friendly incremental delta prompt (resume) or rolling window prompt."""
+    resuming = bool(use_resume and session and session.native_session_id)
+    if resuming and session is not None:
+        prev_header_hash = getattr(session, "header_hash", None)
+        cur_header_hash = compute_header_hash(
+            group,
+            member,
+            all_members,
+            is_admin=is_admin,
+            admin_mode=admin_mode,
+        )
+        if prev_header_hash and prev_header_hash == cur_header_hash:
+            header_block = f"【续接 @{member.id} · 规则/人设/工作区未变更】"
+        else:
+            header_block = _build_system_header(
+                group,
+                member,
+                all_members,
+                is_admin=is_admin,
+                admin_mode=admin_mode,
+            )
+    else:
+        header_block = _build_system_header(
+            group,
+            member,
+            all_members,
+            is_admin=is_admin,
+            admin_mode=admin_mode,
+        )
+
+    body_parts: list[str] = []
+    if _has_active_goal(group):
+        body_parts.append(_build_goal_block(group))
+    if group.workspace_path and Path(group.workspace_path).is_dir():
+        if resuming and session is not None:
+            prev_ws_hash = getattr(session, "ws_tree_hash", None)
+            cur_ws_hash = compute_ws_tree_hash(group.workspace_path)
+            if prev_ws_hash and cur_ws_hash and prev_ws_hash == cur_ws_hash:
+                snip_only = _build_ws_snippets_only(group.workspace_path, trigger_msg.content)
+                if snip_only:
+                    body_parts.append(f"【工作区增量片段（目录树未变更）】\n{snip_only}")
+            else:
+                ws_context = build_workspace_context(
+                    group.workspace_path,
+                    query=trigger_msg.content,
+                    max_chars=2500,
+                )
+                if ws_context:
+                    body_parts.append(f"【工作区只读索引快照】\n{ws_context}")
+        else:
+            ws_context = build_workspace_context(
+                group.workspace_path,
+                query=trigger_msg.content,
+                max_chars=6000,
+            )
+            if ws_context:
+                body_parts.append(f"【工作区只读索引快照】\n{ws_context}")
+
+    if resuming and session is not None:
+        body_parts.append("【以下是你上次发言后的群内新消息】")
+        unread = [m for m in messages if m.id > session.last_seen_msg_id and not m.deleted]
+        if not unread:
+            unread = [trigger_msg]
+        for m in unread:
+            body_parts.append(_format_message_block(m, native_images=native_images))
+    else:
+        if group.summary.strip():
+            body_parts.append(f"【群聊历史摘要】\n{group.summary.strip()}")
+        body_parts.append("【最近群聊记录】")
+        window = [m for m in messages if not m.deleted][-20:]
+        if trigger_msg not in window and all(m.id != trigger_msg.id for m in window):
+            window.append(trigger_msg)
+        for m in window:
+            body_parts.append(_format_message_block(m, native_images=native_images))
+
+    if roundtable_hint and roundtable_hint.strip():
+        body_parts.append(f"【圆桌互评】\n{roundtable_hint.strip()}")
+
+    if admin_review_hint and admin_review_hint.strip():
+        body_parts.append(f"【群管理员主持】\n{admin_review_hint.strip()}")
+
+    body_parts.append(f"\n请针对 #{trigger_msg.id}（来自 {trigger_msg.sender_id}）作出你的群内回复：")
+    return header_block + "\n\n" + "\n\n".join(body_parts)
+
+
+def build_stateless_chat_payload(
+    *,
+    group: Group,
+    member: MemberView,
+    all_members: list[MemberView],
+    trigger_msg: Message,
+    messages: list[Message],
+    native_images: bool = False,
+    roundtable_hint: str | None = None,
+    is_admin: bool = False,
+    admin_mode: str = "proactive",
+    admin_review_hint: str | None = None,
+    block_size: int = 10,
+    max_blocks: int = 6,
+) -> tuple[str, list[dict[str, str]], str]:
+    """Build (static_system, history_messages, user_turn) optimized for API prompt caching.
+
+    - `static_system` is strictly byte-stable (no timestamps, hops, or dynamic counts).
+    - `history_messages` groups prior messages into append-only fixed-ID blocks rather
+      than sliding drop per turn, keeping earlier block prefixes byte-identical.
+    """
+    static_system = _build_system_header(
+        group,
+        member,
+        all_members,
+        is_admin=is_admin,
+        admin_mode=admin_mode,
+    )
+
+    history_messages: list[dict[str, str]] = []
+    if group.summary.strip():
+        history_messages.append(
+            {
+                "role": "user",
+                "content": f"【群聊历史摘要】\n{group.summary.strip()}",
+            }
+        )
+
+    eff_block_size = max(1, int(block_size))
+    prior = [m for m in messages if not m.deleted and m.id < trigger_msg.id]
+    buckets: dict[int, list[Message]] = {}
+    for m in prior:
+        bucket_idx = m.id // eff_block_size
+        buckets.setdefault(bucket_idx, []).append(m)
+
+    sorted_keys = sorted(buckets.keys())
+    if max_blocks > 0 and len(sorted_keys) > max_blocks:
+        sorted_keys = sorted_keys[-max_blocks:]
+
+    for b_idx in sorted_keys:
+        chunk = sorted(buckets[b_idx], key=lambda x: x.id)
+        if not chunk:
+            continue
+        start_id = chunk[0].id
+        end_id = chunk[-1].id
+        lines = [f"【历史消息块 #{start_id}–#{end_id}】"]
+        for m in chunk:
+            reply_hint = ""
+            if m.reply_to_preview:
+                reply_hint = f" [回复 {m.reply_to_preview['sender_id']}: {m.reply_to_preview['preview'][:60]}]"
+            entry = f"[#{m.id}] {m.sender_id}{reply_hint}: {m.content.strip()}"
+            if m.attachments:
+                entry += "\n" + _format_attachments(m.attachments, native_images=native_images)
+            lines.append(entry)
+        history_messages.append({"role": "user", "content": "\n\n".join(lines)})
+
+    user_parts: list[str] = []
+    if _has_active_goal(group):
+        user_parts.append(_build_goal_block(group))
+    if group.workspace_path and Path(group.workspace_path).is_dir():
+        ws_context = build_workspace_context(
+            group.workspace_path,
+            query=trigger_msg.content,
+            max_chars=4000,
+        )
+        if ws_context:
+            user_parts.append(f"【工作区只读索引快照】\n{ws_context}")
+
+    user_parts.append(_format_message_block(trigger_msg, native_images=native_images))
+    if roundtable_hint and roundtable_hint.strip():
+        user_parts.append(f"【圆桌互评】\n{roundtable_hint.strip()}")
+    if admin_review_hint and admin_review_hint.strip():
+        user_parts.append(f"【群管理员主持】\n{admin_review_hint.strip()}")
+    user_parts.append(f"请针对 #{trigger_msg.id}（来自 {trigger_msg.sender_id}）作出你的群内回复：")
+    user_turn = "\n\n".join(user_parts)
+    return static_system, history_messages, user_turn
+
+
+def build_summary_prompt(*, group: Group, messages: list[Message]) -> str:
+    transcript = "\n\n".join(
+        f"[#{m.id}] {m.sender_id}: {m.content}" + (
+            f"\n  附件: {', '.join(a.original_name for a in m.attachments)}" if m.attachments else ""
+        )
+        for m in messages
+        if not m.deleted and m.msg_type in ("chat", "dispatch")
+    )
+    if len(transcript) > 18000:
+        transcript = "... [较早消息已省略] ...\n\n" + transcript[-18000:]
+    return (
+        f"请为 QQ 群「{group.name}」生成一份简洁清晰的阶段性会议纪要（Markdown 格式）。\n"
+        "结构固定为：\n"
+        "### 核心结论\n- ...\n"
+        "### 关键分歧 / 风险\n- ...\n"
+        "### 待办行动\n- ...\n"
+        "### 相关文件\n- ...\n\n"
+        "以下是群聊记录：\n\n"
+        f"{transcript}"
+    )

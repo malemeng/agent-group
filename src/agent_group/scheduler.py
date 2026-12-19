@@ -1,0 +1,1858 @@
+"""Async worker scheduler with loop guard, per-member serialization, cancel, and fault isolation."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from .actions import execute_actions, extract_actions
+from .adapters.agy import AgyAdapter
+from .adapters.base import HarnessAdapter, RunRequest
+from .adapters.codex import CodexAdapter
+from .adapters.dsh import DshAdapter
+from .adapters.openai_compat import OpenAICompatAdapter
+from .adapters.qoder_cli import QoderCliAdapter
+from .bus import EventBus
+from .config import AppSettings
+from .models import AdapterHealth, MemberView, Message, RunRecord
+from .prompt_builder import (
+    build_member_prompt,
+    build_stateless_chat_payload,
+    build_summary_prompt,
+    compute_header_hash,
+    compute_ws_tree_hash,
+)
+from .router import effective_hop_limit, parse_mentions, resolve_smart_targets
+from .store import GroupStore, utc_now
+
+logger = logging.getLogger(__name__)
+
+_GOAL_SIGNAL_RE = re.compile(r"\[\[(GOAL_DONE|NEED_USER)\]\]")
+_GOAL_START_RE = re.compile(r"\[\[GOAL_START:\s*(.*?)\s*\]\]", re.DOTALL)
+_GOAL_PREFIX_RE = re.compile(r"^\s*(?:目标\s*[：:]|/goal(?:\s+|$))\s*(.+?)\s*$", re.IGNORECASE | re.DOTALL)
+
+
+def extract_goal_signal(text: str) -> tuple[str, Literal["done", "need_user"] | None]:
+    """Strip [[GOAL_DONE]] / [[NEED_USER]] control tags and return (cleaned_text, signal)."""
+    raw = text or ""
+    matches = list(_GOAL_SIGNAL_RE.finditer(raw))
+    if not matches:
+        return raw, None
+    last_token = matches[-1].group(1)
+    signal: Literal["done", "need_user"] = "done" if last_token == "GOAL_DONE" else "need_user"
+    cleaned = _GOAL_SIGNAL_RE.sub("", raw)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, signal
+
+
+def extract_goal_start(text: str) -> tuple[str, str | None]:
+    """Strip [[GOAL_START: <title>]] tag and return (cleaned_text, title_or_none)."""
+    raw = text or ""
+    matches = list(_GOAL_START_RE.finditer(raw))
+    if not matches:
+        return raw, None
+    raw_title = " ".join((matches[-1].group(1) or "").split()).strip()
+    title = raw_title[:120].strip() if raw_title else None
+    cleaned = _GOAL_START_RE.sub("", raw)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, title
+
+
+@dataclass(slots=True)
+class ActiveRunHandle:
+    run_id: str
+    group_id: str
+    member_id: str
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task[None] | None = None
+
+
+class GroupScheduler:
+    """Orchestrates message dispatch, @mention relays, cancellations, and summaries."""
+
+    def __init__(
+        self,
+        settings: AppSettings,
+        store: GroupStore,
+        bus: EventBus,
+        adapters: dict[str, HarnessAdapter] | None = None,
+    ):
+        self.settings = settings
+        self.store = store
+        self.bus = bus
+        self.adapters: dict[str, HarnessAdapter] = adapters or {
+            "agy": AgyAdapter(),
+            "dsh": DshAdapter(),
+            "codex": CodexAdapter(),
+            "qoder_cli": QoderCliAdapter(),
+            "openai_compat": OpenAICompatAdapter(),
+        }
+        self._global_sem = asyncio.Semaphore(max(1, settings.global_concurrency))
+        self._member_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._active_runs: dict[str, ActiveRunHandle] = {}
+        self._member_runs: dict[tuple[str, str], dict[str, str]] = {}
+        self._member_status: dict[tuple[str, str], tuple[str, str | None]] = {}
+        self._health_cache: dict[str, AdapterHealth] = {}
+        self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._consecutive_admin_nudges: dict[str, int] = {}
+
+    def _supports_kwarg(self, fn: Any, name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        if name in sig.parameters:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+    def _update_run_compat(self, run_id: str, **kwargs: Any) -> RunRecord | None:
+        if "cache_read_tokens" in kwargs and not self._supports_kwarg(self.store.update_run, "cache_read_tokens"):
+            kwargs = {k: v for k, v in kwargs.items() if k != "cache_read_tokens"}
+        return self.store.update_run(run_id, **kwargs)
+
+    def _advance_cursor_compat(self, group_id: str, member_id: str, **kwargs: Any) -> None:
+        filtered = dict(kwargs)
+        for opt_key in ("header_hash", "ws_tree_hash"):
+            if opt_key in filtered and not self._supports_kwarg(self.store.advance_cursor, opt_key):
+                filtered.pop(opt_key, None)
+        self.store.advance_cursor(group_id, member_id, **filtered)
+
+    def _compute_cache_hit_rate(self, input_tokens: int | None, cache_read_tokens: int | None) -> float | None:
+        if cache_read_tokens is None or input_tokens is None or input_tokens <= 0:
+            return None
+        return round(min(1.0, max(0.0, cache_read_tokens / input_tokens)), 4)
+
+    def _persist_message_metadata(self, message_id: int, metadata: dict[str, Any]) -> None:
+        """Persist updated metadata JSON onto an existing message without altering store.py."""
+        updater = getattr(self.store, "update_message_metadata", None)
+        if callable(updater):
+            updater(message_id, metadata)
+            return
+        tx = getattr(self.store, "_tx", None)
+        if not callable(tx):
+            return
+        import json as _json
+
+        try:
+            with tx() as conn:
+                conn.execute(
+                    "UPDATE messages SET metadata_json = ? WHERE id = ?",
+                    (_json.dumps(metadata, ensure_ascii=False), message_id),
+                )
+        except Exception:
+            logger.exception("Failed to persist metadata for message %s", message_id)
+
+    def _get_member_lock(self, group_id: str, member_id: str) -> asyncio.Lock:
+        key = (group_id, member_id)
+        if key not in self._member_locks:
+            self._member_locks[key] = asyncio.Lock()
+        return self._member_locks[key]
+
+    def cleanup_group(self, group_id: str) -> None:
+        """Cancel active runs and evict per-group lock/status caches when a group is deleted."""
+        for handle in list(self._active_runs.values()):
+            if handle.group_id == group_id:
+                handle.cancel_event.set()
+        for key in [k for k in self._member_locks if k[0] == group_id]:
+            self._member_locks.pop(key, None)
+        for key in [k for k in self._member_status if k[0] == group_id]:
+            self._member_status.pop(key, None)
+        for key in [k for k in self._member_runs if k[0] == group_id]:
+            self._member_runs.pop(key, None)
+        self._consecutive_admin_nudges.pop(group_id, None)
+
+    def _is_goal_active(self, group: Any) -> bool:
+        return bool(
+            group
+            and getattr(group, "active_goal", None)
+            and getattr(group, "goal_status", "idle") == "running"
+            and not group.paused
+        )
+
+    async def _pause_goal_for_cap(
+        self,
+        group_id: str,
+        *,
+        chain_id: str,
+        hop: int,
+        trigger_msg_id: int | None = None,
+    ) -> bool:
+        cur = self.store.get_group(group_id)
+        if not cur or not self._is_goal_active(cur):
+            return False
+        updated = self.store.update_goal_state(group_id, goal_status="paused", paused=True)
+        if not updated:
+            return False
+        sys_msg = self.store.append_message(
+            group_id=group_id,
+            sender_id="system",
+            sender_type="system",
+            msg_type="system",
+            content=f"🎯 已达目标托管上限 ({updated.goal_round}/{updated.goal_max_rounds} 轮)，点击「继续 +40 轮」可延续。",
+            chain_id=chain_id,
+            hop=hop,
+            metadata={
+                "reason": "goal_max_rounds",
+                "goal_round": updated.goal_round,
+                "goal_max_rounds": updated.goal_max_rounds,
+                "trigger_msg_id": trigger_msg_id,
+            },
+        )
+        await self.bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+        await self.bus.publish("group_updated", updated.model_dump(), group_id=group_id)
+        return True
+
+    async def _dispatch_goal_admin(
+        self,
+        group_id: str,
+        trigger_msg_id: int,
+        *,
+        chain_id: str,
+        hop: int,
+        hint: str,
+    ) -> RunRecord | None:
+        group = self.store.get_group(group_id)
+        if not group or not group.admin_member_id:
+            return None
+        admin_member = self.store.get_member_view(group_id, group.admin_member_id)
+        if not admin_member or not admin_member.effective_enabled or admin_member.adapter_type != "cli_worker":
+            return None
+        existing = self.store.find_active_run(group_id, admin_member.id, trigger_msg_id)
+        if existing is not None:
+            return existing
+        run = self.store.create_run(
+            group_id=group_id,
+            member_id=admin_member.id,
+            trigger_msg_id=trigger_msg_id,
+            chain_id=chain_id,
+            hop=hop,
+            model_used=admin_member.effective_model,
+        )
+        handle = ActiveRunHandle(run_id=run.id, group_id=group_id, member_id=admin_member.id)
+        self._active_runs[run.id] = handle
+        await self.bus.publish("run_updated", run.model_dump(), group_id=group_id)
+        await self._enqueue_member_run(group_id, admin_member.id, run.id)
+        handle.task = self._spawn(
+            self._execute_run(
+                run.id,
+                trigger_msg_id,
+                handle,
+                admin_review_hint=hint,
+            )
+        )
+        return run
+
+    def get_runtime_status(self, group_id: str, member_id: str) -> tuple[str, str | None]:
+        return self._member_status.get((group_id, member_id), ("idle", None))
+
+    def enrich_member_views(self, group_id: str, views: list[MemberView]) -> list[MemberView]:
+        for v in views:
+            status, active_id = self.get_runtime_status(group_id, v.id)
+            if v.adapter_type == "cli_worker":
+                h = self._health_cache.get(v.harness)
+                if h is not None and not h.available and status == "idle":
+                    status = "unavailable"
+            v.runtime_status = status
+            v.active_run_id = active_id
+        return views
+
+    async def _set_member_status(self, group_id: str, member_id: str, status: str, active_run_id: str | None = None) -> None:
+        self._member_status[(group_id, member_id)] = (status, active_run_id)
+        await self.bus.publish(
+            "member_status",
+            {"group_id": group_id, "member_id": member_id, "status": status, "active_run_id": active_run_id},
+            group_id=group_id,
+        )
+
+    async def _enqueue_member_run(self, group_id: str, member_id: str, run_id: str) -> None:
+        key = (group_id, member_id)
+        runs = self._member_runs.setdefault(key, {})
+        runs[run_id] = "queued"
+        running_id = next((rid for rid, st in runs.items() if st == "running"), None)
+        if running_id is not None:
+            # Do not overwrite an active "running" indicator with a queued run.
+            return
+        await self._set_member_status(group_id, member_id, "queued", run_id)
+
+    async def _mark_member_run_running(self, group_id: str, member_id: str, run_id: str) -> None:
+        key = (group_id, member_id)
+        runs = self._member_runs.setdefault(key, {})
+        runs[run_id] = "running"
+        await self._set_member_status(group_id, member_id, "running", run_id)
+
+    async def _finish_member_run(self, group_id: str, member_id: str, run_id: str, terminal_status: str = "idle") -> None:
+        key = (group_id, member_id)
+        runs = self._member_runs.get(key)
+        if runs is not None:
+            runs.pop(run_id, None)
+            if runs:
+                running_id = next((rid for rid, st in runs.items() if st == "running"), None)
+                if running_id is not None:
+                    await self._set_member_status(group_id, member_id, "running", running_id)
+                    return
+                next_queued = next(iter(runs.keys()))
+                await self._set_member_status(group_id, member_id, "queued", next_queued)
+                return
+            self._member_runs.pop(key, None)
+        await self._set_member_status(group_id, member_id, terminal_status, None)
+
+    async def probe_all(self) -> list[AdapterHealth]:
+        results = await asyncio.gather(*(a.probe() for a in self.adapters.values()), return_exceptions=True)
+        health_list: list[AdapterHealth] = []
+        for harness_name, res in zip(self.adapters.keys(), results):
+            if isinstance(res, Exception):
+                h = AdapterHealth(harness=harness_name, available=False, detail=f"探测异常: {res}")
+            else:
+                h = res
+            self._health_cache[harness_name] = h
+            health_list.append(h)
+        return health_list
+
+    def _spawn(self, coro) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _make_stream_emitter(self, run_id: str, group_id: str, member_id: str):
+        """Return (on_stream_cb, emit_forced_cb) throttled to ~1 SSE event per 200ms.
+
+        Always emits immediately when phase changes or any trace step starts/finishes/errors.
+        """
+        run_t0 = time.monotonic()
+        last_emit_ts = 0.0
+        last_phase = ""
+        last_draft = ""
+        last_trace: list[dict[str, Any]] = []
+        last_trace_sig: tuple[tuple[str, str], ...] = ()
+
+        async def _emit(payload: dict[str, Any], *, force: bool = False) -> None:
+            nonlocal last_emit_ts, last_phase, last_draft, last_trace, last_trace_sig
+            now = time.monotonic()
+            phase = str(payload.get("phase") or last_phase or "")
+            if "draft_text" in payload and payload.get("draft_text") is not None:
+                draft_text = str(payload["draft_text"])
+            else:
+                draft_text = last_draft
+            incoming_trace = payload.get("trace")
+            if isinstance(incoming_trace, list):
+                cur_trace = [dict(s) for s in incoming_trace if isinstance(s, dict)]
+                cur_trace_sig = tuple((str(s.get("id") or ""), str(s.get("status") or "")) for s in cur_trace)
+            else:
+                cur_trace = last_trace
+                cur_trace_sig = last_trace_sig
+
+            if not force:
+                phase_changed = phase != last_phase
+                trace_state_changed = cur_trace_sig != last_trace_sig
+                if (now - last_emit_ts) < 0.2 and not phase_changed and not trace_state_changed:
+                    last_draft = draft_text
+                    last_trace = cur_trace
+                    return
+            last_emit_ts = now
+            last_phase = phase
+            last_draft = draft_text
+            last_trace = cur_trace
+            last_trace_sig = cur_trace_sig
+            event_data: dict[str, Any] = {
+                "run_id": run_id,
+                "group_id": group_id,
+                "member_id": member_id,
+                "phase": phase,
+                "draft_text": draft_text,
+                "elapsed_ms": int((now - run_t0) * 1000),
+            }
+            if cur_trace or isinstance(incoming_trace, list):
+                event_data["trace"] = cur_trace
+            if payload.get("done"):
+                event_data["done"] = True
+            await self.bus.publish("run_stream", event_data, group_id=group_id)
+
+        async def _on_stream(payload: dict[str, Any]) -> None:
+            await _emit(payload, force=False)
+
+        async def _emit_forced(
+            phase: str,
+            *,
+            draft_text: str = "",
+            done: bool = False,
+            trace: list[dict[str, Any]] | None = None,
+        ) -> None:
+            data: dict[str, Any] = {"phase": phase, "draft_text": draft_text, "done": done}
+            if trace is not None:
+                data["trace"] = trace
+            await _emit(data, force=True)
+
+        return _on_stream, _emit_forced
+
+    async def handle_new_message(self, msg: Message, *, force_relay: bool = False) -> list[RunRecord]:
+        """Route a newly posted message to mentioned/smart cli_workers / notify mcp_live."""
+        group = self.store.get_group(msg.group_id)
+        if not group or msg.deleted or msg.msg_type in ("system", "error", "summary"):
+            return []
+
+        resumed_from_waiting = False
+        if msg.sender_type == "human" and getattr(group, "goal_status", "idle") == "waiting_user":
+            resumed = self.store.update_goal_state(group.id, goal_status="running", paused=False)
+            if resumed:
+                group = resumed
+                resumed_from_waiting = True
+                self._consecutive_admin_nudges[group.id] = 0
+                await self.bus.publish("group_updated", group.model_dump(), group_id=group.id)
+
+        goal_active = self._is_goal_active(group)
+        members = self.store.list_group_members(group.id)
+
+        if (
+            not resumed_from_waiting
+            and msg.sender_type == "human"
+            and getattr(group, "goal_status", "idle") in ("idle", "done")
+        ):
+            prefix_match = _GOAL_PREFIX_RE.match(msg.content or "")
+            if prefix_match:
+                goal_title = " ".join(prefix_match.group(1).split())[:120].strip()
+                if goal_title:
+                    enabled_cli = [m for m in members if m.adapter_type == "cli_worker" and m.effective_enabled]
+                    chosen_admin = None
+                    if group.admin_member_id:
+                        chosen_admin = next((m for m in enabled_cli if m.id == group.admin_member_id), None)
+                    if not chosen_admin and enabled_cli:
+                        chosen_admin = enabled_cli[0]
+                    if chosen_admin is not None:
+                        started = self.store.set_group_goal(
+                            group.id,
+                            goal_title,
+                            max_rounds=40,
+                            admin_member_id=chosen_admin.id,
+                        )
+                        if started:
+                            group = started
+                            goal_active = True
+                            self._consecutive_admin_nudges[group.id] = 0
+                            sys_msg = self.store.append_message(
+                                group_id=group.id,
+                                sender_id="system",
+                                sender_type="system",
+                                msg_type="system",
+                                content=f"🎯 已自动开启目标托管：{goal_title}",
+                                chain_id=msg.chain_id,
+                                hop=msg.hop,
+                                metadata={"reason": "goal_auto_start_prefix", "goal_max_rounds": 40},
+                            )
+                            await self.bus.publish("group_updated", group.model_dump(), group_id=group.id)
+                            await self.bus.publish("message", sys_msg.model_dump(), group_id=group.id)
+                            if not msg.mentions:
+                                hint = (
+                                    f"群主已通过快捷前缀开启长程目标托管（上限 40 轮）：{goal_title}\n"
+                                    f"请立即针对 #{msg.id} 拆解并推进，本轮严格三选一：\n"
+                                    "1. 用 `@成员id` 派发具体下一步任务；\n"
+                                    "2. 遇真实决策阻塞末尾附 `[[NEED_USER]]`；\n"
+                                    "3. 已达成并验证末尾附 `[[GOAL_DONE]]`。"
+                                )
+                                run = await self._dispatch_goal_admin(
+                                    group.id,
+                                    msg.id,
+                                    chain_id=msg.chain_id,
+                                    hop=msg.hop + 1,
+                                    hint=hint,
+                                )
+                                return [run] if run else []
+
+        if resumed_from_waiting and not msg.mentions and group.admin_member_id:
+            admin_view = next(
+                (
+                    m
+                    for m in members
+                    if m.id == group.admin_member_id and m.effective_enabled and m.adapter_type == "cli_worker"
+                ),
+                None,
+            )
+            if admin_view is not None:
+                hint = (
+                    f"群主已回复你的求助（#{msg.id}）。请结合群主指示继续自主推进目标：\n"
+                    "- 用 `@成员id` 派发具体下一步任务；\n"
+                    "- 若仍缺关键决策/密钥，请末尾附 `[[NEED_USER]]`；\n"
+                    "- 若目标已全部达成并验证，请给出总结并在末尾附 `[[GOAL_DONE]]`。"
+                )
+                run = await self._dispatch_goal_admin(
+                    group.id,
+                    msg.id,
+                    chain_id=msg.chain_id,
+                    hop=msg.hop + 1,
+                    hint=hint,
+                )
+                return [run] if run else []
+
+        trigger_mode = getattr(group, "trigger_mode", None) or "mention"
+        last_agent_id = (
+            self.store.get_last_agent_sender(group.id)
+            if msg.sender_type == "human" and not msg.mentions and hasattr(self.store, "get_last_agent_sender")
+            else None
+        )
+        cli_targets, mcp_notified = resolve_smart_targets(
+            msg.mentions,
+            msg.sender_id,
+            msg.sender_type,
+            trigger_mode,
+            last_agent_id,
+            members,
+            admin_member_id=getattr(group, "admin_member_id", None),
+        )
+
+        if mcp_notified:
+            await self.bus.publish(
+                "mcp_mention",
+                {
+                    "group_id": group.id,
+                    "message_id": msg.id,
+                    "targets": [m.id for m in mcp_notified],
+                },
+                group_id=group.id,
+            )
+
+        if not cli_targets:
+            return []
+
+        if group.paused and not force_relay:
+            return []
+
+        next_hop = msg.hop + 1
+        if goal_active:
+            if msg.sender_type == "agent" and group.goal_round >= group.goal_max_rounds and not force_relay:
+                await self._pause_goal_for_cap(
+                    group.id,
+                    chain_id=msg.chain_id,
+                    hop=msg.hop,
+                    trigger_msg_id=msg.id,
+                )
+                return []
+        else:
+            limit = effective_hop_limit(group)
+            if msg.sender_type == "agent" and next_hop > limit and not force_relay:
+                did_pause = self.store.pause_group_for_hop_limit(group.id, msg.id)
+                if not did_pause:
+                    return []
+                sys_msg = self.store.append_message(
+                    group_id=group.id,
+                    sender_id="system",
+                    sender_type="system",
+                    msg_type="system",
+                    content=f"已达到自动接力上限（{limit} 轮），接力已自动暂停。点击「继续 (+6 轮)」可恢复讨论。",
+                    chain_id=msg.chain_id,
+                    hop=msg.hop,
+                    metadata={"reason": "hop_limit", "limit": limit, "trigger_msg_id": msg.id},
+                )
+                await self.bus.publish("message", sys_msg.model_dump(), group_id=group.id)
+                await self.bus.publish("group_updated", (self.store.get_group(group.id) or group).model_dump(), group_id=group.id)
+                return []
+
+        created_runs: list[RunRecord] = []
+        for target in cli_targets:
+            run = self.store.create_run(
+                group_id=group.id,
+                member_id=target.id,
+                trigger_msg_id=msg.id,
+                chain_id=msg.chain_id,
+                hop=next_hop,
+                model_used=target.effective_model,
+            )
+            created_runs.append(run)
+            handle = ActiveRunHandle(run_id=run.id, group_id=group.id, member_id=target.id)
+            self._active_runs[run.id] = handle
+            await self.bus.publish("run_updated", run.model_dump(), group_id=group.id)
+            await self._enqueue_member_run(group.id, target.id, run.id)
+            handle.task = self._spawn(self._execute_run(run.id, msg.id, handle))
+        return created_runs
+
+    async def retry_run(self, run_id: str) -> RunRecord | None:
+        old = self.store.get_run(run_id)
+        if not old or old.trigger_msg_id is None:
+            return None
+        existing = self.store.find_active_run(old.group_id, old.member_id, old.trigger_msg_id)
+        if existing is not None:
+            return existing
+        group = self.store.get_group(old.group_id)
+        member = self.store.get_member_view(old.group_id, old.member_id)
+        if not group or not member:
+            return None
+        run = self.store.create_run(
+            group_id=old.group_id,
+            member_id=old.member_id,
+            trigger_msg_id=old.trigger_msg_id,
+            chain_id=old.chain_id,
+            hop=old.hop,
+            model_used=member.effective_model,
+            retry_of_run_id=old.id,
+        )
+        handle = ActiveRunHandle(run_id=run.id, group_id=old.group_id, member_id=old.member_id)
+        self._active_runs[run.id] = handle
+        await self.bus.publish("run_updated", run.model_dump(), group_id=old.group_id)
+        await self._enqueue_member_run(old.group_id, old.member_id, run.id)
+        handle.task = self._spawn(self._execute_run(run.id, old.trigger_msg_id, handle))
+        return run
+
+    async def cancel_run(self, run_id: str) -> bool:
+        handle = self._active_runs.get(run_id)
+        if not handle:
+            return False
+        handle.cancel_event.set()
+        return True
+
+    async def trigger_admin_nudge(self, group_id: str) -> RunRecord | None:
+        """Manually nudge the group admin to review the latest discussion and advance or conclude."""
+        group = self.store.get_group(group_id)
+        if not group or not group.admin_member_id:
+            return None
+        admin_member = self.store.get_member_view(group_id, group.admin_member_id)
+        if not admin_member or not admin_member.effective_enabled or admin_member.adapter_type != "cli_worker":
+            return None
+        recent = self.store.list_messages(group_id, limit=60)
+        trigger_msg = next(
+            (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),
+            None,
+        ) or next((m for m in reversed(recent) if not m.deleted), None)
+        if not trigger_msg:
+            return None
+        existing = self.store.find_active_run(group_id, admin_member.id, trigger_msg.id)
+        if existing is not None:
+            return existing
+        hint = (
+            f"群主刚刚点击了「推进」，请你作为群管理员审阅最新消息 #{trigger_msg.id} 及当前讨论进展：\n"
+            "- 若还有未完成的拆解、验证或需要其他成员接手，请明确分工并 @ 对应成员id；\n"
+            "- 若目标已达成或需要群主拍板，请直接输出“结论已收敛，请群主拍板”并附简短总结，且不要再 @ 任何人。"
+        )
+        run = self.store.create_run(
+            group_id=group_id,
+            member_id=admin_member.id,
+            trigger_msg_id=trigger_msg.id,
+            chain_id=f"nudge-{uuid.uuid4().hex[:8]}",
+            hop=0,
+            model_used=admin_member.effective_model,
+        )
+        handle = ActiveRunHandle(run_id=run.id, group_id=group_id, member_id=admin_member.id)
+        self._active_runs[run.id] = handle
+        await self.bus.publish("run_updated", run.model_dump(), group_id=group_id)
+        await self._enqueue_member_run(group_id, admin_member.id, run.id)
+        handle.task = self._spawn(
+            self._execute_run(
+                run.id,
+                trigger_msg.id,
+                handle,
+                admin_review_hint=hint,
+            )
+        )
+        return run
+
+    async def _maybe_dispatch_admin_review(self, reply_msg: Message, speaker_member_id: str) -> RunRecord | None:
+        """Auto-dispatch group admin after a non-admin agent replies without @ (always during active goal)."""
+        group = self.store.get_group(reply_msg.group_id)
+        if not group:
+            return None
+        admin_id = getattr(group, "admin_member_id", None)
+        if not admin_id:
+            return None
+        goal_active = self._is_goal_active(group)
+        admin_mode = getattr(group, "admin_mode", "proactive") or "proactive"
+        if not goal_active and admin_mode != "proactive":
+            return None
+        if speaker_member_id == admin_id or group.paused:
+            return None
+        next_hop = reply_msg.hop + 1
+        if goal_active:
+            if group.goal_round >= group.goal_max_rounds:
+                await self._pause_goal_for_cap(
+                    group.id,
+                    chain_id=reply_msg.chain_id,
+                    hop=reply_msg.hop,
+                    trigger_msg_id=reply_msg.id,
+                )
+                return None
+        else:
+            if next_hop > effective_hop_limit(group):
+                return None
+        admin_member = self.store.get_member_view(group.id, admin_id)
+        if not admin_member or not admin_member.effective_enabled or admin_member.adapter_type != "cli_worker":
+            return None
+        if self.store.find_active_run(group.id, admin_member.id, reply_msg.id) is not None:
+            return None
+        if goal_active:
+            hint = (
+                f"成员 {speaker_member_id} 刚刚汇报了 #{reply_msg.id}（未 @ 其他人）。"
+                "请你作为长程目标主持人审阅进展并严格三选一：\n"
+                "- 还有下一步任务：明确交付物与验收标准，并 `@成员id` 派发；\n"
+                "- 卡在需要群主决策/密钥：说明问题并末尾附 `[[NEED_USER]]`；\n"
+                "- 目标已真正完成并通过验收：输出简洁总结并末尾附 `[[GOAL_DONE]]`。"
+            )
+        else:
+            hint = (
+                f"成员 {speaker_member_id} 刚刚发表了 #{reply_msg.id}（未 @ 其他人）。"
+                "请你作为群管理员审阅最新回复与当前进展：\n"
+                "- 若还有未完成的拆解、验证、审查或需要下一位成员接手，请明确指出下一步并 @ 对应成员id；\n"
+                "- 若目标已达成或需要群主决策拍板，请直接输出“结论已收敛，请群主拍板”并附简短总结，且不要再 @ 任何人。"
+            )
+        return await self._dispatch_goal_admin(
+            group.id,
+            reply_msg.id,
+            chain_id=reply_msg.chain_id,
+            hop=next_hop,
+            hint=hint,
+        )
+
+    async def _execute_run(
+        self,
+        run_id: str,
+        trigger_msg_id: int,
+        handle: ActiveRunHandle,
+        *,
+        skip_relay: bool = False,
+        roundtable_hint: str | None = None,
+        admin_review_hint: str | None = None,
+    ) -> Message | None:
+        run = self.store.get_run(run_id)
+        if not run:
+            self._active_runs.pop(run_id, None)
+            return
+
+        member_lock = self._get_member_lock(run.group_id, run.member_id)
+        emit_forced = None
+        stream_closed = False
+        try:
+            async with member_lock:
+                if handle.cancel_event.is_set():
+                    await self._finish_cancelled(run)
+                    return
+
+                async with self._global_sem:
+                    if handle.cancel_event.is_set():
+                        await self._finish_cancelled(run)
+                        return
+
+                    group = self.store.get_group(run.group_id)
+                    all_members = self.store.list_group_members(run.group_id)
+                    member = next((m for m in all_members if m.id == run.member_id), None)
+                    trigger_msg = self.store.get_message(trigger_msg_id)
+                    if not group or not member or not trigger_msg:
+                        updated = self.store.update_run(
+                            run_id,
+                            status="failed",
+                            error_summary="上下文对象已不存在",
+                            finished_at=utc_now(),
+                        )
+                        if updated:
+                            await self.bus.publish("run_updated", updated.model_dump(), group_id=run.group_id)
+                        await self._finish_member_run(run.group_id, run.member_id, run_id, "error")
+                        return
+
+                    adapter = self.adapters.get(member.harness)
+                    if not adapter:
+                        await self._record_error(run, f"未注册的适配器: {member.harness}")
+                        return
+
+                    session = self.store.get_worker_session(group.id, member.id)
+                    use_resume = bool(adapter.supports_session_resume and session and session.native_session_id)
+                    messages = self.store.list_messages(group.id, limit=60)
+                    max_seen_id = max((m.id for m in messages), default=trigger_msg.id)
+                    admin_id = getattr(group, "admin_member_id", None)
+                    admin_mode = getattr(group, "admin_mode", "proactive") or "proactive"
+                    is_admin = bool(admin_id and member.id == admin_id)
+                    goal_active_for_run = (not skip_relay) and self._is_goal_active(group)
+                    if goal_active_for_run:
+                        inc_group = self.store.increment_goal_round(group.id)
+                        if inc_group is not None:
+                            group = inc_group
+                            await self.bus.publish("group_updated", group.model_dump(), group_id=group.id)
+                        if not is_admin:
+                            self._consecutive_admin_nudges[group.id] = 0
+                    current_header_hash = compute_header_hash(
+                        group,
+                        member,
+                        all_members,
+                        is_admin=is_admin,
+                        admin_mode=admin_mode,
+                    )
+                    current_ws_tree_hash = compute_ws_tree_hash(group.workspace_path)
+
+                    static_sys = ""
+                    history_msgs: list[dict[str, str]] = []
+                    if member.harness == "openai_compat":
+                        static_sys, history_msgs, user_turn = build_stateless_chat_payload(
+                            group=group,
+                            member=member,
+                            all_members=all_members,
+                            trigger_msg=trigger_msg,
+                            messages=messages,
+                            native_images=adapter.supports_native_images,
+                            roundtable_hint=roundtable_hint,
+                            is_admin=is_admin,
+                            admin_mode=admin_mode,
+                            admin_review_hint=admin_review_hint,
+                        )
+                        prompt = user_turn
+                        prompt_log = f"[SYSTEM]\n{static_sys}\n\n[HISTORY: {len(history_msgs)} blocks]\n\n[USER]\n{user_turn}"
+                    else:
+                        prompt = build_member_prompt(
+                            group=group,
+                            member=member,
+                            all_members=all_members,
+                            trigger_msg=trigger_msg,
+                            messages=messages,
+                            session=session,
+                            use_resume=use_resume,
+                            native_images=adapter.supports_native_images,
+                            roundtable_hint=roundtable_hint,
+                            is_admin=is_admin,
+                            admin_mode=admin_mode,
+                            admin_review_hint=admin_review_hint,
+                        )
+                        prompt_log = prompt
+
+                    # Collect attachments from unread/trigger messages for native image pass-through
+                    relevant_atts = []
+                    if use_resume and session:
+                        for m in messages:
+                            if m.id > session.last_seen_msg_id and not m.deleted:
+                                relevant_atts.extend(m.attachments)
+                    else:
+                        relevant_atts.extend(trigger_msg.attachments)
+
+                    cwd = Path(group.workspace_path) if (group.workspace_path and Path(group.workspace_path).is_dir()) else self.settings.runtime_dir
+                    cwd.mkdir(parents=True, exist_ok=True)
+
+                    started_run = self.store.update_run(
+                        run_id,
+                        status="running",
+                        model_used=member.effective_model,
+                        prompt_text=prompt_log,
+                        started_at=utc_now(),
+                    )
+                    if started_run:
+                        await self.bus.publish("run_updated", started_run.model_dump(), group_id=group.id)
+                    await self._mark_member_run_running(group.id, member.id, run_id)
+
+                    on_stream, emit_forced = self._make_stream_emitter(run_id, group.id, member.id)
+                    await emit_forced("启动中…", draft_text="")
+
+                    def _on_pid(pid: int) -> None:
+                        self.store.update_run(run_id, pid=pid)
+
+                    req = RunRequest(
+                        run_id=run_id,
+                        group_id=group.id,
+                        member_id=member.id,
+                        prompt=prompt,
+                        cwd=cwd,
+                        workspace_path=group.workspace_path,
+                        model=member.effective_model,
+                        session_id=session.native_session_id if use_resume and session else None,
+                        timeout_sec=member.timeout_sec,
+                        attachments=relevant_atts,
+                        runtime_dir=self.settings.runtime_dir,
+                        access_mode=getattr(group, "access_mode", "readonly") or "readonly",
+                        api_base=getattr(member, "api_base", None),
+                        api_key_env=getattr(member, "api_key_env", None),
+                        static_system_prompt=static_sys,
+                        history_messages=history_msgs,
+                        on_pid=_on_pid,
+                        on_stream=on_stream,
+                        cancel_event=handle.cancel_event,
+                    )
+                    res = await adapter.run(req)
+
+                    # Auto-fallback from broken native session to rolling window once
+                    if not res.ok and res.session_invalid and use_resume and not res.cancelled:
+                        self.store.reset_member_session(group.id, member.id)
+                        fallback_prompt = build_member_prompt(
+                            group=group,
+                            member=member,
+                            all_members=all_members,
+                            trigger_msg=trigger_msg,
+                            messages=messages,
+                            session=None,
+                            use_resume=False,
+                            native_images=adapter.supports_native_images,
+                            roundtable_hint=roundtable_hint,
+                            is_admin=is_admin,
+                            admin_mode=admin_mode,
+                            admin_review_hint=admin_review_hint,
+                        )
+                        req.session_id = None
+                        req.prompt = fallback_prompt
+                        self.store.update_run(run_id, prompt_text=fallback_prompt)
+                        await emit_forced("重置会话重试中…", draft_text="")
+                        res = await adapter.run(req)
+                        use_resume = False
+
+                    if res.cancelled:
+                        stream_closed = True
+                        await emit_forced("已取消", draft_text="", done=True, trace=res.trace or None)
+                        await self._finish_cancelled(
+                            run,
+                            stdout_text=res.stdout_text,
+                            stderr_text=res.stderr_text,
+                            duration_ms=res.duration_ms,
+                            trace=res.trace,
+                        )
+                        return
+
+                    if not res.ok:
+                        stream_closed = True
+                        await emit_forced("超时" if res.timed_out else "失败", draft_text="", done=True, trace=res.trace or None)
+                        status = "timeout" if res.timed_out else "failed"
+                        updated = self.store.update_run(
+                            run_id,
+                            status=status,
+                            stdout_text=res.stdout_text,
+                            stderr_text=res.stderr_text[-8000:],
+                            duration_ms=res.duration_ms,
+                            error_summary=res.error_summary or "执行失败",
+                            finished_at=utc_now(),
+                        )
+                        if updated:
+                            await self.bus.publish("run_updated", updated.model_dump(), group_id=group.id)
+                        err_meta: dict[str, Any] = {
+                            "run_id": run_id,
+                            "status": status,
+                            "stderr_tail": (res.stderr_text or "")[-400:],
+                        }
+                        if res.trace:
+                            err_meta["trace"] = res.trace
+                        err_msg = self.store.append_message(
+                            group_id=group.id,
+                            sender_id=member.id,
+                            sender_type="error",
+                            msg_type="error",
+                            content=res.error_summary or "执行失败",
+                            reply_to_id=trigger_msg.id,
+                            chain_id=run.chain_id,
+                            hop=run.hop,
+                            metadata=err_meta,
+                        )
+                        await self.bus.publish("message", err_msg.model_dump(), group_id=group.id)
+                        await self._finish_member_run(group.id, member.id, run_id, "error")
+                        return
+
+                    stream_closed = True
+                    await emit_forced("完成", draft_text="", done=True, trace=res.trace or None)
+                    updated = self._update_run_compat(
+                        run_id,
+                        status="succeeded",
+                        stdout_text=res.stdout_text[-16000:],
+                        stderr_text=res.stderr_text[-4000:],
+                        input_tokens=res.input_tokens,
+                        output_tokens=res.output_tokens,
+                        cache_read_tokens=res.cache_read_tokens,
+                        duration_ms=res.duration_ms,
+                        finished_at=utc_now(),
+                    )
+                    if updated:
+                        await self.bus.publish("run_updated", updated.model_dump(), group_id=group.id)
+
+                    cur_group = self.store.get_group(group.id)
+                    goal_still_running = bool(goal_active_for_run and cur_group and self._is_goal_active(cur_group))
+
+                    # Strip [[ACTION: {...}]] tags from ALL agents; only group admin may execute them.
+                    stripped_action_text, raw_actions = extract_actions(res.text)
+                    extracted_actions: list[dict[str, Any]] = []
+                    if raw_actions:
+                        if is_admin:
+                            extracted_actions = raw_actions
+                        else:
+                            logger.warning(
+                                "Blocked %d [[ACTION:]] tag(s) from non-admin member %s in group %s",
+                                len(raw_actions),
+                                member.id,
+                                group.id,
+                            )
+
+                    reply_content = stripped_action_text
+                    clean_goal_text = stripped_action_text
+                    goal_signal: Literal["done", "need_user"] | None = None
+                    goal_started_title: str | None = None
+                    if is_admin and goal_still_running:
+                        clean_goal_text, goal_signal = extract_goal_signal(stripped_action_text)
+                        if goal_signal is not None:
+                            reply_content = clean_goal_text or (
+                                "目标已完成。" if goal_signal == "done" else "需要群主拍板后继续。"
+                            )
+                        else:
+                            reply_content, _ = extract_goal_start(reply_content)
+                    elif is_admin and not skip_relay and cur_group and getattr(cur_group, "goal_status", "idle") in ("idle", "done"):
+                        cleaned_start, goal_started_title = extract_goal_start(stripped_action_text)
+                        if goal_started_title:
+                            reply_content = cleaned_start or f"已开启目标托管：{goal_started_title}"
+
+                    if not reply_content and extracted_actions:
+                        reply_content = "好的，已提交操作指令。"
+
+                    mentions = parse_mentions(reply_content)
+                    reply_meta: dict[str, Any] = {
+                        "run_id": run_id,
+                        "model_used": member.effective_model or "default",
+                        "duration_ms": res.duration_ms,
+                        "input_tokens": res.input_tokens,
+                        "output_tokens": res.output_tokens,
+                    }
+                    if goal_signal is not None:
+                        reply_meta["goal_signal"] = goal_signal
+                    elif goal_started_title is not None:
+                        reply_meta["goal_signal"] = "started"
+                    if res.cache_read_tokens is not None:
+                        reply_meta["cache_read_tokens"] = res.cache_read_tokens
+                        hit_rate = self._compute_cache_hit_rate(res.input_tokens, res.cache_read_tokens)
+                        if hit_rate is not None:
+                            reply_meta["cache_hit_rate"] = hit_rate
+                    if res.trace:
+                        reply_meta["trace"] = res.trace
+                    reply_msg = self.store.append_message(
+                        group_id=group.id,
+                        sender_id=member.id,
+                        sender_type="agent",
+                        msg_type="chat",
+                        content=reply_content,
+                        mentions=mentions,
+                        reply_to_id=trigger_msg.id,
+                        chain_id=run.chain_id,
+                        hop=run.hop,
+                        metadata=reply_meta,
+                    )
+                    self._advance_cursor_compat(
+                        group.id,
+                        member.id,
+                        last_seen_msg_id=max_seen_id,
+                        native_session_id=res.session_id if adapter.supports_session_resume else None,
+                        context_mode="resume" if (res.session_id and adapter.supports_session_resume) else "window",
+                        header_hash=current_header_hash if (res.session_id and adapter.supports_session_resume) else None,
+                        ws_tree_hash=current_ws_tree_hash if (res.session_id and adapter.supports_session_resume) else None,
+                    )
+                    await self.bus.publish("message", reply_msg.model_dump(), group_id=group.id)
+                    await self._finish_member_run(group.id, member.id, run_id, "idle")
+
+                    action_outcomes: list[dict[str, Any]] = []
+                    deleted_current_group = False
+                    goal_started_by_action = False
+                    if is_admin and extracted_actions:
+                        latest_human_text = (
+                            trigger_msg.content if trigger_msg.sender_type == "human" else ""
+                        )
+                        action_outcomes = await execute_actions(
+                            self,
+                            group.id,
+                            extracted_actions,
+                            admin_member_id=member.id,
+                            latest_human_text=latest_human_text,
+                            chain_id=run.chain_id,
+                            hop=run.hop,
+                            trigger_msg_id=reply_msg.id,
+                        )
+                        if action_outcomes:
+                            reply_msg.metadata["actions"] = action_outcomes
+                            self._persist_message_metadata(reply_msg.id, reply_msg.metadata)
+                            if self.store.get_group(group.id):
+                                await self.bus.publish("message_updated", reply_msg.model_dump(), group_id=group.id)
+                            deleted_current_group = any(
+                                a.get("op") == "delete_group"
+                                and a.get("ok") is True
+                                and (a.get("group_id") in (None, group.id))
+                                for a in action_outcomes
+                            )
+                            goal_started_by_action = any(
+                                a.get("op") == "goal_start" and a.get("ok") is True
+                                for a in action_outcomes
+                            )
+                        if deleted_current_group:
+                            return reply_msg
+                        # Refresh group state after actions (e.g. goal_pause / pause_relay / goal_done)
+                        cur_group = self.store.get_group(group.id)
+                        goal_still_running = bool(goal_active_for_run and cur_group and self._is_goal_active(cur_group))
+
+                    if not skip_relay and is_admin and goal_started_title and not goal_started_by_action:
+                        started_g = self.store.set_group_goal(
+                            group.id,
+                            goal_started_title,
+                            max_rounds=40,
+                            admin_member_id=member.id,
+                        )
+                        if started_g:
+                            self._consecutive_admin_nudges[group.id] = 0
+                            sys_msg = self.store.append_message(
+                                group_id=group.id,
+                                sender_id="system",
+                                sender_type="system",
+                                msg_type="system",
+                                content=f"🎯 管理员已自动立项：{goal_started_title}（预算 40 轮）",
+                                chain_id=run.chain_id,
+                                hop=run.hop,
+                                metadata={
+                                    "reason": "goal_auto_start_admin",
+                                    "goal_max_rounds": 40,
+                                    "trigger_msg_id": reply_msg.id,
+                                },
+                            )
+                            await self.bus.publish("group_updated", started_g.model_dump(), group_id=group.id)
+                            await self.bus.publish("message", sys_msg.model_dump(), group_id=group.id)
+
+                    # Continue goal loop, @mention relay, or proactive admin moderation unless inside a controlled sequence
+                    if not skip_relay:
+                        if is_admin and goal_still_running and cur_group is not None:
+                            if goal_signal == "done":
+                                updated_g = self.store.update_goal_state(
+                                    group.id,
+                                    goal_status="done",
+                                    goal_summary=clean_goal_text,
+                                    paused=False,
+                                )
+                                self._consecutive_admin_nudges.pop(group.id, None)
+                                sys_msg = self.store.append_message(
+                                    group_id=group.id,
+                                    sender_id="system",
+                                    sender_type="system",
+                                    msg_type="system",
+                                    content="🎯 目标已完成",
+                                    chain_id=run.chain_id,
+                                    hop=run.hop,
+                                    metadata={"reason": "goal_done", "trigger_msg_id": reply_msg.id},
+                                )
+                                await self.bus.publish("message", sys_msg.model_dump(), group_id=group.id)
+                                if updated_g:
+                                    await self.bus.publish("group_updated", updated_g.model_dump(), group_id=group.id)
+                                return reply_msg
+                            if goal_signal == "need_user":
+                                updated_g = self.store.update_goal_state(
+                                    group.id,
+                                    goal_status="waiting_user",
+                                    paused=True,
+                                )
+                                self._consecutive_admin_nudges.pop(group.id, None)
+                                sys_msg = self.store.append_message(
+                                    group_id=group.id,
+                                    sender_id="system",
+                                    sender_type="system",
+                                    msg_type="system",
+                                    content="🙋 等待群主拍板",
+                                    chain_id=run.chain_id,
+                                    hop=run.hop,
+                                    metadata={"reason": "goal_need_user", "trigger_msg_id": reply_msg.id},
+                                )
+                                await self.bus.publish("message", sys_msg.model_dump(), group_id=group.id)
+                                if updated_g:
+                                    await self.bus.publish("group_updated", updated_g.model_dump(), group_id=group.id)
+                                return reply_msg
+
+                            has_valid_delegate = any(
+                                m.id.lower() != member.id.lower() and m.effective_enabled
+                                for m in all_members
+                                if (m.id.lower() in mentions or "all" in mentions or "所有人" in mentions)
+                            )
+                            if has_valid_delegate:
+                                self._consecutive_admin_nudges[group.id] = 0
+                                if cur_group.goal_round >= cur_group.goal_max_rounds:
+                                    await self._pause_goal_for_cap(
+                                        group.id,
+                                        chain_id=run.chain_id,
+                                        hop=run.hop,
+                                        trigger_msg_id=reply_msg.id,
+                                    )
+                                else:
+                                    await self.handle_new_message(reply_msg)
+                            else:
+                                if cur_group.goal_round >= cur_group.goal_max_rounds:
+                                    await self._pause_goal_for_cap(
+                                        group.id,
+                                        chain_id=run.chain_id,
+                                        hop=run.hop,
+                                        trigger_msg_id=reply_msg.id,
+                                    )
+                                else:
+                                    nudges = self._consecutive_admin_nudges.get(group.id, 0)
+                                    if nudges < 1:
+                                        self._consecutive_admin_nudges[group.id] = nudges + 1
+                                        nudge_hint = (
+                                            f"你刚才的回复 #{reply_msg.id} 既未 @ 任何成员派发任务，也未附带结束/求助信号。"
+                                            "请立即严格三选一：\n"
+                                            "1. 用 `@成员id` 派发具体下一步任务（交付物 + 验收标准）；\n"
+                                            "2. 如确需群主决策或密钥，说明问题并在末尾附 `[[NEED_USER]]`；\n"
+                                            "3. 如目标已全部达成并验证，输出总结并在末尾附 `[[GOAL_DONE]]`。"
+                                        )
+                                        await self._dispatch_goal_admin(
+                                            group.id,
+                                            reply_msg.id,
+                                            chain_id=run.chain_id,
+                                            hop=run.hop + 1,
+                                            hint=nudge_hint,
+                                        )
+                                    else:
+                                        self._consecutive_admin_nudges.pop(group.id, None)
+                                        updated_g = self.store.update_goal_state(
+                                            group.id,
+                                            goal_status="waiting_user",
+                                            paused=True,
+                                        )
+                                        sys_msg = self.store.append_message(
+                                            group_id=group.id,
+                                            sender_id="system",
+                                            sender_type="system",
+                                            msg_type="system",
+                                            content="⚠️ 主持人连续未派发任务或发出结束信号，已暂停等待群主指示。",
+                                            chain_id=run.chain_id,
+                                            hop=run.hop,
+                                            metadata={"reason": "goal_empty_loop_guard", "trigger_msg_id": reply_msg.id},
+                                        )
+                                        await self.bus.publish("message", sys_msg.model_dump(), group_id=group.id)
+                                        if updated_g:
+                                            await self.bus.publish("group_updated", updated_g.model_dump(), group_id=group.id)
+                        else:
+                            if mentions:
+                                await self.handle_new_message(reply_msg)
+                            else:
+                                await self._maybe_dispatch_admin_review(reply_msg, member.id)
+                    return reply_msg
+        except Exception as exc:
+            if emit_forced is not None and not stream_closed:
+                stream_closed = True
+                await emit_forced("失败", draft_text="", done=True)
+            logger.exception("Unhandled error in run %s", run_id)
+            await self._record_error(run, f"调度异常: {type(exc).__name__}: {exc}")
+        finally:
+            self._active_runs.pop(run_id, None)
+            if run_id in self._member_runs.get((run.group_id, run.member_id), {}):
+                await self._finish_member_run(run.group_id, run.member_id, run_id, "idle")
+
+    async def _finish_cancelled(
+        self,
+        run: RunRecord,
+        *,
+        stdout_text: str = "",
+        stderr_text: str = "",
+        duration_ms: int = 0,
+        trace: list[dict[str, Any]] | None = None,
+    ) -> None:
+        updated = self.store.update_run(
+            run.id,
+            status="cancelled",
+            stdout_text=stdout_text,
+            stderr_text=stderr_text,
+            duration_ms=duration_ms,
+            error_summary="用户取消了本次运行",
+            finished_at=utc_now(),
+        )
+        if updated:
+            await self.bus.publish("run_updated", updated.model_dump(), group_id=run.group_id)
+        meta: dict[str, Any] = {"run_id": run.id, "status": "cancelled"}
+        if trace:
+            meta["trace"] = trace
+        sys_msg = self.store.append_message(
+            group_id=run.group_id,
+            sender_id="system",
+            sender_type="system",
+            msg_type="system",
+            content=f"已取消 {run.member_id} 的本次发言。",
+            chain_id=run.chain_id,
+            hop=run.hop,
+            metadata=meta,
+        )
+        await self.bus.publish("message", sys_msg.model_dump(), group_id=run.group_id)
+        await self._finish_member_run(run.group_id, run.member_id, run.id, "idle")
+
+    async def _record_error(self, run: RunRecord, summary: str) -> None:
+        updated = self.store.update_run(run.id, status="failed", error_summary=summary, finished_at=utc_now())
+        if updated:
+            await self.bus.publish("run_updated", updated.model_dump(), group_id=run.group_id)
+        err_msg = self.store.append_message(
+            group_id=run.group_id,
+            sender_id=run.member_id,
+            sender_type="error",
+            msg_type="error",
+            content=summary,
+            chain_id=run.chain_id,
+            hop=run.hop,
+            metadata={"run_id": run.id, "status": "failed"},
+        )
+        await self.bus.publish("message", err_msg.model_dump(), group_id=run.group_id)
+        await self._finish_member_run(run.group_id, run.member_id, run.id, "error")
+
+    async def start_goal(
+        self,
+        group_id: str,
+        goal: str,
+        *,
+        max_rounds: int = 40,
+        admin_member_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Start Long-Running Goal Mode, auto-selecting an admin if unset, and immediately dispatch admin."""
+        group = self.store.get_group(group_id)
+        if not group:
+            raise ValueError("群聊不存在")
+        clean_goal = (goal or "").strip()
+        if not clean_goal:
+            raise ValueError("目标内容不能为空")
+        clamped_max = max(1, min(200, int(max_rounds)))
+
+        members = self.store.list_group_members(group_id)
+        enabled_cli = [m for m in members if m.adapter_type == "cli_worker" and m.effective_enabled]
+        chosen_admin: MemberView | None = None
+        if admin_member_id and admin_member_id.strip():
+            req_id = admin_member_id.strip()
+            chosen_admin = next((m for m in enabled_cli if m.id == req_id), None)
+            if not chosen_admin:
+                raise ValueError(f"指定的目标主持人 '{req_id}' 不存在、未启用或不是自动 Worker")
+        elif group.admin_member_id:
+            chosen_admin = next((m for m in enabled_cli if m.id == group.admin_member_id), None)
+        if not chosen_admin and enabled_cli:
+            chosen_admin = enabled_cli[0]
+        if not chosen_admin:
+            raise RuntimeError("没有可用的自动 Worker 成员担任目标主持人")
+
+        updated_group = self.store.set_group_goal(
+            group_id,
+            clean_goal,
+            max_rounds=clamped_max,
+            admin_member_id=chosen_admin.id,
+        )
+        if not updated_group:
+            raise ValueError("群聊不存在")
+        self._consecutive_admin_nudges[group_id] = 0
+        await self.bus.publish("group_updated", updated_group.model_dump(), group_id=group_id)
+
+        chain_id = f"goal-{uuid.uuid4().hex[:8]}"
+        kickoff_msg = self.store.append_message(
+            group_id=group_id,
+            sender_id="user",
+            sender_type="human",
+            msg_type="chat",
+            content=f"🎯 开启长程目标托管（上限 {clamped_max} 轮）：\n{clean_goal}",
+            mentions=[],
+            chain_id=chain_id,
+            hop=0,
+            metadata={"goal_kickoff": True, "goal_max_rounds": clamped_max},
+        )
+        await self.bus.publish("message", kickoff_msg.model_dump(), group_id=group_id)
+
+        hint = (
+            f"长程目标托管已启动（上限 {clamped_max} 轮），请你作为主持人立即拆解目标 #{kickoff_msg.id} 并启动推进。\n"
+            "本轮请严格三选一：\n"
+            "1. 用 `@成员id` 派发具体第一步任务（明确交付物与验收标准）；\n"
+            "2. 如缺少群主的关键决策或密钥，说明问题并在末尾附 `[[NEED_USER]]`；\n"
+            "3. 若无需执行且目标已达成，输出总结并在末尾附 `[[GOAL_DONE]]`。"
+        )
+        run = await self._dispatch_goal_admin(
+            group_id,
+            kickoff_msg.id,
+            chain_id=chain_id,
+            hop=1,
+            hint=hint,
+        )
+        return {
+            "group": updated_group.model_dump(),
+            "message": kickoff_msg.model_dump(),
+            "run": run.model_dump() if run else None,
+        }
+
+    async def control_goal(
+        self,
+        group_id: str,
+        action: str,
+        *,
+        add_rounds: int = 40,
+    ) -> dict[str, Any]:
+        """Control an active or paused group goal: pause, resume, done, clear, or extend."""
+        group = self.store.get_group(group_id)
+        if not group:
+            raise ValueError("群聊不存在")
+
+        chain_id = f"goalctl-{uuid.uuid4().hex[:8]}"
+        dispatched_run: RunRecord | None = None
+        sys_text = ""
+
+        if action == "pause":
+            updated = self.store.update_goal_state(group_id, goal_status="paused", paused=True)
+            sys_text = "⏸ 已暂停目标托管"
+        elif action == "done":
+            updated = self.store.update_goal_state(group_id, goal_status="done", paused=False)
+            self._consecutive_admin_nudges.pop(group_id, None)
+            sys_text = "🎯 目标已标记完成"
+        elif action == "clear":
+            updated = self.store.update_goal_state(
+                group_id,
+                active_goal=None,
+                goal_status="idle",
+                goal_round=0,
+                goal_max_rounds=40,
+                goal_summary="",
+                paused=False,
+            )
+            self._consecutive_admin_nudges.pop(group_id, None)
+            sys_text = "已清除托管目标"
+        elif action == "resume":
+            if not group.active_goal:
+                raise ValueError("当前群没有可恢复的托管目标")
+            if group.goal_round >= group.goal_max_rounds:
+                raise ValueError("已达到目标托管轮数上限，请使用「继续」增加轮数")
+            updated = self.store.update_goal_state(group_id, goal_status="running", paused=False)
+            self._consecutive_admin_nudges[group_id] = 0
+            sys_text = "▶️ 已恢复目标托管"
+        elif action == "extend":
+            if not group.active_goal:
+                raise ValueError("当前群没有可延续的托管目标")
+            inc = max(1, min(200, int(add_rounds)))
+            new_max = group.goal_max_rounds + inc
+            updated = self.store.update_goal_state(
+                group_id,
+                goal_max_rounds=new_max,
+                goal_status="running",
+                paused=False,
+            )
+            self._consecutive_admin_nudges[group_id] = 0
+            actual_max = updated.goal_max_rounds if updated else new_max
+            sys_text = f"🎯 已延续目标托管（+{inc} 轮，当前上限 {actual_max} 轮）"
+        else:
+            raise ValueError(f"不支持的操作: {action}")
+
+        if not updated:
+            raise ValueError("群聊不存在")
+
+        sys_msg = self.store.append_message(
+            group_id=group_id,
+            sender_id="system",
+            sender_type="system",
+            msg_type="system",
+            content=sys_text,
+            chain_id=chain_id,
+            hop=0,
+            metadata={"reason": f"goal_{action}"},
+        )
+        await self.bus.publish("group_updated", updated.model_dump(), group_id=group_id)
+        await self.bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+
+        if action in ("resume", "extend") and updated.admin_member_id:
+            recent = self.store.list_messages(group_id, limit=60)
+            trigger_msg = next(
+                (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),
+                None,
+            ) or next((m for m in reversed(recent) if not m.deleted), None)
+            if trigger_msg:
+                hint = (
+                    f"目标托管已{'延续' if action == 'extend' else '恢复'}（当前第 {updated.goal_round}/{updated.goal_max_rounds} 轮）。"
+                    f"请基于最新进展 #{trigger_msg.id} 继续推进，并严格三选一：\n"
+                    "- 用 `@成员id` 派发下一步具体任务；\n"
+                    "- 遇真实决策阻塞末尾附 `[[NEED_USER]]`；\n"
+                    "- 已全部完成并验证末尾附 `[[GOAL_DONE]]`。"
+                )
+                dispatched_run = await self._dispatch_goal_admin(
+                    group_id,
+                    trigger_msg.id,
+                    chain_id=chain_id,
+                    hop=1,
+                    hint=hint,
+                )
+
+        return {
+            "group": updated.model_dump(),
+            "message": sys_msg.model_dump(),
+            "run": dispatched_run.model_dump() if dispatched_run else None,
+        }
+
+    async def start_roundtable(
+        self,
+        group_id: str,
+        *,
+        topic: str | None = None,
+        member_ids: list[str] | None = None,
+        rounds: int = 1,
+    ) -> dict[str, Any]:
+        """Start a sequential roundtable critique across enabled cli_worker members."""
+        group = self.store.get_group(group_id)
+        if not group:
+            raise ValueError("群聊不存在")
+
+        rounds_clamped = max(1, min(3, int(rounds)))
+        all_members = self.store.list_group_members(group_id)
+        enabled_cli = {
+            m.id: m
+            for m in all_members
+            if m.adapter_type == "cli_worker" and m.effective_enabled
+        }
+
+        order: list[str] = []
+        if member_ids:
+            for raw_id in member_ids:
+                mid = str(raw_id).strip().lower()
+                if mid in enabled_cli and mid not in order:
+                    order.append(mid)
+        else:
+            preferred = ["agy", "dsh", "codex"]
+            for mid in preferred:
+                if mid in enabled_cli and mid not in order:
+                    order.append(mid)
+            for mid in enabled_cli:
+                if mid not in order:
+                    order.append(mid)
+
+        if not order:
+            raise RuntimeError("没有可用的自动 Worker 成员来发起圆桌互评")
+
+        chain_id = f"rt-{uuid.uuid4().hex[:8]}"
+        clean_topic = (topic or "").strip()
+
+        if group.paused:
+            from .models import GroupUpdate
+
+            self.store.update_group(group_id, GroupUpdate(paused=False))
+            unpaused_group = self.store.get_group(group_id)
+            if unpaused_group:
+                await self.bus.publish("group_updated", unpaused_group.model_dump(), group_id=group_id)
+
+        if clean_topic:
+            self.store.reset_relay_offset(group_id)
+            anchor_msg = self.store.append_message(
+                group_id=group_id,
+                sender_id="user",
+                sender_type="human",
+                msg_type="chat",
+                content=clean_topic,
+                mentions=parse_mentions(clean_topic),
+                chain_id=chain_id,
+                hop=0,
+                metadata={"roundtable": True},
+            )
+            await self.bus.publish("message", anchor_msg.model_dump(), group_id=group_id)
+        else:
+            recent = self.store.list_messages(group_id, limit=60)
+            anchor_msg = next(
+                (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),
+                None,
+            )
+            if not anchor_msg:
+                raise ValueError("当前群聊暂无可互评的消息，请输入圆桌议题")
+
+        order_label = " → ".join(order)
+        sys_msg = self.store.append_message(
+            group_id=group_id,
+            sender_id="system",
+            sender_type="system",
+            msg_type="system",
+            content=f"🎙 已开启圆桌互评（{order_label}，共 {rounds_clamped} 轮）",
+            chain_id=chain_id,
+            hop=0,
+            metadata={
+                "reason": "roundtable_start",
+                "order": order,
+                "rounds": rounds_clamped,
+                "anchor_msg_id": anchor_msg.id,
+            },
+        )
+        await self.bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+
+        self._spawn(
+            self._run_roundtable(
+                group_id=group_id,
+                order=order,
+                rounds=rounds_clamped,
+                anchor_msg_id=anchor_msg.id,
+                chain_id=chain_id,
+            )
+        )
+        return {
+            "ok": True,
+            "order": order,
+            "rounds": rounds_clamped,
+            "message_id": anchor_msg.id,
+        }
+
+    async def _run_roundtable(
+        self,
+        *,
+        group_id: str,
+        order: list[str],
+        rounds: int,
+        anchor_msg_id: int,
+        chain_id: str,
+    ) -> None:
+        total_steps = len(order) * rounds
+        step_idx = 0
+        completed_steps = 0
+        current_trigger_id = anchor_msg_id
+        last_speaker_id: str | None = None
+
+        for round_num in range(1, rounds + 1):
+            for member_id in order:
+                step_idx += 1
+                cur_group = self.store.get_group(group_id)
+                if not cur_group:
+                    return
+                if cur_group.paused:
+                    pause_msg = self.store.append_message(
+                        group_id=group_id,
+                        sender_id="system",
+                        sender_type="system",
+                        msg_type="system",
+                        content="圆桌互评已随接力暂停而停止。",
+                        chain_id=chain_id,
+                        hop=step_idx - 1,
+                        metadata={
+                            "reason": "roundtable_paused",
+                            "completed_steps": completed_steps,
+                            "total_steps": total_steps,
+                        },
+                    )
+                    await self.bus.publish("message", pause_msg.model_dump(), group_id=group_id)
+                    return
+
+                member = self.store.get_member_view(group_id, member_id)
+                if not member or not member.effective_enabled or member.adapter_type != "cli_worker":
+                    continue
+
+                if step_idx == 1:
+                    hint = (
+                        f"这是圆桌互评第 1/{total_steps} 棒（第 {round_num}/{rounds} 轮，由你开场）。"
+                        f"请围绕 #{anchor_msg_id} 给出你的独立观点、关键假设与风险点；"
+                        "本轮按固定顺序依次发言，无需在正文 @ 下一位。"
+                    )
+                elif last_speaker_id:
+                    hint = (
+                        f"这是圆桌互评第 {step_idx}/{total_steps} 棒（第 {round_num}/{rounds} 轮）。"
+                        f"请先简要评述上一位发言人 {last_speaker_id} 的核心观点（赞同/补充/指出分歧或盲区），"
+                        "再给出你的独立看法；本轮按固定顺序依次发言，无需在正文 @ 下一位。"
+                    )
+                else:
+                    hint = (
+                        f"这是圆桌互评第 {step_idx}/{total_steps} 棒（第 {round_num}/{rounds} 轮）。"
+                        f"请围绕议题 #{anchor_msg_id} 与当前讨论给出你的独立看法与盲区检查；"
+                        "本轮按固定顺序依次发言，无需在正文 @ 下一位。"
+                    )
+                if step_idx == total_steps and total_steps > 1:
+                    hint += "你是本场最后一棒，请在结尾附上一两句简短收束（共识与待验证分歧）。"
+
+                run = self.store.create_run(
+                    group_id=group_id,
+                    member_id=member.id,
+                    trigger_msg_id=current_trigger_id,
+                    chain_id=chain_id,
+                    hop=step_idx,
+                    model_used=member.effective_model,
+                )
+                handle = ActiveRunHandle(run_id=run.id, group_id=group_id, member_id=member.id)
+                self._active_runs[run.id] = handle
+                await self.bus.publish("run_updated", run.model_dump(), group_id=group_id)
+                await self._enqueue_member_run(group_id, member.id, run.id)
+
+                reply_msg = await self._execute_run(
+                    run.id,
+                    current_trigger_id,
+                    handle,
+                    skip_relay=True,
+                    roundtable_hint=hint,
+                )
+                if reply_msg is not None:
+                    completed_steps += 1
+                    current_trigger_id = reply_msg.id
+                    last_speaker_id = member.id
+
+        if completed_steps > 0 and self.store.get_group(group_id):
+            done_msg = self.store.append_message(
+                group_id=group_id,
+                sender_id="system",
+                sender_type="system",
+                msg_type="system",
+                content=f"圆桌互评已完成（共 {completed_steps}/{total_steps} 条发言）。",
+                chain_id=chain_id,
+                hop=step_idx,
+                metadata={
+                    "reason": "roundtable_done",
+                    "completed_steps": completed_steps,
+                    "total_steps": total_steps,
+                },
+            )
+            await self.bus.publish("message", done_msg.model_dump(), group_id=group_id)
+
+    async def summarize_group(self, group_id: str, member_id: str | None = None) -> Message:
+        """Generate a structured summary message and save it to group.summary."""
+        group = self.store.get_group(group_id)
+        if not group:
+            raise ValueError("群聊不存在")
+        members = self.store.list_group_members(group_id)
+        chosen: MemberView | None = None
+        if member_id:
+            chosen = next((m for m in members if m.id == member_id and m.adapter_type == "cli_worker"), None)
+        if not chosen:
+            chosen = next((m for m in members if m.adapter_type == "cli_worker" and m.effective_enabled), None)
+        if not chosen:
+            raise RuntimeError("没有可用的自动 Worker 成员来生成总结")
+
+        adapter = self.adapters.get(chosen.harness)
+        if not adapter:
+            raise RuntimeError(f"适配器不可用: {chosen.harness}")
+
+        run = self.store.create_run(
+            group_id=group_id,
+            member_id=chosen.id,
+            trigger_msg_id=None,
+            chain_id=f"sum-{uuid.uuid4().hex[:8]}",
+            hop=0,
+            model_used=chosen.effective_model,
+        )
+        handle = ActiveRunHandle(run_id=run.id, group_id=group_id, member_id=chosen.id)
+        self._active_runs[run.id] = handle
+        await self.bus.publish("run_updated", run.model_dump(), group_id=group_id)
+        await self._enqueue_member_run(group_id, chosen.id, run.id)
+
+        terminal_status = "idle"
+        emit_forced = None
+        stream_closed = False
+        try:
+            async with self._get_member_lock(group_id, chosen.id):
+                if handle.cancel_event.is_set():
+                    await self._finish_cancelled(run)
+                    raise RuntimeError("总结任务已取消")
+
+                async with self._global_sem:
+                    if handle.cancel_event.is_set():
+                        await self._finish_cancelled(run)
+                        raise RuntimeError("总结任务已取消")
+
+                    current_group = self.store.get_group(group_id)
+                    if not current_group:
+                        updated = self.store.update_run(
+                            run.id,
+                            status="failed",
+                            error_summary="群聊已不存在",
+                            finished_at=utc_now(),
+                        )
+                        if updated:
+                            await self.bus.publish("run_updated", updated.model_dump(), group_id=group_id)
+                        terminal_status = "error"
+                        raise ValueError("群聊不存在")
+
+                    messages = self.store.list_messages(group_id, limit=120)
+                    prompt = build_summary_prompt(group=current_group, messages=messages)
+                    started = self.store.update_run(
+                        run.id,
+                        status="running",
+                        prompt_text=prompt,
+                        started_at=utc_now(),
+                    )
+                    if started:
+                        await self.bus.publish("run_updated", started.model_dump(), group_id=group_id)
+                    await self._mark_member_run_running(group_id, chosen.id, run.id)
+
+                    on_stream, emit_forced = self._make_stream_emitter(run.id, group_id, chosen.id)
+                    await emit_forced("启动中…", draft_text="")
+
+                    def _on_pid(pid: int) -> None:
+                        self.store.update_run(run.id, pid=pid)
+
+                    res = await adapter.run(
+                        RunRequest(
+                            run_id=run.id,
+                            group_id=group_id,
+                            member_id=chosen.id,
+                            prompt=prompt,
+                            cwd=self.settings.runtime_dir,
+                            model=chosen.effective_model,
+                            timeout_sec=chosen.timeout_sec,
+                            runtime_dir=self.settings.runtime_dir,
+                            access_mode=getattr(current_group, "access_mode", "readonly") or "readonly",
+                            api_base=getattr(chosen, "api_base", None),
+                            api_key_env=getattr(chosen, "api_key_env", None),
+                            static_system_prompt=(
+                                "你是群聊纪要助手，请严格按要求的 Markdown 结构输出简洁准确的会议纪要。"
+                                if chosen.harness == "openai_compat"
+                                else ""
+                            ),
+                            on_pid=_on_pid,
+                            on_stream=on_stream,
+                            cancel_event=handle.cancel_event,
+                        )
+                    )
+                    if res.cancelled:
+                        stream_closed = True
+                        await emit_forced("已取消", draft_text="", done=True, trace=res.trace or None)
+                        await self._finish_cancelled(
+                            run,
+                            stdout_text=res.stdout_text,
+                            stderr_text=res.stderr_text,
+                            duration_ms=res.duration_ms,
+                            trace=res.trace,
+                        )
+                        raise RuntimeError("总结任务已取消")
+
+                    if not res.ok:
+                        stream_closed = True
+                        await emit_forced("超时" if res.timed_out else "失败", draft_text="", done=True, trace=res.trace or None)
+                        status = "timeout" if res.timed_out else "failed"
+                        updated = self.store.update_run(
+                            run.id,
+                            status=status,
+                            stdout_text=res.stdout_text[-8000:],
+                            stderr_text=res.stderr_text[-8000:],
+                            duration_ms=res.duration_ms,
+                            error_summary=res.error_summary or "总结生成失败",
+                            finished_at=utc_now(),
+                        )
+                        if updated:
+                            await self.bus.publish("run_updated", updated.model_dump(), group_id=group_id)
+                        terminal_status = "error"
+                        raise RuntimeError(res.error_summary or "总结生成失败")
+
+                    stream_closed = True
+                    await emit_forced("完成", draft_text="", done=True, trace=res.trace or None)
+                    updated = self._update_run_compat(
+                        run.id,
+                        status="succeeded",
+                        stdout_text=res.stdout_text[-8000:],
+                        stderr_text=res.stderr_text[-4000:],
+                        input_tokens=res.input_tokens,
+                        output_tokens=res.output_tokens,
+                        cache_read_tokens=res.cache_read_tokens,
+                        duration_ms=res.duration_ms,
+                        finished_at=utc_now(),
+                    )
+                    if updated:
+                        await self.bus.publish("run_updated", updated.model_dump(), group_id=group_id)
+
+                    from .models import GroupUpdate
+
+                    self.store.update_group(group_id, GroupUpdate(summary=res.text))
+                    sum_meta: dict[str, Any] = {"run_id": run.id, "summarized_by": chosen.id, "model_used": chosen.effective_model or "default"}
+                    if res.cache_read_tokens is not None:
+                        sum_meta["cache_read_tokens"] = res.cache_read_tokens
+                        hit_rate = self._compute_cache_hit_rate(res.input_tokens, res.cache_read_tokens)
+                        if hit_rate is not None:
+                            sum_meta["cache_hit_rate"] = hit_rate
+                    if res.trace:
+                        sum_meta["trace"] = res.trace
+                    msg = self.store.append_message(
+                        group_id=group_id,
+                        sender_id=chosen.id,
+                        sender_type="system",
+                        msg_type="summary",
+                        content=res.text,
+                        chain_id=run.chain_id,
+                        hop=0,
+                        metadata=sum_meta,
+                    )
+                    self.store.set_message_pinned(msg.id, True)
+                    pinned_msg = self.store.get_message(msg.id) or msg
+                    await self.bus.publish("message", pinned_msg.model_dump(), group_id=group_id)
+                    await self.bus.publish("group_updated", (self.store.get_group(group_id) or current_group).model_dump(), group_id=group_id)
+                    return pinned_msg
+        finally:
+            if emit_forced is not None and not stream_closed:
+                await emit_forced("失败", draft_text="", done=True)
+            self._active_runs.pop(run.id, None)
+            if run.id in self._member_runs.get((group_id, chosen.id), {}):
+                await self._finish_member_run(group_id, chosen.id, run.id, terminal_status)
+
+
+def _pause_group_patch():
+    from .models import GroupUpdate
+
+    return GroupUpdate(paused=True)

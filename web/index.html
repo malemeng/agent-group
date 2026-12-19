@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent QQ 群 · 跨 Harness 协作</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="qq-app" id="app">
+    <!-- Far-left narrow QQ NT navigation rail -->
+    <aside class="qq-rail">
+      <button type="button" class="rail-me" id="railOwnerBtn" title="群主资料（点击编辑头像与昵称）">
+        <div class="avatar avatar-me" id="railOwnerAvatar">主</div>
+        <span class="status-dot online"></span>
+      </button>
+      <nav class="rail-nav">
+        <button class="rail-btn active" data-view="chat" title="消息">
+          <svg viewBox="0 0 24 24"><path d="M12 3C6.48 3 2 6.82 2 11.5c0 2.33 1.12 4.44 2.93 5.96L4 21l3.84-1.69c1.29.45 2.7.69 4.16.69 5.52 0 10-3.82 10-8.5S17.52 3 12 3z"/></svg>
+        </button>
+        <button class="rail-btn" data-view="contacts" title="通讯录">
+          <svg viewBox="0 0 24 24"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
+        </button>
+        <button class="rail-btn" data-view="files" title="群文件柜">
+          <svg viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
+        </button>
+        <button class="rail-btn" data-view="runs" title="运行记录与 Token">
+          <svg viewBox="0 0 24 24"><path d="M4 19h16v2H4v-2zm2-8h3v6H6v-6zm5-5h3v11h-3V6zm5 3h3v8h-3V9z"/></svg>
+        </button>
+        <button class="rail-btn" data-view="settings" title="适配器探测与 MCP 接入">
+          <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54A.5.5 0 0 0 13.9 2h-3.8a.5.5 0 0 0-.49.42l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.5.5 0 0 0-.61.22L2.71 8.48a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.14.24.43.34.61.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.25.42.49.42h3.8c.24 0 .44-.18.49-.42l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.24.1.52 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>
+        </button>
+      </nav>
+      <div class="rail-bottom">
+        <button class="rail-btn" id="themeToggle" title="切换浅色 / 深色">
+          <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Conversation List Column -->
+    <section class="qq-list-pane">
+      <div class="list-header">
+        <div class="search-box">
+          <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+          <input id="globalSearchInput" type="text" placeholder="搜索群聊 / 历史消息" />
+        </div>
+        <button class="icon-square-btn" id="newGroupBtn" title="新建群聊">＋</button>
+      </div>
+      <div class="list-sub-actions">
+        <button class="mini-link-btn" id="importGroupBtn">导入 JSON 备份</button>
+        <input id="importFileInput" type="file" accept=".json,application/json" hidden />
+        <span class="conn-indicator" id="sseStatus">● 已连接</span>
+      </div>
+      <div class="group-list" id="groupList"></div>
+    </section>
+
+    <!-- Main Content Area -->
+    <main class="qq-main">
+      <!-- Chat View -->
+      <div class="view-pane active" id="view-chat">
+        <header class="chat-header">
+          <div class="chat-title-wrap">
+            <h1 id="chatGroupName">跨 Harness 讨论群</h1>
+            <span class="member-count-tag" id="chatMemberCount">(4)</span>
+            <button type="button" class="mode-pill access-pill readonly" id="accessModePill" title="点击修改工作区权限模式">🛡 只读排查</button>
+            <button type="button" class="mode-pill trigger-pill smart" id="triggerModePill" title="点击修改触发方式">智能接话</button>
+            <span class="rp-pill" id="chatRpBadge" title="点击修改 RP 模式">轻度 RP</span>
+            <span class="hop-pill" id="chatHopBadge">接力 0/6</span>
+          </div>
+          <div class="chat-header-actions">
+            <button class="header-chip-btn" id="togglePauseBtn" title="暂停/继续自动接力">暂停接力</button>
+            <button class="header-chip-btn" id="continueRelayBtn" title="延长接力上限 +6 轮" hidden>继续 +6轮</button>
+            <button class="header-chip-btn admin-nudge-btn" id="adminNudgeBtn" type="button" title="请群管理员审视进展并推进讨论" hidden>推进</button>
+            <button class="header-chip-btn roundtable-header-btn" id="roundtableHeaderBtn" type="button" title="开启圆桌互评（按顺序轮流发言并互评）">🎙 圆桌</button>
+            <button class="header-chip-btn goal-header-btn" id="goalBtn" type="button" title="设定长程目标，交给群管理员持续推进">🎯 目标</button>
+            <button class="header-icon-btn" id="openSearchBtn" title="群内搜索 (FTS5)">
+              <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+            </button>
+            <button class="header-icon-btn" id="summarizeBtn" title="一键生成群总结">
+              <svg viewBox="0 0 24 24"><path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg>
+            </button>
+            <div class="dropdown-wrap">
+              <button class="header-icon-btn" id="exportBtn" title="导出记录">
+                <svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+              </button>
+              <div class="dropdown-menu" id="exportMenu" hidden>
+                <button data-export="md">导出 Markdown (.md)</button>
+                <button data-export="json">导出 JSON 备份 (.json)</button>
+                <button data-export="html">导出网页 (.html)</button>
+              </div>
+            </div>
+            <button class="header-icon-btn" id="groupSettingsBtn" title="群设置">
+              <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
+            </button>
+            <button class="header-icon-btn" id="toggleRightPaneBtn" title="显示/隐藏群成员栏">
+              <svg viewBox="0 0 24 24"><path d="M3 5h18v14H3V5zm12 2v10h4V7h-4z"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Long-running Goal Banner -->
+        <div class="goal-banner" id="goalBanner" hidden></div>
+
+        <!-- Search bar overlay (in-group FTS5) -->
+        <div class="search-strip" id="inGroupSearchStrip" hidden>
+          <input id="inGroupSearchInput" type="text" placeholder="搜索本群消息（FTS5 全文检索）..." />
+          <button class="mini-btn" id="runInGroupSearchBtn">搜索</button>
+          <button class="mini-btn" id="closeInGroupSearchBtn">关闭</button>
+        </div>
+        <div class="search-results-drawer" id="searchResultsDrawer" hidden></div>
+
+        <!-- Pinned message strip -->
+        <div class="pinned-strip" id="pinnedStrip" hidden>
+          <span class="pin-tag">📌 置顶</span>
+          <span class="pin-text" id="pinnedText"></span>
+          <button class="mini-link-btn" id="pinnedNextBtn" hidden>下一条</button>
+        </div>
+
+        <!-- Message stream -->
+        <div class="chat-body" id="chatBody">
+          <div class="drop-overlay" id="dropOverlay" hidden>松手即可把文件添加到群聊</div>
+          <div class="message-stream" id="messageStream"></div>
+          <div class="draft-stream" id="draftStream"></div>
+          <div class="typing-bar" id="typingBar" hidden></div>
+        </div>
+
+        <!-- QQ NT Composer -->
+        <footer class="composer">
+          <div class="unmentioned-hint" id="unmentionedHint" hidden>
+            <span class="unmentioned-hint-text">当前为<strong>严格 @</strong> 模式，这条消息未 @ 任何成员，不会自动触发回复。</span>
+            <div class="unmentioned-hint-actions">
+              <button type="button" class="unmentioned-send-btn" id="sendToAllBtn">发给 @all</button>
+              <button type="button" class="chip-close" id="dismissUnmentionedBtn" title="关闭提示">×</button>
+            </div>
+          </div>
+          <div class="reply-preview-bar" id="replyPreviewBar" hidden>
+            <span id="replyPreviewText"></span>
+            <button class="chip-close" id="cancelReplyBtn">×</button>
+          </div>
+          <div class="pending-files-bar" id="pendingFilesBar" hidden></div>
+          <div class="composer-toolbar">
+            <div class="toolbar-left">
+              <button class="tool-btn" id="emojiBtn" title="表情">😊</button>
+              <button class="tool-btn" id="uploadFileBtn" title="上传文件（PDF/Office/图片/代码/ZIP 等）">
+                <svg viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
+              </button>
+              <input id="fileUploadInput" type="file" multiple hidden />
+              <button class="tool-btn" id="localPathBtn" title="附加本机任意路径引用（只读）">
+                <svg viewBox="0 0 24 24"><path d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z"/></svg>
+              </button>
+              <button class="tool-btn" id="mentionQuickBtn" title="@成员">@</button>
+              <button class="tool-btn tool-btn-text roundtable-tool-btn" id="roundtableComposerBtn" type="button" title="开启圆桌互评（可带入输入框议题）">🎙 圆桌互评</button>
+            </div>
+            <div class="toolbar-right">
+              <button type="button" class="mode-pill access-pill readonly composer-access-badge" id="composerAccessBadge" title="点击修改群权限模式">🛡 只读排查</button>
+            </div>
+          </div>
+          <div class="mention-chip-bar" id="mentionChipBar" aria-label="快捷 @ 成员"></div>
+          <div class="emoji-popover" id="emojiPopover" hidden></div>
+          <div class="mention-popover" id="mentionPopover" hidden></div>
+          <textarea id="composerInput" placeholder="输入消息… 可 @agy @dsh @codex @qoder 或 @all，支持拖拽文件 / Ctrl+V 粘贴截图 / 直接贴本机路径"></textarea>
+          <div class="composer-footer">
+            <span class="composer-hint">Enter 发送 · Shift+Enter 换行 · 右键气泡可引用/撤回/重跑</span>
+            <button class="qq-send-btn" id="sendBtn">发送</button>
+          </div>
+        </footer>
+      </div>
+
+      <!-- Contacts / Global Employee Roster View -->
+      <div class="view-pane" id="view-contacts">
+        <header class="pane-header">
+          <div class="contacts-title-wrap">
+            <h2>通讯录</h2>
+            <span class="member-count-tag" id="contactsCountTag">(0)</span>
+          </div>
+          <div class="pane-actions">
+            <input class="contacts-search-input" id="contactsSearchInput" type="text" placeholder="搜索昵称 / @id / 底座 / 模型" />
+            <button class="mini-btn" id="refreshContactsBtn">刷新</button>
+            <button class="btn-primary contacts-new-btn" id="newMemberBtn">＋ 新建员工</button>
+          </div>
+        </header>
+        <div class="contacts-body" id="contactsList"></div>
+      </div>
+
+      <!-- Group Files Cabinet View -->
+      <div class="view-pane" id="view-files">
+        <header class="pane-header">
+          <h2>群文件柜</h2>
+          <div class="pane-actions">
+            <button class="mini-btn" id="cabinetUploadBtn">上传文件</button>
+            <button class="mini-btn" id="cabinetLocalRefBtn">引用本机路径</button>
+            <select id="cabinetFilter">
+              <option value="all">全部类型</option>
+              <option value="image">图片</option>
+              <option value="doc">PDF / Office</option>
+              <option value="code">代码 / 文本</option>
+              <option value="local_ref">本地路径引用</option>
+            </select>
+          </div>
+        </header>
+        <div class="cabinet-body" id="cabinetList"></div>
+      </div>
+
+      <!-- Runs & Token Observability View -->
+      <div class="view-pane" id="view-runs">
+        <header class="pane-header">
+          <h2>运行记录与 Token 观测</h2>
+          <div class="pane-actions">
+            <button class="mini-btn" id="refreshRunsBtn">刷新</button>
+          </div>
+        </header>
+        <div class="runs-body" id="runsTableWrap"></div>
+      </div>
+
+      <!-- Adapters & MCP Settings View -->
+      <div class="view-pane" id="view-settings">
+        <header class="pane-header">
+          <h2>适配器探测与 Qoder CN MCP 接入</h2>
+          <div class="pane-actions">
+            <button class="mini-btn" id="reprobeBtn">重新探测</button>
+          </div>
+        </header>
+        <div class="settings-body" id="adaptersPane"></div>
+      </div>
+    </main>
+
+    <!-- Right QQ Group Panel (Announcement + Member List) -->
+    <aside class="qq-right-pane" id="rightPane">
+      <div class="right-section">
+        <div class="right-sec-head">
+          <span>群公告</span>
+          <button class="mini-link-btn" id="editAnnBtn">编辑</button>
+        </div>
+        <div class="ann-content" id="rightAnnText">暂无公告</div>
+        <div class="ws-chip" id="rightWsChip" hidden></div>
+      </div>
+      <div class="right-section members-sec">
+        <div class="right-sec-head">
+          <span id="rightMemberTitle">群成员 4/4</span>
+          <button class="mini-link-btn invite-member-btn" id="inviteMemberBtn" type="button" title="从通讯录拉人进当前群">+ 拉人</button>
+        </div>
+        <div class="member-list" id="memberList"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Right-click QQ context menu -->
+  <div class="context-menu" id="msgContextMenu" hidden>
+    <button data-act="copy">复制文本</button>
+    <button data-act="reply">引用回复</button>
+    <button data-act="pin">置顶 / 取消置顶</button>
+    <button data-act="edit">编辑消息</button>
+    <button data-act="rerun">重新触发 @</button>
+    <button data-act="view_run">查看 Run 日志</button>
+    <hr />
+    <button data-act="delete" class="danger">撤回 / 删除</button>
+  </div>
+
+  <!-- Modal Backdrop -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal-card" id="modalCard">
+      <div class="modal-head">
+        <h3 id="modalTitle"></h3>
+        <button class="chip-close" id="modalCloseBtn">×</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+
+  <!-- Lightbox for image previews -->
+  <div class="lightbox" id="lightbox" hidden>
+    <img id="lightboxImg" alt="预览" />
+  </div>
+
+  <!-- Lightweight toast notification -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
