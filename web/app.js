@@ -1555,7 +1555,7 @@
             <div class="contact-detail-line"><span class="label">模型</span><code title="${esc(modelTxt)}">${esc(modelTxt)}</code></div>
             ${m.api_base ? `<div class="contact-detail-line"><span class="label">API</span><code title="${esc(m.api_base)}">${esc(m.api_base)}</code></div>` : ""}
             ${m.api_key_env ? `<div class="contact-detail-line"><span class="label">KeyEnv</span><code>${esc(m.api_key_env)}</code></div>` : ""}
-            <div class="contact-detail-line"><span class="label">超时</span><span>${esc(m.timeout_sec ?? 180)}s · ${esc(m.adapter_type || "cli_worker")}</span></div>
+            <div class="contact-detail-line"><span class="label">超时</span><span>${esc(m.timeout_sec ?? 28800)}s · ${esc(m.adapter_type || "cli_worker")}</span></div>
           </div>
           ${rolePreview ? `<div class="contact-role-preview" title="${esc(rolePreview)}">${esc(rolePreview)}</div>` : ""}
           <div class="contact-card-actions">
@@ -2134,7 +2134,7 @@
     const defaultApiBase = (isEdit || isClone) ? (member.api_base || "") : "";
     const defaultApiKeyEnv = (isEdit || isClone) ? (member.api_key_env || "") : "";
     const defaultRole = (isEdit || isClone) ? (member.role_prompt || "") : "";
-    const defaultTimeout = (isEdit || isClone) ? (member.timeout_sec ?? 180) : 180;
+    const defaultTimeout = (isEdit || isClone) ? (member.timeout_sec ?? 28800) : 28800;
     let selectedColor = (isEdit || isClone) ? (member.color || "#0099ff") : "#0099ff";
     let selectedAvatarUrl = (isEdit || isClone) ? (member.avatar_url || null) : null;
     const defaultAvatarText = (isEdit || isClone) ? (member.avatar_text || "") : "";
@@ -2171,7 +2171,7 @@
         </div>
         <div class="form-field">
           <label>超时时间（秒）</label>
-          <input id="empTimeout" type="number" min="10" max="1800" value="${esc(defaultTimeout)}" />
+          <input id="empTimeout" type="number" min="10" max="86400" value="${esc(defaultTimeout)}" />
         </div>
       </div>
       <div class="form-grid-2">
@@ -2338,7 +2338,7 @@
       const apiBaseVal = harness === "openai_compat" ? (($("empApiBase").value || "").trim() || null) : null;
       const apiKeyEnvVal = harness === "openai_compat" ? (($("empApiKeyEnv").value || "").trim() || null) : null;
       const rolePrompt = $("empRole").value || "";
-      const timeoutSec = Math.max(10, Math.min(1800, Number($("empTimeout").value) || 180));
+      const timeoutSec = Math.max(10, Math.min(86400, Number($("empTimeout").value) || 28800));
       const avatarText = ($("empAvatarText").value || "").trim() || id.slice(0, 2).toUpperCase();
 
       if (!isEdit && !MEMBER_ID_RE.test(id)) {
@@ -2584,7 +2584,7 @@
       </div>
       <div class="form-field" style="flex-direction:row;align-items:center;gap:14px">
         <label><input id="pfEnabled" type="checkbox" ${m.effective_enabled ? "checked" : ""} /> 启用该成员</label>
-        <label style="margin-left:auto">超时(秒) <input id="pfTimeout" type="number" min="10" max="1800" value="${m.timeout_sec}" style="width:84px" /></label>
+        <label style="margin-left:auto">超时(秒) <input id="pfTimeout" type="number" min="10" max="86400" value="${m.timeout_sec}" style="width:84px" /></label>
       </div>
       <div id="pfSessionInfo" style="font-size:11px;color:var(--text-muted);background:var(--bg-hover,#f4f5f7);padding:6px 10px;border-radius:6px;margin-bottom:8px;line-height:1.5">
         会话状态：加载中…
@@ -2659,7 +2659,7 @@
       const gmVal = $("pfGlobalModel").value.trim();
       await api(`/api/members/${m.id}`, {
         method: "PATCH",
-        body: JSON.stringify({ model: gmVal || null, clear_model: !gmVal, timeout_sec: Number($("pfTimeout").value) || 180 }),
+        body: JSON.stringify({ model: gmVal || null, clear_model: !gmVal, timeout_sec: Number($("pfTimeout").value) || 28800 }),
       });
       const ovVal = $("pfGroupModel").value.trim();
       await api(`/api/groups/${state.currentGroupId}/members/${m.id}`, {

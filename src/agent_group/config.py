@@ -40,7 +40,7 @@ class AppSettings:
     config_path: Path = field(default_factory=lambda: DEFAULT_CONFIG_PATH)
     web_dir: Path = field(default_factory=lambda: DEFAULT_WEB_DIR)
     global_concurrency: int = 3
-    default_timeout_sec: int = 180
+    default_timeout_sec: int = 28800  # 8h: long-running tasks are the norm
     default_max_relay_hops: int = 6
     max_upload_bytes: int = 50 * 1024 * 1024  # 50 MB
     max_extract_chars: int = 16000  # smart head/tail slice budget per file

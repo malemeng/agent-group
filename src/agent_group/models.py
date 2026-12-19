@@ -117,7 +117,7 @@ class Member(BaseModel):
     api_base: str | None = None
     api_key_env: str | None = None
     enabled: bool = True
-    timeout_sec: int = 180
+    timeout_sec: int = 28800
 
 
 class MemberCreate(BaseModel):
@@ -134,7 +134,7 @@ class MemberCreate(BaseModel):
     api_base: str | None = None
     api_key_env: str | None = None
     enabled: bool = True
-    timeout_sec: int = Field(default=180, ge=10, le=1800)
+    timeout_sec: int = Field(default=28800, ge=10, le=86400)
 
 
 class MemberCloneRequest(BaseModel):
@@ -183,7 +183,7 @@ class MemberUpdate(BaseModel):
     api_key_env: str | None = None
     clear_api_key_env: bool = False
     enabled: bool | None = None
-    timeout_sec: int | None = Field(default=None, ge=10, le=1800)
+    timeout_sec: int | None = Field(default=None, ge=10, le=86400)
 
 
 class GroupMemberOverrideUpdate(BaseModel):

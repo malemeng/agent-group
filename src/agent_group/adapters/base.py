@@ -100,7 +100,7 @@ class RunRequest:
     workspace_path: str | None = None
     model: str | None = None
     session_id: str | None = None
-    timeout_sec: int = 180
+    timeout_sec: int = 28800
     attachments: list[Attachment] = field(default_factory=list)
     runtime_dir: Path | None = None
     access_mode: str = "readonly"
@@ -243,7 +243,7 @@ async def run_subprocess_async(
     *,
     cwd: str,
     stdin_text: str | None = None,
-    timeout_sec: int = 180,
+    timeout_sec: int = 28800,
     on_pid: Callable[[int], None] | None = None,
     cancel_event: asyncio.Event | None = None,
     env: dict[str, str] | None = None,
@@ -369,7 +369,7 @@ async def run_subprocess_streaming_async(
     *,
     cwd: str,
     stdin_text: str | None = None,
-    timeout_sec: int = 180,
+    timeout_sec: int = 28800,
     on_pid: Callable[[int], None] | None = None,
     cancel_event: asyncio.Event | None = None,
     env: dict[str, str] | None = None,

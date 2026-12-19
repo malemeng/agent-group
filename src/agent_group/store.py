@@ -154,7 +154,7 @@ CREATE TABLE IF NOT EXISTS members (
     api_base TEXT,
     api_key_env TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
-    timeout_sec INTEGER NOT NULL DEFAULT 180
+    timeout_sec INTEGER NOT NULL DEFAULT 28800
 );
 
 CREATE TABLE IF NOT EXISTS group_members (
@@ -358,6 +358,9 @@ class GroupStore:
                 if col_name not in existing:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
+        # Legacy 180s default was too short for long-running tasks; bump untouched rows to 8h.
+        self._conn.execute("UPDATE members SET timeout_sec = 28800 WHERE timeout_sec = 180")
+
         # Safe migration: backfill group_members for any existing group with 0 rows
         # so INNER JOIN isolation keeps legacy groups intact with all existing members.
         empty_groups = self._conn.execute(
@@ -483,7 +486,7 @@ class GroupStore:
                         item.get("api_base"),
                         item.get("api_key_env"),
                         1 if item.get("enabled", True) else 0,
-                        int(item.get("timeout_sec", 180)),
+                        int(item.get("timeout_sec", 28800)),
                     ),
                 )
 
