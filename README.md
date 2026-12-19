@@ -2,7 +2,7 @@
 
 仿真实 QQ NT 三栏布局的跨 Harness 协作群聊框架。将多个本地 AI CLI / 桌面活会话拉进同一个“技术 QQ 群”，通过 `@成员` 自动路由、文件柜共享、会话续接与角色扮演模式协同排查和讨论。
 
-全员默认采用 **ZipZipPipe** 公开非商业二创 **Q 版 AI 娘头像**（`web/avatars/*.png`），桌面与托盘图标 `web/avatars/app_icon.ico` 采用 **ZipZipPipe GPT 白龙娘 Q 版**（`codex.png`）独立圆角方形多尺寸图标（16–256px，暮紫蓝渐变底）。以上素材仅限个人/非商业学习交流使用，二次分发请遵守 **CC BY-NC-SA 4.0** 并保留署名指引，详见 [web/avatars/ATTRIBUTION.md](web/avatars/ATTRIBUTION.md)。
+内置 AI 娘头像库（`web/avatars/*.png`，共 58 张 512×512 PNG）：默认 4 位成员头像与 `claude/glm/grok/kimi` 取自 **ZipZipPipe** 公开非商业二创 **Q 版 AI 娘**；其余 50 张（25 位角色 × 2 变体，`<char>-a/b.png`）取自 **@甶丶** 原创角色库 `fuzhu-ai-chan/ai-chan-designs`。桌面与托盘图标 `web/avatars/app_icon.ico` 基于 **ZipZipPipe GPT 白龙娘 Q 版**（`codex.png`）制作。以上素材仅限个人/非商业学习交流使用，二次分发请遵守 **CC BY-NC-SA 4.0** 并保留署名指引，详见 [web/avatars/ATTRIBUTION.md](web/avatars/ATTRIBUTION.md)。
 
 ---
 
