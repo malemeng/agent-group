@@ -4,19 +4,32 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+PROJECT_ROOT = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parents[2]
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT)) if IS_FROZEN else PROJECT_ROOT
+
+
+def _resolve_resource_path(relative: str) -> Path:
+    """Prefer writable/overridable path beside the executable, then bundled _MEIPASS."""
+    external = PROJECT_ROOT / relative
+    if external.exists():
+        return external
+    return BUNDLE_ROOT / relative
+
+
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
 DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "group.db"
 DEFAULT_FILES_DIR = DEFAULT_DATA_DIR / "files"
 DEFAULT_THUMBS_DIR = DEFAULT_DATA_DIR / "thumbs"
-DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "members.default.yaml"
-DEFAULT_WEB_DIR = PROJECT_ROOT / "web"
+DEFAULT_CONFIG_PATH = _resolve_resource_path("config/members.default.yaml")
+DEFAULT_WEB_DIR = _resolve_resource_path("web")
 
 
 @dataclass(slots=True)

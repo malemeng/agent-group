@@ -70,6 +70,21 @@ def setup_logging(log_path: Path) -> None:
     logger.addHandler(handler)
 
 
+def is_frozen() -> bool:
+    """Return True when running from a PyInstaller-frozen executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def resolve_cli_exe() -> Path:
+    """Return the console CLI executable beside a frozen GUI exe (for serve/mcp stdio)."""
+    exe = Path(sys.executable).resolve()
+    cli_name = "agent-group.exe" if sys.platform == "win32" else "agent-group"
+    sibling = exe.with_name(cli_name)
+    if sibling.is_file():
+        return sibling
+    return exe
+
+
 def resolve_python_exe() -> Path:
     """Return console python.exe from the same environment (never pythonw.exe for uvicorn)."""
     exe = Path(sys.executable)
@@ -83,18 +98,31 @@ def resolve_python_exe() -> Path:
     return exe
 
 
+def build_server_command(host: str, port: int, *, python_exe: Path | None = None) -> list[str]:
+    """Build argv to launch the background FastAPI/Uvicorn server."""
+    if python_exe is None and is_frozen():
+        return [str(resolve_cli_exe()), "serve", "--host", host, "--port", str(port)]
+    py = str(python_exe or resolve_python_exe())
+    return [py, "-m", "agent_group", "serve", "--host", host, "--port", str(port)]
+
+
 def build_base_url(host: str, port: int) -> str:
     return f"http://{host}:{port}"
 
 
 def build_qoder_mcp_snippet(port: int, *, python_exe: Path | None = None) -> str:
     """Build JSON MCP configuration snippet pointing to the running server port."""
-    py = str(python_exe or resolve_python_exe())
+    if python_exe is None and is_frozen():
+        cmd = str(resolve_cli_exe())
+        args = ["mcp"]
+    else:
+        cmd = str(python_exe or resolve_python_exe())
+        args = ["-m", "agent_group", "mcp"]
     payload = {
         "mcpServers": {
             "agent-group": {
-                "command": py,
-                "args": ["-m", "agent_group", "mcp"],
+                "command": cmd,
+                "args": args,
                 "env": {
                     "AGENT_GROUP_URL": build_base_url(DEFAULT_HOST, port),
                 },
@@ -297,8 +325,7 @@ def start_server_process(
     log_fh.write(f"\n===== [{stamp}] 启动 agent-group 服务 {host}:{port} =====\n")
     log_fh.flush()
 
-    py = str(python_exe or resolve_python_exe())
-    cmd = [py, "-m", "agent_group", "serve", "--host", host, "--port", str(port)]
+    cmd = build_server_command(host, port, python_exe=python_exe)
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"

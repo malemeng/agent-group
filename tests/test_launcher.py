@@ -276,3 +276,28 @@ def test_build_qoder_mcp_snippet_uses_dynamic_port() -> None:
     assert server_a["env"]["AGENT_GROUP_URL"] == "http://127.0.0.1:8793"
 
     assert snippet_b["mcpServers"]["agent-group"]["env"]["AGENT_GROUP_URL"] == "http://127.0.0.1:8799"
+
+
+def test_frozen_mode_uses_sibling_cli_exe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    gui_exe = tmp_path / "AgentQQGroup.exe"
+    cli_exe = tmp_path / "agent-group.exe"
+    gui_exe.write_bytes(b"")
+    cli_exe.write_bytes(b"")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(gui_exe))
+
+    assert launcher.resolve_cli_exe() == cli_exe.resolve()
+    assert launcher.build_server_command("127.0.0.1", 8791) == [
+        str(cli_exe.resolve()),
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8791",
+    ]
+    snippet = json.loads(launcher.build_qoder_mcp_snippet(8791))
+    server = snippet["mcpServers"]["agent-group"]
+    assert server["command"] == str(cli_exe.resolve())
+    assert server["args"] == ["mcp"]
+    assert server["env"]["AGENT_GROUP_URL"] == "http://127.0.0.1:8791"
