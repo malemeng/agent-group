@@ -358,8 +358,12 @@ class GroupStore:
                 if col_name not in existing:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
-        # Legacy 180s default was too short for long-running tasks; bump untouched rows to 8h.
-        self._conn.execute("UPDATE members SET timeout_sec = 28800 WHERE timeout_sec = 180")
+        # One-shot migration (user_version 1): legacy 180s default -> 8h. Runs only once,
+        # so a member later hand-set back to 180s is not overwritten on restart.
+        user_version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if user_version < 1:
+            self._conn.execute("UPDATE members SET timeout_sec = 28800 WHERE timeout_sec = 180")
+            self._conn.execute("PRAGMA user_version = 1")
 
         # Safe migration: backfill group_members for any existing group with 0 rows
         # so INNER JOIN isolation keeps legacy groups intact with all existing members.
