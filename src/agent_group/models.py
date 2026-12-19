@@ -40,13 +40,13 @@ class GroupAdminUpdate(BaseModel):
 
 class GoalCreate(BaseModel):
     goal: str = Field(..., min_length=1)
-    max_rounds: int = Field(default=40, ge=1, le=200)
+    max_rounds: int = Field(default=120, ge=1, le=2000)
     admin_member_id: str | None = None
 
 
 class GoalControl(BaseModel):
     action: Literal["pause", "resume", "done", "clear", "extend"]
-    add_rounds: int = Field(default=40, ge=1, le=200)
+    add_rounds: int = Field(default=60, ge=1, le=2000)
 
 
 class Group(BaseModel):
@@ -62,13 +62,14 @@ class Group(BaseModel):
     paused: bool = False
     rp_mode: RpMode = "light"
     summary: str = ""
+    summary_upto_msg_id: int = 0
     avatar_url: str | None = None
     admin_member_id: str | None = None
     admin_mode: AdminMode = "proactive"
     active_goal: str | None = None
     goal_status: GoalStatus = "idle"
     goal_round: int = 0
-    goal_max_rounds: int = 40
+    goal_max_rounds: int = 120
     goal_summary: str = ""
     goal_epoch: int = 0
     goal_nudge_count: int = 0
@@ -293,6 +294,7 @@ class WorkerSession(BaseModel):
     last_model: str | None = None
     workspace_path: str | None = None
     turn_count: int = 0
+    last_input_tokens: int = 0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     last_reset_at: str | None = None

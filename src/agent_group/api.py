@@ -124,8 +124,11 @@ def create_app(
                     await bus.publish("group_updated", updated.model_dump(), group_id=gid)
         except Exception:
             logger.exception("orphan run recovery failed")
-        yield
-        store.close()
+        try:
+            yield
+        finally:
+            await scheduler.close_compactions()
+            store.close()
 
     app = FastAPI(title="agent-group", version="0.2.0", lifespan=lifespan)
     app.state.settings = cfg
@@ -693,6 +696,7 @@ def create_app(
             "workspace_path": None,
             "turn_count": 0,
             "total_input_tokens": 0,
+            "last_input_tokens": 0,
             "total_output_tokens": 0,
             "last_reset_at": None,
             "last_reset_reason": None,

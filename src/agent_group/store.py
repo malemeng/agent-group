@@ -134,7 +134,8 @@ CREATE TABLE IF NOT EXISTS groups (
     active_goal TEXT,
     goal_status TEXT NOT NULL DEFAULT 'idle',
     goal_round INTEGER NOT NULL DEFAULT 0,
-    goal_max_rounds INTEGER NOT NULL DEFAULT 40,
+    summary_upto_msg_id INTEGER NOT NULL DEFAULT 0,
+    goal_max_rounds INTEGER NOT NULL DEFAULT 120,
     goal_summary TEXT NOT NULL DEFAULT '',
     goal_epoch INTEGER NOT NULL DEFAULT 0,
     goal_nudge_count INTEGER NOT NULL DEFAULT 0,
@@ -256,6 +257,7 @@ CREATE TABLE IF NOT EXISTS worker_sessions (
     last_model TEXT,
     workspace_path TEXT,
     turn_count INTEGER NOT NULL DEFAULT 0,
+    last_input_tokens INTEGER NOT NULL DEFAULT 0,
     total_input_tokens INTEGER NOT NULL DEFAULT 0,
     total_output_tokens INTEGER NOT NULL DEFAULT 0,
     last_reset_at TEXT,
@@ -326,7 +328,8 @@ class GroupStore:
                 ("active_goal", "TEXT"),
                 ("goal_status", "TEXT NOT NULL DEFAULT 'idle'"),
                 ("goal_round", "INTEGER NOT NULL DEFAULT 0"),
-                ("goal_max_rounds", "INTEGER NOT NULL DEFAULT 40"),
+                ("summary_upto_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+                ("goal_max_rounds", "INTEGER NOT NULL DEFAULT 120"),
                 ("goal_summary", "TEXT NOT NULL DEFAULT ''"),
                 ("goal_epoch", "INTEGER NOT NULL DEFAULT 0"),
                 ("goal_nudge_count", "INTEGER NOT NULL DEFAULT 0"),
@@ -350,6 +353,7 @@ class GroupStore:
                 ("last_model", "TEXT"),
                 ("workspace_path", "TEXT"),
                 ("turn_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("total_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("total_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_reset_at", "TEXT"),
@@ -777,6 +781,7 @@ class GroupStore:
             relay_hop_offset=int(row["relay_hop_offset"]),
             paused=bool(row["paused"]),
             rp_mode=row["rp_mode"] or "light",
+            summary_upto_msg_id=int(row["summary_upto_msg_id"]),
             summary=row["summary"] or "",
             avatar_url=row["avatar_url"],
             admin_member_id=row["admin_member_id"],
@@ -784,7 +789,7 @@ class GroupStore:
             active_goal=row["active_goal"],
             goal_status=goal_status,
             goal_round=int(row["goal_round"] or 0),
-            goal_max_rounds=max(1, int(row["goal_max_rounds"] or 40)),
+            goal_max_rounds=max(1, int(row["goal_max_rounds"] or 120)),
             goal_summary=row["goal_summary"] or "",
             goal_epoch=int(row["goal_epoch"] or 0) if "goal_epoch" in row.keys() else 0,
             goal_nudge_count=int(row["goal_nudge_count"] or 0) if "goal_nudge_count" in row.keys() else 0,
@@ -811,8 +816,8 @@ class GroupStore:
                 INSERT INTO groups
                     (id, name, announcement, workspace_path, read_only, trigger_mode, access_mode,
                      max_relay_hops, relay_hop_offset, paused, rp_mode, summary,
-                     avatar_url, admin_member_id, admin_mode, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?, ?, ?)
+                     goal_max_rounds, avatar_url, admin_member_id, admin_mode, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', 120, ?, ?, ?, ?, ?)
                 """,
                 (
                     gid,
@@ -897,7 +902,9 @@ class GroupStore:
                 """
                 UPDATE groups
                 SET name=?, announcement=?, workspace_path=?, read_only=?, trigger_mode=?, access_mode=?,
-                    max_relay_hops=?, paused=?, rp_mode=?, summary=?,
+                    max_relay_hops=?, paused=?, rp_mode=?,
+                    summary_upto_msg_id=CASE WHEN ? IS NULL OR summary=? THEN summary_upto_msg_id ELSE 0 END,
+                    summary=COALESCE(?, summary),
                     avatar_url=?, admin_member_id=?, admin_mode=?, updated_at=?
                 WHERE id=?
                 """,
@@ -911,7 +918,7 @@ class GroupStore:
                     max_relay_hops,
                     1 if paused else 0,
                     rp_mode,
-                    summary,
+                    fields.get("summary"), summary, fields.get("summary"),
                     avatar_url,
                     admin_member_id,
                     admin_mode,
@@ -980,7 +987,7 @@ class GroupStore:
         self,
         group_id: str,
         goal: str,
-        max_rounds: int = 40,
+        max_rounds: int = 120,
         admin_member_id: str | None = None,
     ) -> Group | None:
         existing = self.get_group(group_id)
@@ -989,7 +996,7 @@ class GroupStore:
         clean_goal = (goal or "").strip()
         if not clean_goal:
             raise ValueError("目标内容不能为空")
-        clamped_max = max(1, min(200, int(max_rounds)))
+        clamped_max = max(1, min(2000, int(max_rounds)))
         now = utc_now()
         next_admin = (
             admin_member_id.strip() or None
@@ -1692,6 +1699,57 @@ class GroupStore:
 
     # ── Worker Sessions ──────────────────────────────────────────────────────
 
+    def summary_stats(self, group_id: str, after_id: int) -> tuple[int, int, int]:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT COUNT(*), COALESCE(SUM(length(content)),0), COALESCE(MAX(id),0)
+                   FROM messages WHERE group_id=? AND id>? AND deleted=0
+                   AND msg_type IN ('chat','dispatch')""", (group_id, after_id)
+            ).fetchone()
+            return tuple(row)
+
+    def summary_batch(self, group_id: str, after_id: int, through: int) -> list[Message]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM messages WHERE group_id=? AND id>? AND id<=? AND deleted=0
+                   AND msg_type IN ('chat','dispatch') ORDER BY id ASC LIMIT 100""",
+                (group_id, after_id, through),
+            ).fetchall()
+            return self._hydrate_messages(self._conn, rows)
+
+    def save_summary_cas(self, group_id: str, expected: int, previous: str,
+                         upto: int, summary: str) -> bool:
+        if not summary.strip() or upto <= expected:
+            return False
+        with self._tx() as conn:
+            return conn.execute(
+                """UPDATE groups SET summary=?, summary_upto_msg_id=?, updated_at=?
+                   WHERE id=? AND summary_upto_msg_id=? AND summary=?""",
+                (summary, upto, utc_now(), group_id, expected, previous),
+            ).rowcount == 1
+
+    def auto_compact(self, group_id: str, member_id: str, *, expected_epoch: int,
+                     expected_turn: int, summary_upto: int) -> bool:
+        """Rotate only the idle, unchanged native session. Keep cursor and lifetime totals."""
+        now = utc_now()
+        with self._tx() as conn:
+            return conn.execute(
+                """UPDATE worker_sessions SET session_epoch=session_epoch+1,
+                   native_session_id=NULL, header_hash=NULL, ws_tree_hash=NULL,
+                   context_mode='window', last_input_tokens=0, turn_count=0,
+                   last_reset_reason='auto_compact', last_reset_at=?, updated_at=?
+                   WHERE group_id=? AND member_id=? AND session_epoch=? AND turn_count=?
+                   AND native_session_id IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM groups WHERE id=? AND summary_upto_msg_id=?
+                               AND summary_upto_msg_id>0 AND trim(summary)<>'')
+                   AND NOT EXISTS (SELECT 1 FROM messages WHERE group_id=? AND deleted=0
+                                   AND id>? LIMIT 1 OFFSET 20)
+                   AND NOT EXISTS (SELECT 1 FROM runs WHERE group_id=? AND member_id=?
+                                   AND status IN ('queued','running'))""",
+                (now, now, group_id, member_id, expected_epoch, expected_turn,
+                 group_id, summary_upto, group_id, summary_upto, group_id, member_id),
+            ).rowcount == 1
+
     def count_messages_after(self, group_id: str, after_id: int) -> int:
         """Count non-deleted messages strictly newer than after_id."""
         with self._lock:
@@ -1738,6 +1796,7 @@ class GroupStore:
                 last_model=row["last_model"] if "last_model" in keys else None,
                 workspace_path=row["workspace_path"] if "workspace_path" in keys else None,
                 turn_count=int(row["turn_count"] or 0) if "turn_count" in keys else 0,
+                last_input_tokens=int(row["last_input_tokens"]),
                 total_input_tokens=int(row["total_input_tokens"] or 0) if "total_input_tokens" in keys else 0,
                 total_output_tokens=int(row["total_output_tokens"] or 0) if "total_output_tokens" in keys else 0,
                 last_reset_at=row["last_reset_at"] if "last_reset_at" in keys else None,
@@ -1762,6 +1821,7 @@ class GroupStore:
         last_model: str | None = None,
         workspace_path: str | None = None,
         inc_turns: int = 0,
+        last_input_tokens: int | None = None,
         add_input_tokens: int = 0,
         add_output_tokens: int = 0,
         last_reset_reason: str | None = None,
@@ -1811,9 +1871,9 @@ class GroupStore:
                 INSERT INTO worker_sessions
                     (group_id, member_id, native_session_id, last_seen_msg_id, context_mode,
                      header_hash, ws_tree_hash, session_epoch, harness, last_model, workspace_path,
-                     turn_count, total_input_tokens, total_output_tokens,
+                     turn_count, last_input_tokens, total_input_tokens, total_output_tokens,
                      last_reset_at, last_reset_reason, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_id, member_id) DO UPDATE SET
                     native_session_id = excluded.native_session_id,
                     last_seen_msg_id = MAX(worker_sessions.last_seen_msg_id, excluded.last_seen_msg_id),
@@ -1824,6 +1884,7 @@ class GroupStore:
                     last_model = excluded.last_model,
                     workspace_path = excluded.workspace_path,
                     turn_count = worker_sessions.turn_count + excluded.turn_count,
+                    last_input_tokens = excluded.last_input_tokens,
                     total_input_tokens = worker_sessions.total_input_tokens + excluded.total_input_tokens,
                     total_output_tokens = worker_sessions.total_output_tokens + excluded.total_output_tokens,
                     last_reset_at = excluded.last_reset_at,
@@ -1843,6 +1904,8 @@ class GroupStore:
                     final_last_model,
                     final_workspace_path,
                     max(0, int(inc_turns or 0)),
+                    (int(existing["last_input_tokens"]) if existing and last_input_tokens is None
+                     else max(0, int(last_input_tokens or 0))),
                     max(0, int(add_input_tokens or 0)),
                     max(0, int(add_output_tokens or 0)),
                     final_reset_at,
@@ -1866,7 +1929,7 @@ class GroupStore:
                 VALUES (?, ?, NULL, 0, 'window', NULL, NULL, 1, NULL, NULL, NULL, 0, 0, 0, ?, ?, ?)
                 ON CONFLICT(group_id, member_id) DO UPDATE SET
                     native_session_id = NULL,
-                    last_seen_msg_id = 0,
+                    last_seen_msg_id = 0, turn_count = 0, last_input_tokens = 0,
                     context_mode = 'window',
                     header_hash = NULL,
                     ws_tree_hash = NULL,
@@ -1900,7 +1963,7 @@ class GroupStore:
             cur = conn.execute(
                 """
                 UPDATE worker_sessions
-                SET native_session_id = NULL,
+                SET native_session_id = NULL, last_input_tokens = 0,
                     context_mode = 'window',
                     header_hash = NULL,
                     ws_tree_hash = NULL,
@@ -2133,7 +2196,7 @@ class GroupStore:
         raw_goal_status = grp_raw.get("goal_status")
         imp_goal_status = raw_goal_status if raw_goal_status in _VALID_GOAL_STATUSES else "idle"
         imp_goal_round = max(0, int(grp_raw.get("goal_round") or 0))
-        imp_goal_max_rounds = max(1, min(2000, int(grp_raw.get("goal_max_rounds") or 40)))
+        imp_goal_max_rounds = max(1, min(2000, int(grp_raw.get("goal_max_rounds") or 120)))
         imp_goal_summary = str(grp_raw.get("goal_summary") or "")
         with self._tx() as conn:
             conn.execute(

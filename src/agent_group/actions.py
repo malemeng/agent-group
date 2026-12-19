@@ -567,7 +567,7 @@ async def _execute_single_action(
         goal = str(action.get("goal") or "").strip()
         if not goal:
             raise ValueError("缺少 goal 参数")
-        max_rounds = _parse_int(action.get("max_rounds", 40), name="max_rounds", min_val=1, max_val=200)
+        max_rounds = _parse_int(action.get("max_rounds", 120), name="max_rounds", min_val=1, max_val=2000)
         await scheduler.start_goal(
             group_id,
             goal,
@@ -591,8 +591,9 @@ async def _execute_single_action(
         return _outcome(op, True, "executed", summary)
 
     if op == "goal_extend":
-        add_rounds = _parse_int(action.get("add_rounds", 40), name="add_rounds", min_val=1, max_val=200)
+        add_rounds = _parse_int(action.get("add_rounds", 60), name="add_rounds", min_val=1, max_val=2000)
         res = await scheduler.control_goal(group_id, "extend", add_rounds=add_rounds)
+        add_rounds = res.get("added_rounds", add_rounds)
         new_max = res["group"]["goal_max_rounds"]
         summary = f"🎯 已延续目标托管（+{add_rounds} 轮，当前上限 {new_max} 轮）"
         return _outcome(op, True, "executed", summary, add_rounds=add_rounds, goal_max_rounds=new_max)

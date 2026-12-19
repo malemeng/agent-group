@@ -45,6 +45,9 @@
   const AVATAR_COLORS = ["#0099ff", "#5b8cff", "#00b42a", "#f53f3f", "#ff7d00", "#8b5cf6", "#ec4899", "#0ea5e9", "#14b8a6", "#64748b"];
   const MEMBER_ID_RE = /^[a-z0-9_-]{1,32}$/;
   const RP_LABELS = { off: "严肃工程", light: "轻度 RP", rich: "丰富 RP" };
+  const DEFAULT_GOAL_MAX_ROUNDS = 120;
+  const MAX_GOAL_ROUNDS_CAP = 2000;
+  const GOAL_EXTEND_STEP = 60;
   const ADMIN_MODE_LABELS = { proactive: "全程主动主持", light: "轻度主持" };
   const GOAL_STATUS_META = {
     running: { label: "推进中", cls: "running" },
@@ -895,7 +898,7 @@
         tag: "待拍板",
         sig: `wait:${g.goal_epoch ?? 0}:${targetMsgId ?? ""}`,
         text: `目标等待群主指示：${goalText}`,
-        meta: `第 ${Number(g.goal_round ?? 0)}/${Number(g.goal_max_rounds ?? 40) || 40} 轮`,
+        meta: `第 ${Number(g.goal_round ?? 0)}/${Number(g.goal_max_rounds ?? DEFAULT_GOAL_MAX_ROUNDS) || DEFAULT_GOAL_MAX_ROUNDS} 轮`,
         metaCls: "",
         buttons: [
           `<button type="button" class="decision-btn primary" data-dec-goal="resume">继续推进</button>`,
@@ -982,7 +985,7 @@
     }
     const meta = GOAL_STATUS_META[status] || GOAL_STATUS_META.paused;
     const round = Number(g.goal_round ?? 0);
-    const maxRounds = Number(g.goal_max_rounds ?? 40) || 40;
+    const maxRounds = Number(g.goal_max_rounds ?? DEFAULT_GOAL_MAX_ROUNDS) || DEFAULT_GOAL_MAX_ROUNDS;
     const summaryText = (g.goal_summary || "").trim();
     const tooltip = summaryText ? `${goalText}\n\n进展摘要：${summaryText}` : goalText;
     const buttons = [];
@@ -991,7 +994,7 @@
     } else if (status === "paused" || status === "waiting_user") {
       buttons.push(`<button type="button" class="goal-ctl-btn resume" data-goal-action="resume">继续</button>`);
     }
-    buttons.push(`<button type="button" class="goal-ctl-btn extend" data-goal-action="extend" title="追加 40 轮预算">+40 轮</button>`);
+    buttons.push(`<button type="button" class="goal-ctl-btn extend" data-goal-action="extend" title="追加 ${GOAL_EXTEND_STEP} 轮预算">+${GOAL_EXTEND_STEP} 轮</button>`);
     if (status !== "done") {
       buttons.push(`<button type="button" class="goal-ctl-btn done" data-goal-action="done" title="标记目标已完成">完工</button>`);
     }
@@ -1018,7 +1021,7 @@
     const allBtns = banner ? [...banner.querySelectorAll("button")] : [];
     allBtns.forEach((b) => { b.disabled = true; });
     try {
-      const payload = action === "extend" ? { action, add_rounds: 40 } : { action };
+      const payload = action === "extend" ? { action, add_rounds: GOAL_EXTEND_STEP } : { action };
       const updated = await api(`/api/groups/${targetGroupId}/goal/control`, {
         method: "POST",
         body: JSON.stringify(payload),
@@ -1031,7 +1034,7 @@
       const toastMap = {
         pause: "已暂停目标推进",
         resume: "已恢复目标推进",
-        extend: "已追加 +40 轮预算",
+        extend: `已追加 +${GOAL_EXTEND_STEP} 轮预算`,
         done: "已标记目标完工",
         clear: "已清空当前目标",
       };
@@ -3368,8 +3371,8 @@
           <select id="goalAdminSelect">${adminOptionsHtml}</select>
         </div>
         <div class="form-field">
-          <label for="goalMaxRounds">轮数预算（默认 40）</label>
-          <input id="goalMaxRounds" type="number" min="1" max="200" value="40" />
+          <label for="goalMaxRounds">轮数预算（默认 ${DEFAULT_GOAL_MAX_ROUNDS}）</label>
+          <input id="goalMaxRounds" type="number" min="1" max="${MAX_GOAL_ROUNDS_CAP}" value="${DEFAULT_GOAL_MAX_ROUNDS}" />
         </div>
       </div>
       <div class="rt-error-box" id="goalErrorBox" hidden></div>
@@ -3392,7 +3395,7 @@
         return;
       }
       const adminMemberId = ($("goalAdminSelect").value || "").trim() || defaultAdminId;
-      const maxRounds = Math.min(200, Math.max(1, Math.round(Number($("goalMaxRounds").value) || 40)));
+      const maxRounds = Math.min(MAX_GOAL_ROUNDS_CAP, Math.max(1, Math.round(Number($("goalMaxRounds").value) || DEFAULT_GOAL_MAX_ROUNDS)));
       const targetGroupId = state.currentGroupId;
       const btn = $("goalSubmitBtn");
       btn.disabled = true;

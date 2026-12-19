@@ -21,11 +21,13 @@ from .adapters.openai_compat import OpenAICompatAdapter
 from .adapters.qoder_cli import QoderCliAdapter
 from .bus import EventBus
 from .config import AppSettings
-from .models import AdapterHealth, MemberView, Message, RunRecord
+from .models import AdapterHealth, Group, MemberView, Message, RunRecord, WorkerSession
 from .prompt_builder import (
     build_member_prompt,
     build_stateless_chat_payload,
     build_summary_prompt,
+    budget_history,
+    utf16_units,
     compute_header_hash,
     compute_ws_tree_hash,
     select_window_messages,
@@ -103,6 +105,9 @@ class GroupScheduler:
         self._member_runs: dict[tuple[str, str], dict[str, str]] = {}
         self._member_status: dict[tuple[str, str], tuple[str, str | None]] = {}
         self._health_cache: dict[str, AdapterHealth] = {}
+        self._compact_tasks: dict[str, asyncio.Task] = {}
+        self._compaction_closed = False
+        self._summary_cooldown: dict[str, tuple[float, int]] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
 
     def _supports_kwarg(self, fn: Any, name: str) -> bool:
@@ -130,6 +135,7 @@ class GroupScheduler:
             "last_model",
             "workspace_path",
             "inc_turns",
+            "last_input_tokens",
             "add_input_tokens",
             "add_output_tokens",
             "last_reset_reason",
@@ -177,6 +183,7 @@ class GroupScheduler:
 
     def cleanup_group(self, group_id: str) -> None:
         """Cancel active runs and evict per-group lock/status caches when a group is deleted."""
+        self._summary_cooldown.pop(group_id, None)
         for handle in list(self._active_runs.values()):
             if handle.group_id == group_id:
                 handle.cancel_event.set()
@@ -310,7 +317,7 @@ class GroupScheduler:
             sender_id="system",
             sender_type="system",
             msg_type="system",
-            content=f"🎯 已达目标托管上限 ({updated.goal_round}/{updated.goal_max_rounds} 轮)，点击「继续 +40 轮」可延续。",
+            content=f"🎯 已达目标托管上限 ({updated.goal_round}/{updated.goal_max_rounds} 轮)，点击「继续 +60 轮」可延续。",
             chain_id=chain_id,
             hop=hop,
             metadata={
@@ -588,7 +595,7 @@ class GroupScheduler:
                         started = self.store.set_group_goal(
                             group.id,
                             goal_title,
-                            max_rounds=40,
+                            max_rounds=120,
                             admin_member_id=chosen_admin.id,
                         )
                         if started:
@@ -603,13 +610,13 @@ class GroupScheduler:
                                 content=f"🎯 已自动开启目标托管：{goal_title}",
                                 chain_id=msg.chain_id,
                                 hop=msg.hop,
-                                metadata={"reason": "goal_auto_start_prefix", "goal_max_rounds": 40},
+                                metadata={"reason": "goal_auto_start_prefix", "goal_max_rounds": 120},
                             )
                             await self.bus.publish("group_updated", group.model_dump(), group_id=group.id)
                             await self.bus.publish("message", sys_msg.model_dump(), group_id=group.id)
                             if not msg.mentions:
                                 hint = (
-                                    f"群主已通过快捷前缀开启长程目标托管（上限 40 轮）：{goal_title}\n"
+                                    f"群主已通过快捷前缀开启长程目标托管（上限 120 轮）：{goal_title}\n"
                                     f"请立即针对 #{msg.id} 拆解并推进，本轮严格三选一：\n"
                                     "1. 用 `@成员id` 派发具体下一步任务；\n"
                                     "2. 遇真实决策阻塞末尾附 `[[NEED_USER]]`；\n"
@@ -896,6 +903,7 @@ class GroupScheduler:
             self._active_runs.pop(run_id, None)
             return
 
+        compact_candidate = None
         member_lock = self._get_member_lock(run.group_id, run.member_id)
         emit_forced = None
         stream_closed = False
@@ -976,7 +984,8 @@ class GroupScheduler:
                                     exclude_deleted=True,
                                 )
                                 max_seen_id = max((m.id for m in messages), default=max_seen_id)
-                            elif total_unread > 100:
+                            messages = budget_history(messages, trigger_msg, native_images=adapter.supports_native_images)
+                            if total_unread > len(messages):
                                 unread_in_window = [m for m in messages if m.id > session.last_seen_msg_id and not m.deleted]
                                 if total_unread > len(unread_in_window) and unread_in_window:
                                     dropped = total_unread - len(unread_in_window)
@@ -1001,6 +1010,11 @@ class GroupScheduler:
                                         f"受窗口上限限制，中间 #{context_gap['from_id']}–#{context_gap['to_id']} "
                                         f"共 {dropped} 条已省略。"
                                     )
+                    if not use_resume:
+                        shorter = budget_history(messages, trigger_msg, native_images=adapter.supports_native_images)
+                        if len(shorter) < len(messages):
+                            context_gap_note = "历史记录超出字符预算，已保留最近消息及本轮触发消息。"
+                        messages = shorter
                     admin_id = getattr(group, "admin_member_id", None)
                     admin_mode = getattr(group, "admin_mode", "proactive") or "proactive"
                     is_admin = bool(admin_id and member.id == admin_id)
@@ -1402,6 +1416,7 @@ class GroupScheduler:
                         last_model=member.effective_model or "",
                         workspace_path=group.workspace_path or "",
                         inc_turns=1,
+                        last_input_tokens=int(res.input_tokens or 0),
                         add_input_tokens=int(res.input_tokens or 0),
                         add_output_tokens=int(res.output_tokens or 0),
                         last_reset_reason=reset_reason_for_cursor,
@@ -1412,6 +1427,10 @@ class GroupScheduler:
                         reply_msg.metadata["session_stale"] = True
                         self._persist_message_metadata(reply_msg.id, reply_msg.metadata)
                     else:
+                        # A recovered CLI just discarded its session; don't immediately
+                        # re-enter that adapter for another call on the fallback path.
+                        if not session_fallback:
+                            compact_candidate = advanced
                         await self._publish_session_updated(group.id, member.id)
                     if goal_active_for_run and not session_stale:
                         # Count only successful (non-stale) rounds, CAS-protected against goal switches/cap.
@@ -1470,7 +1489,7 @@ class GroupScheduler:
                         started_g = self.store.set_group_goal(
                             group.id,
                             goal_started_title,
-                            max_rounds=40,
+                            max_rounds=120,
                             admin_member_id=member.id,
                         )
                         if started_g:
@@ -1482,12 +1501,12 @@ class GroupScheduler:
                                 sender_id="system",
                                 sender_type="system",
                                 msg_type="system",
-                                content=f"🎯 管理员已自动立项：{goal_started_title}（预算 40 轮）",
+                                content=f"🎯 管理员已自动立项：{goal_started_title}（预算 120 轮）",
                                 chain_id=run.chain_id,
                                 hop=run.hop,
                                 metadata={
                                     "reason": "goal_auto_start_admin",
-                                    "goal_max_rounds": 40,
+                                    "goal_max_rounds": 120,
                                     "trigger_msg_id": reply_msg.id,
                                 },
                             )
@@ -1624,6 +1643,10 @@ class GroupScheduler:
             if run_id in self._member_runs.get((run.group_id, run.member_id), {}):
                 await self._finish_member_run(run.group_id, run.member_id, run_id, "idle")
 
+            # Both the member lock and the global semaphore have been released.
+            if compact_candidate is not None and self.settings.auto_summary_enabled:
+                self._queue_compaction(compact_candidate)
+
     async def _finish_cancelled(
         self,
         run: RunRecord,
@@ -1682,7 +1705,7 @@ class GroupScheduler:
         group_id: str,
         goal: str,
         *,
-        max_rounds: int = 40,
+        max_rounds: int = 120,
         admin_member_id: str | None = None,
     ) -> dict[str, Any]:
         """Start Long-Running Goal Mode, auto-selecting an admin if unset, and immediately dispatch admin."""
@@ -1692,7 +1715,7 @@ class GroupScheduler:
         clean_goal = (goal or "").strip()
         if not clean_goal:
             raise ValueError("目标内容不能为空")
-        clamped_max = max(1, min(200, int(max_rounds)))
+        clamped_max = max(1, min(2000, int(max_rounds)))
 
         members = self.store.list_group_members(group_id)
         enabled_cli = [m for m in members if m.adapter_type == "cli_worker" and m.effective_enabled]
@@ -1758,7 +1781,7 @@ class GroupScheduler:
         group_id: str,
         action: str,
         *,
-        add_rounds: int = 40,
+        add_rounds: int = 60,
     ) -> dict[str, Any]:
         """Control an active or paused group goal: pause, resume, done, clear, or extend."""
         group = self.store.get_group(group_id)
@@ -1782,7 +1805,7 @@ class GroupScheduler:
                 active_goal=None,
                 goal_status="idle",
                 goal_round=0,
-                goal_max_rounds=40,
+                goal_max_rounds=120,
                 goal_summary="",
                 paused=False,
             )
@@ -1799,7 +1822,9 @@ class GroupScheduler:
         elif action == "extend":
             if not group.active_goal:
                 raise ValueError("当前群没有可延续的托管目标")
-            inc = max(1, min(200, int(add_rounds)))
+            inc = min(2000 - group.goal_max_rounds, max(1, int(add_rounds)))
+            if inc <= 0:
+                raise ValueError("已达到每个目标 2000 轮的上限")
             new_max = group.goal_max_rounds + inc
             updated = self.store.update_goal_state(
                 group_id,
@@ -1854,6 +1879,7 @@ class GroupScheduler:
             "group": updated.model_dump(),
             "message": sys_msg.model_dump(),
             "run": dispatched_run.model_dump() if dispatched_run else None,
+            **({"added_rounds": inc} if action == "extend" else {}),
         }
 
     async def start_roundtable(
@@ -2070,7 +2096,99 @@ class GroupScheduler:
             )
             await self.bus.publish("message", done_msg.model_dump(), group_id=group_id)
 
-    async def summarize_group(self, group_id: str, member_id: str | None = None) -> Message:
+    async def close_compactions(self) -> None:
+        self._compaction_closed = True
+        tasks = list(self._compact_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _queue_compaction(self, session: WorkerSession) -> None:
+        """Avoid scheduling a no-op background task on every ordinary turn."""
+        cfg = self.settings
+        gid = session.group_id
+        if self._compaction_closed or gid in self._compact_tasks:
+            return
+        group = self.store.get_group(gid)
+        if not group:
+            return
+        count, chars, _ = self.store.summary_stats(gid, group.summary_upto_msg_id)
+        if count > cfg.summary_message_budget or chars > cfg.summary_char_budget or self._needs_rotation(session):
+            task = self._spawn(self._maybe_compact(session))
+            self._compact_tasks[gid] = task
+            task.add_done_callback(lambda _: self._compact_tasks.pop(gid, None))
+
+    def _needs_rotation(self, session: WorkerSession) -> bool:
+        cfg = self.settings
+        return cfg.auto_compact_enabled and bool(session.native_session_id) and (
+            session.last_input_tokens >= cfg.compact_input_tokens
+            or (not session.last_input_tokens and session.turn_count >= cfg.compact_fallback_turns)
+        )
+
+    async def _maybe_compact(self, session: WorkerSession) -> None:
+        gid, mid = session.group_id, session.member_id
+        try:
+            group = self.store.get_group(gid)
+            if not group:
+                return
+            cfg = self.settings
+            count, chars, last_id = self.store.summary_stats(gid, group.summary_upto_msg_id)
+            rotate = self._needs_rotation(session)
+            if count and (count > cfg.summary_message_budget or chars > cfg.summary_char_budget or rotate):
+                last = self._summary_cooldown.get(gid)
+                if last and time.monotonic() - last[0] < 180 and self.store.summary_stats(gid, last[1])[0] < 10:
+                    return
+                candidates = [
+                    m for m in self.store.list_group_members(gid)
+                    if m.effective_enabled and m.adapter_type == "cli_worker" and m.harness in self.adapters
+                    and not self._member_runs.get((gid, m.id)) and not self._get_member_lock(gid, m.id).locked()
+                ]
+                if not candidates:
+                    return
+                worker = min(candidates, key=lambda m: (m.harness != "openai_compat", m.id != mid))
+                self._summary_cooldown[gid] = (time.monotonic(), last_id)
+                await self.summarize_group(gid, worker.id, automatic=True)
+                group = self.store.get_group(gid)
+            if not rotate or not group or not group.summary.strip():
+                return
+            lock = self._get_member_lock(gid, mid)
+            if lock.locked() or self._member_runs.get((gid, mid)):
+                return
+            if self.store.auto_compact(gid, mid, expected_epoch=session.session_epoch,
+                                       expected_turn=session.turn_count, summary_upto=group.summary_upto_msg_id):
+                await self._publish_session_updated(gid, mid)
+        except RuntimeError as exc:
+            logger.info("Summary not applied to %s: %s", gid, exc)
+        except Exception:
+            logger.exception("Automatic summary skipped for %s", gid)
+
+    def _summary_batches(self, group: Group, through: int):
+        """Freeze the upper bound; split a very long message without dropping either end."""
+        cursor = group.summary_upto_msg_id
+        while cursor < through:
+            page = self.store.summary_batch(group.id, cursor, through)
+            if not page:
+                return
+            batch, size = [], 0
+            overhead = utf16_units(build_summary_prompt(group=group, messages=[]))
+            for m in page:
+                cost = utf16_units(build_summary_prompt(group=group, messages=[m])) - overhead + 2
+                if batch and size + cost > 18000:
+                    yield batch
+                    batch, size = [], 0
+                if cost > 18000:
+                    for i in range(0, len(m.content) or 1, 8000):
+                        yield [m.model_copy(update={"content": m.content[i:i + 8000]})]
+                else:
+                    batch.append(m)
+                    size += cost
+            if batch:
+                yield batch
+            cursor = page[-1].id
+
+    async def summarize_group(self, group_id: str, member_id: str | None = None,
+                              *, automatic: bool = False) -> Message | None:
         """Generate a structured summary message and save it to group.summary."""
         group = self.store.get_group(group_id)
         if not group:
@@ -2128,8 +2246,12 @@ class GroupScheduler:
                         terminal_status = "error"
                         raise ValueError("群聊不存在")
 
-                    messages = self.store.list_messages(group_id, limit=120)
-                    prompt = build_summary_prompt(group=current_group, messages=messages)
+                    expected = current_group.summary_upto_msg_id
+                    previous = current_group.summary
+                    through = self.store.summary_stats(group_id, expected)[2]
+                    batches = self._summary_batches(current_group, through)
+                    messages = next(batches, [])
+                    prompt = build_summary_prompt(group=current_group, messages=messages, prev_summary=previous)
                     started = self.store.update_run(
                         run.id,
                         status="running",
@@ -2146,29 +2268,52 @@ class GroupScheduler:
                     def _on_pid(pid: int) -> None:
                         self.store.update_run(run.id, pid=pid)
 
-                    res = await adapter.run(
-                        RunRequest(
-                            run_id=run.id,
-                            group_id=group_id,
-                            member_id=chosen.id,
-                            prompt=prompt,
-                            cwd=self.settings.runtime_dir,
-                            model=chosen.effective_model,
-                            timeout_sec=chosen.timeout_sec,
-                            runtime_dir=self.settings.runtime_dir,
-                            access_mode=getattr(current_group, "access_mode", "readonly") or "readonly",
-                            api_base=getattr(chosen, "api_base", None),
-                            api_key_env=getattr(chosen, "api_key_env", None),
-                            static_system_prompt=(
-                                "你是群聊纪要助手，请严格按要求的 Markdown 结构输出简洁准确的会议纪要。"
-                                if chosen.harness == "openai_compat"
-                                else ""
-                            ),
-                            on_pid=_on_pid,
-                            on_stream=on_stream,
-                            cancel_event=handle.cancel_event,
+                    upto = expected
+                    while True:
+                        if utf16_units(prompt) > 27000:
+                            res = RunResult(ok=False, error_summary="单批纪要超出命令行预算，保留原摘要")
+                            break
+                        res = await adapter.run(
+                            RunRequest(
+                                run_id=run.id,
+                                group_id=group_id,
+                                member_id=chosen.id,
+                                prompt=prompt,
+                                cwd=self.settings.runtime_dir,
+                                model=chosen.effective_model,
+                                timeout_sec=chosen.timeout_sec,
+                                runtime_dir=self.settings.runtime_dir,
+                                access_mode="readonly",
+                                api_base=getattr(chosen, "api_base", None),
+                                api_key_env=getattr(chosen, "api_key_env", None),
+                                static_system_prompt=(
+                                    "你是群聊纪要助手，请严格按要求的 Markdown 结构输出简洁准确的会议纪要。"
+                                    if chosen.harness == "openai_compat"
+                                    else ""
+                                ),
+                                on_pid=_on_pid,
+                                on_stream=on_stream,
+                                cancel_event=handle.cancel_event,
+                            )
                         )
-                    )
+                        if handle.cancel_event.is_set():
+                            res = RunResult(ok=False, cancelled=True)
+                        if not res.ok or res.cancelled:
+                            break
+                        if not res.text.strip():
+                            res = RunResult(ok=False, error_summary="纪要为空，保留原摘要")
+                            break
+                        if messages:
+                            upto = messages[-1].id
+                        messages = next(batches, None)
+                        if messages is None:
+                            break
+                        prompt = build_summary_prompt(group=current_group, messages=messages, prev_summary=res.text)
+                        self.store.update_run(run.id, prompt_text=prompt)
+                    # Commit only after all fragments succeeded. Late arrivals stay outside this snapshot.
+                    if res.ok and not res.cancelled and upto > expected:
+                        if not self.store.save_summary_cas(group_id, expected, previous, upto, res.text):
+                            res = RunResult(ok=False, error_summary="摘要已被其他任务更新，丢弃过期结果")
                     if res.cancelled:
                         stream_closed = True
                         await emit_forced("已取消", draft_text="", done=True, trace=res.trace or None)
@@ -2215,9 +2360,11 @@ class GroupScheduler:
                     if updated:
                         await self.bus.publish("run_updated", updated.model_dump(), group_id=group_id)
 
-                    from .models import GroupUpdate
-
-                    self.store.update_group(group_id, GroupUpdate(summary=res.text))
+                    if automatic:
+                        fresh = self.store.get_group(group_id)
+                        if fresh:
+                            await self.bus.publish("group_updated", fresh.model_dump(), group_id=group_id)
+                        return None
                     sum_meta: dict[str, Any] = {"run_id": run.id, "summarized_by": chosen.id, "model_used": chosen.effective_model or "default"}
                     if res.cache_read_tokens is not None:
                         sum_meta["cache_read_tokens"] = res.cache_read_tokens
@@ -2241,6 +2388,16 @@ class GroupScheduler:
                     await self.bus.publish("message", pinned_msg.model_dump(), group_id=group_id)
                     await self.bus.publish("group_updated", (self.store.get_group(group_id) or current_group).model_dump(), group_id=group_id)
                     return pinned_msg
+        except asyncio.CancelledError:
+            handle.cancel_event.set()
+            if not stream_closed:
+                await self._finish_cancelled(run)
+            raise
+        except Exception as exc:
+            if not stream_closed:
+                terminal_status = "error"
+                self.store.update_run(run.id, status="failed", error_summary=str(exc), finished_at=utc_now())
+            raise
         finally:
             if emit_forced is not None and not stream_closed:
                 await emit_forced("失败", draft_text="", done=True)

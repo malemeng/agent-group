@@ -41,6 +41,12 @@ class AppSettings:
     web_dir: Path = field(default_factory=lambda: DEFAULT_WEB_DIR)
     global_concurrency: int = 3
     default_timeout_sec: int = 28800  # 8h: long-running tasks are the norm
+    auto_summary_enabled: bool = True
+    auto_compact_enabled: bool = True
+    summary_char_budget: int = 24000
+    summary_message_budget: int = 50
+    compact_input_tokens: int = 80000
+    compact_fallback_turns: int = 25
     default_max_relay_hops: int = 6
     max_upload_bytes: int = 50 * 1024 * 1024  # 50 MB
     max_extract_chars: int = 16000  # smart head/tail slice budget per file
