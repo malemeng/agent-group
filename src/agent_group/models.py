@@ -163,6 +163,8 @@ class MemberView(Member):
     native_session_id: str | None = None
     last_seen_msg_id: int = 0
     context_mode: ContextMode = "window"
+    session_epoch: int = 0
+    turn_count: int = 0
 
 
 class MemberUpdate(BaseModel):
@@ -280,6 +282,15 @@ class WorkerSession(BaseModel):
     context_mode: ContextMode = "window"
     header_hash: str | None = None
     ws_tree_hash: str | None = None
+    session_epoch: int = 0
+    harness: str | None = None
+    last_model: str | None = None
+    workspace_path: str | None = None
+    turn_count: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    last_reset_at: str | None = None
+    last_reset_reason: str | None = None
     updated_at: str
 
 

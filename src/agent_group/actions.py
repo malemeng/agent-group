@@ -874,10 +874,13 @@ async def _execute_single_action(
             raise ValueError("缺少 member_id 参数")
         if store.get_member(mid) is None:
             raise ValueError(f"成员 @{mid} 不存在")
-        store.reset_member_session(group_id, mid)
-        summary = f"🔄 已重置 @{mid} 的会话记忆，下次发言将按窗口摘要重新加载"
+        new_epoch = store.reset_member_session(group_id, mid, reason="admin_action")
+        ws = store.get_worker_session(group_id, mid)
+        if ws is not None:
+            await scheduler.bus.publish("session_updated", ws.model_dump(), group_id=group_id)
+        summary = f"🔄 已重置 @{mid} 的会话记忆（epoch={new_epoch}），下次发言将按窗口摘要重新加载"
         await _emit_pill(scheduler, group_id, summary, chain_id=chain_id, hop=hop, metadata={**meta_base, "status": "executed"})
-        return _outcome(op, True, "executed", summary, member_id=mid)
+        return _outcome(op, True, "executed", summary, member_id=mid, session_epoch=new_epoch)
 
     if op == "create_member":
         raw_id = _clean_member_id(action.get("id"))

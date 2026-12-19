@@ -471,6 +471,7 @@ class HarnessAdapter(ABC):
     harness: str
     supports_native_images: bool = False
     supports_session_resume: bool = False
+    supports_model_switch: bool = False
 
     @abstractmethod
     async def probe(self) -> AdapterHealth: ...

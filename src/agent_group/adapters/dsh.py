@@ -406,6 +406,7 @@ class DshAdapter(HarnessAdapter):
     harness = "dsh"
     supports_native_images = False
     supports_session_resume = True
+    supports_model_switch = True
 
     async def probe(self) -> AdapterHealth:
         cmd = discover_dsh_command()

@@ -587,16 +587,30 @@ def create_app(
         return view.model_dump() if view else {"ok": True}
 
     @app.get("/api/groups/{group_id}/members/{member_id}/inbox")
-    async def member_inbox(group_id: str, member_id: str, mark_read: bool = True, limit: int = 30):
+    async def member_inbox(
+        group_id: str,
+        member_id: str,
+        mark_read: bool = True,
+        limit: int = 30,
+        advance_session: bool | None = None,
+    ):
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
+        member = store.get_member(member_id)
+        if not member:
+            raise HTTPException(404, "成员不存在")
         msgs = store.fetch_unread_messages(group_id, member_id, limit=limit)
-        if mark_read and msgs:
+        # By default, only mcp_live polls advance the shared cursor on inbox read so
+        # cli_worker resume deltas aren't silently stolen by external inbox reads.
+        should_advance = (
+            mark_read
+            and bool(msgs)
+            and (advance_session if advance_session is not None else member.adapter_type == "mcp_live")
+        )
+        if should_advance:
             existing_session = store.get_worker_session(group_id, member_id)
-            member = store.get_member(member_id)
             keep_resume = bool(
-                member
-                and member.adapter_type == "cli_worker"
+                member.adapter_type == "cli_worker"
                 and existing_session
                 and existing_session.native_session_id
             )
@@ -606,6 +620,7 @@ def create_app(
                 last_seen_msg_id=max(m.id for m in msgs),
                 keep_existing_session=True,
                 context_mode=existing_session.context_mode if (keep_resume and existing_session) else "window",
+                expected_epoch=existing_session.session_epoch if existing_session else 0,
             )
         return {
             "group_id": group_id,
@@ -614,20 +629,56 @@ def create_app(
             "mentioned": [m.id for m in msgs if member_id.lower() in m.mentions or "all" in m.mentions],
         }
 
+    @app.get("/api/groups/{group_id}/members/{member_id}/session")
+    async def get_member_session(group_id: str, member_id: str):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        if not store.get_member(member_id):
+            raise HTTPException(404, "成员不存在")
+        ws = store.get_worker_session(group_id, member_id)
+        if ws is not None:
+            return ws.model_dump()
+        return {
+            "group_id": group_id,
+            "member_id": member_id,
+            "native_session_id": None,
+            "last_seen_msg_id": 0,
+            "context_mode": "window",
+            "header_hash": None,
+            "ws_tree_hash": None,
+            "session_epoch": 0,
+            "harness": None,
+            "last_model": None,
+            "workspace_path": None,
+            "turn_count": 0,
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "last_reset_at": None,
+            "last_reset_reason": None,
+            "updated_at": None,
+        }
+
     @app.post("/api/groups/{group_id}/members/{member_id}/reset-session")
     async def reset_member_session(group_id: str, member_id: str):
-        store.reset_member_session(group_id, member_id)
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        if not store.get_member(member_id):
+            raise HTTPException(404, "成员不存在")
+        new_epoch = store.reset_member_session(group_id, member_id, reason="manual")
+        ws = store.get_worker_session(group_id, member_id)
+        if ws is not None:
+            await bus.publish("session_updated", ws.model_dump(), group_id=group_id)
         sys_msg = store.append_message(
             group_id=group_id,
             sender_id="system",
             sender_type="system",
             msg_type="system",
-            content=f"已重置 {member_id} 的会话记忆，下次发言将按窗口摘要重新加载。",
+            content=f"已重置 {member_id} 的会话记忆（epoch={new_epoch}），下次发言将按窗口摘要重新加载。",
             chain_id=f"rst-{uuid.uuid4().hex[:6]}",
             hop=0,
         )
         await bus.publish("message", sys_msg.model_dump(), group_id=group_id)
-        return {"ok": True}
+        return {"ok": True, "session_epoch": new_epoch}
 
     # ── Files & Attachments ──────────────────────────────────────────────────
 

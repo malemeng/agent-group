@@ -275,6 +275,14 @@ def _build_ws_snippets_only(workspace_path: str, query: str) -> str:
     return "关键词匹配片段（只读预览）:\n" + "\n\n".join(snippets)
 
 
+def select_window_messages(messages: list[Message], trigger_msg: Message, limit: int = 20) -> list[Message]:
+    """Messages rendered by the rolling-window prompt (also used to align attachments)."""
+    window = [m for m in messages if not m.deleted][-limit:]
+    if all(m.id != trigger_msg.id for m in window):
+        window.append(trigger_msg)
+    return window
+
+
 def build_member_prompt(
     *,
     group: Group,
@@ -289,6 +297,7 @@ def build_member_prompt(
     is_admin: bool = False,
     admin_mode: str = "proactive",
     admin_review_hint: str | None = None,
+    context_gap_note: str | None = None,
 ) -> str:
     """Build either cache-friendly incremental delta prompt (resume) or rolling window prompt."""
     resuming = bool(use_resume and session and session.native_session_id)
@@ -349,6 +358,10 @@ def build_member_prompt(
                 body_parts.append(f"【工作区只读索引快照】\n{ws_context}")
 
     if resuming and session is not None:
+        if context_gap_note and context_gap_note.strip():
+            body_parts.append(f"【消息缺口提示】\n{context_gap_note.strip()}")
+        if group.summary.strip() and context_gap_note:
+            body_parts.append(f"【群聊历史摘要】\n{group.summary.strip()}")
         body_parts.append("【以下是你上次发言后的群内新消息】")
         unread = [m for m in messages if m.id > session.last_seen_msg_id and not m.deleted]
         if not unread:
@@ -356,12 +369,15 @@ def build_member_prompt(
         for m in unread:
             body_parts.append(_format_message_block(m, native_images=native_images))
     else:
+        window = select_window_messages(messages, trigger_msg)
+        if context_gap_note and context_gap_note.strip():
+            body_parts.append(
+                f"【消息缺口提示】\n{context_gap_note.strip()}\n"
+                f"（当前为窗口模式，仅保留最近 {len(window)} 条消息的上下文）"
+            )
         if group.summary.strip():
             body_parts.append(f"【群聊历史摘要】\n{group.summary.strip()}")
         body_parts.append("【最近群聊记录】")
-        window = [m for m in messages if not m.deleted][-20:]
-        if trigger_msg not in window and all(m.id != trigger_msg.id for m in window):
-            window.append(trigger_msg)
         for m in window:
             body_parts.append(_format_message_block(m, native_images=native_images))
 

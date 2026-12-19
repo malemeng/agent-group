@@ -2586,6 +2586,9 @@
         <label><input id="pfEnabled" type="checkbox" ${m.effective_enabled ? "checked" : ""} /> 启用该成员</label>
         <label style="margin-left:auto">超时(秒) <input id="pfTimeout" type="number" min="10" max="1800" value="${m.timeout_sec}" style="width:84px" /></label>
       </div>
+      <div id="pfSessionInfo" style="font-size:11px;color:var(--text-muted);background:var(--bg-hover,#f4f5f7);padding:6px 10px;border-radius:6px;margin-bottom:8px;line-height:1.5">
+        会话状态：加载中…
+      </div>
       <div class="modal-actions" style="justify-content:space-between">
         <button class="mini-btn" id="pfResetSession">重置会话记忆</button>
         <div style="display:flex;gap:8px">
@@ -2642,6 +2645,16 @@
       await api(`/api/groups/${state.currentGroupId}/members/${m.id}/reset-session`, { method: "POST" });
       closeModal();
     };
+    api(`/api/groups/${state.currentGroupId}/members/${m.id}/session`).then((s) => {
+      const box = $("pfSessionInfo");
+      if (!box || !s) return;
+      const sid = s.native_session_id ? `${s.native_session_id.slice(0, 12)}…` : "无";
+      const resetNote = s.last_reset_reason ? ` · 最近重置: ${s.last_reset_reason}` : "";
+      box.textContent = `模式: ${s.context_mode} · Epoch: ${s.session_epoch ?? 0} · 游标: #${s.last_seen_msg_id ?? 0} · 轮次: ${s.turn_count ?? 0} · Token: ${s.total_input_tokens ?? 0}/${s.total_output_tokens ?? 0} · 会话ID: ${sid}${resetNote}`;
+    }).catch(() => {
+      const box = $("pfSessionInfo");
+      if (box) box.textContent = "会话状态：暂不可用";
+    });
     $("pfSave").onclick = async () => {
       const gmVal = $("pfGlobalModel").value.trim();
       await api(`/api/members/${m.id}`, {

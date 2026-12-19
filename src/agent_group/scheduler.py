@@ -28,6 +28,7 @@ from .prompt_builder import (
     build_summary_prompt,
     compute_header_hash,
     compute_ws_tree_hash,
+    select_window_messages,
 )
 from .router import effective_hop_limit, parse_mentions, resolve_smart_targets
 from .store import GroupStore, utc_now
@@ -119,12 +120,30 @@ class GroupScheduler:
             kwargs = {k: v for k, v in kwargs.items() if k != "cache_read_tokens"}
         return self.store.update_run(run_id, **kwargs)
 
-    def _advance_cursor_compat(self, group_id: str, member_id: str, **kwargs: Any) -> None:
+    def _advance_cursor_compat(self, group_id: str, member_id: str, **kwargs: Any) -> Any:
         filtered = dict(kwargs)
-        for opt_key in ("header_hash", "ws_tree_hash"):
+        opt_keys = (
+            "header_hash",
+            "ws_tree_hash",
+            "clear_hashes",
+            "expected_epoch",
+            "harness",
+            "last_model",
+            "workspace_path",
+            "inc_turns",
+            "add_input_tokens",
+            "add_output_tokens",
+            "last_reset_reason",
+        )
+        for opt_key in opt_keys:
             if opt_key in filtered and not self._supports_kwarg(self.store.advance_cursor, opt_key):
                 filtered.pop(opt_key, None)
-        self.store.advance_cursor(group_id, member_id, **filtered)
+        return self.store.advance_cursor(group_id, member_id, **filtered)
+
+    async def _publish_session_updated(self, group_id: str, member_id: str) -> None:
+        ws = self.store.get_worker_session(group_id, member_id)
+        if ws is not None:
+            await self.bus.publish("session_updated", ws.model_dump(), group_id=group_id)
 
     def _compute_cache_hit_rate(self, input_tokens: int | None, cache_read_tokens: int | None) -> float | None:
         if cache_read_tokens is None or input_tokens is None or input_tokens <= 0:
@@ -758,9 +777,74 @@ class GroupScheduler:
                         return
 
                     session = self.store.get_worker_session(group.id, member.id)
+                    run_session_epoch = int(getattr(session, "session_epoch", 0) or 0) if session else 0
                     use_resume = bool(adapter.supports_session_resume and session and session.native_session_id)
-                    messages = self.store.list_messages(group.id, limit=60)
+                    session_rebuild_reason: str | None = None
+                    old_session_id: str | None = session.native_session_id if session else None
+                    # Verify session compatibility (harness / workspace / model) before resuming.
+                    if use_resume and session is not None:
+                        s_harness = getattr(session, "harness", None)
+                        s_ws = getattr(session, "workspace_path", None)
+                        s_model = getattr(session, "last_model", None)
+                        cur_ws = group.workspace_path or ""
+                        cur_model = member.effective_model or ""
+                        if s_harness and s_harness != member.harness:
+                            session_rebuild_reason = f"harness_changed:{s_harness}->{member.harness}"
+                        elif s_ws is not None and s_ws != cur_ws:
+                            session_rebuild_reason = "workspace_changed"
+                        elif (
+                            not bool(getattr(adapter, "supports_model_switch", False))
+                            and s_model is not None
+                            and s_model != cur_model
+                        ):
+                            session_rebuild_reason = f"model_changed:{s_model or 'default'}->{cur_model or 'default'}"
+                        if session_rebuild_reason:
+                            use_resume = False
+
+                    # Snapshot must count non-deleted rows, otherwise tombstones
+                    # silently consume window slots and drop real unread messages.
+                    messages = self.store.list_messages(group.id, limit=60, exclude_deleted=True)
                     max_seen_id = max((m.id for m in messages), default=trigger_msg.id)
+                    context_gap: dict[str, Any] | None = None
+                    context_gap_note: str | None = None
+                    total_unread = 0
+                    if use_resume and session is not None and session.last_seen_msg_id > 0:
+                        counter = getattr(self.store, "count_messages_after", None)
+                        if callable(counter):
+                            total_unread = int(counter(group.id, session.last_seen_msg_id))
+                            if 60 < total_unread <= 100:
+                                messages = self.store.list_messages(
+                                    group.id,
+                                    after_id=session.last_seen_msg_id,
+                                    limit=100,
+                                    exclude_deleted=True,
+                                )
+                                max_seen_id = max((m.id for m in messages), default=max_seen_id)
+                            elif total_unread > 100:
+                                unread_in_window = [m for m in messages if m.id > session.last_seen_msg_id and not m.deleted]
+                                if total_unread > len(unread_in_window) and unread_in_window:
+                                    dropped = total_unread - len(unread_in_window)
+                                    first_visible_id = min(m.id for m in unread_in_window)
+                                    bounds = getattr(self.store, "message_id_bounds_after", None)
+                                    span = (
+                                        bounds(group.id, session.last_seen_msg_id, first_visible_id)
+                                        if callable(bounds)
+                                        else None
+                                    )
+                                    from_id = span[0] if span else (session.last_seen_msg_id + 1)
+                                    to_id = span[1] if span else max(session.last_seen_msg_id + 1, first_visible_id - 1)
+                                    context_gap = {
+                                        "from_id": from_id,
+                                        "to_id": to_id,
+                                        "total_unread": total_unread,
+                                        "dropped": dropped,
+                                        "count": dropped,
+                                    }
+                                    context_gap_note = (
+                                        f"自你上次已读 (#{session.last_seen_msg_id}) 后共有 {total_unread} 条新消息，"
+                                        f"受窗口上限限制，中间 #{context_gap['from_id']}–#{context_gap['to_id']} "
+                                        f"共 {dropped} 条已省略。"
+                                    )
                     admin_id = getattr(group, "admin_member_id", None)
                     admin_mode = getattr(group, "admin_mode", "proactive") or "proactive"
                     is_admin = bool(admin_id and member.id == admin_id)
@@ -812,17 +896,21 @@ class GroupScheduler:
                             is_admin=is_admin,
                             admin_mode=admin_mode,
                             admin_review_hint=admin_review_hint,
+                            context_gap_note=context_gap_note,
                         )
                         prompt_log = prompt
 
-                    # Collect attachments from unread/trigger messages for native image pass-through
+                    # Collect attachments from the exact messages rendered into the prompt
+                    # (resume delta vs rolling window), so native image flags stay aligned.
+                    window_msgs = select_window_messages(messages, trigger_msg)
                     relevant_atts = []
                     if use_resume and session:
                         for m in messages:
                             if m.id > session.last_seen_msg_id and not m.deleted:
                                 relevant_atts.extend(m.attachments)
                     else:
-                        relevant_atts.extend(trigger_msg.attachments)
+                        for m in window_msgs:
+                            relevant_atts.extend(m.attachments)
 
                     cwd = Path(group.workspace_path) if (group.workspace_path and Path(group.workspace_path).is_dir()) else self.settings.runtime_dir
                     cwd.mkdir(parents=True, exist_ok=True)
@@ -868,8 +956,53 @@ class GroupScheduler:
                     res = await adapter.run(req)
 
                     # Auto-fallback from broken native session to rolling window once
+                    # Keep last_seen_msg_id intact (do NOT DELETE the row before retry!).
+                    # Abort retry if the session epoch changed concurrently (stale run).
+                    session_fallback: dict[str, Any] | None = None
                     if not res.ok and res.session_invalid and use_resume and not res.cancelled:
-                        self.store.reset_member_session(group.id, member.id)
+                        cur_ws = self.store.get_worker_session(group.id, member.id)
+                        cur_epoch = int(getattr(cur_ws, "session_epoch", 0) or 0) if cur_ws else 0
+                        if cur_epoch != run_session_epoch:
+                            stream_closed = True
+                            await emit_forced("会话已重置，跳过重试", draft_text="", done=True, trace=res.trace or None)
+                            await self._finish_cancelled(
+                                run,
+                                stdout_text=res.stdout_text,
+                                stderr_text=res.stderr_text,
+                                duration_ms=res.duration_ms,
+                                trace=res.trace,
+                            )
+                            return
+                        # Window prompt renders only the last 20 messages, so recompute
+                        # the gap against what the retry actually shows.
+                        fallback_gap_note = context_gap_note
+                        if session is not None and total_unread > 0:
+                            visible_unread = [
+                                m for m in window_msgs
+                                if m.id > session.last_seen_msg_id and not m.deleted
+                            ]
+                            if total_unread > len(visible_unread) and visible_unread:
+                                omitted = total_unread - len(visible_unread)
+                                first_visible = min(m.id for m in visible_unread)
+                                bounds = getattr(self.store, "message_id_bounds_after", None)
+                                span = (
+                                    bounds(group.id, session.last_seen_msg_id, first_visible)
+                                    if callable(bounds)
+                                    else None
+                                )
+                                g_from = span[0] if span else (session.last_seen_msg_id + 1)
+                                g_to = span[1] if span else (first_visible - 1)
+                                fallback_gap_note = (
+                                    f"自你上次已读 (#{session.last_seen_msg_id}) 后共有 {total_unread} 条新消息，"
+                                    f"受窗口上限限制，中间 #{g_from}–#{g_to} 共 {omitted} 条已省略。"
+                                )
+                                context_gap = {
+                                    "from_id": g_from,
+                                    "to_id": g_to,
+                                    "total_unread": total_unread,
+                                    "dropped": omitted,
+                                    "count": omitted,
+                                }
                         fallback_prompt = build_member_prompt(
                             group=group,
                             member=member,
@@ -883,13 +1016,34 @@ class GroupScheduler:
                             is_admin=is_admin,
                             admin_mode=admin_mode,
                             admin_review_hint=admin_review_hint,
+                            context_gap_note=fallback_gap_note,
                         )
                         req.session_id = None
                         req.prompt = fallback_prompt
+                        req.attachments = [
+                            att for m in window_msgs for att in m.attachments
+                        ]
                         self.store.update_run(run_id, prompt_text=fallback_prompt)
                         await emit_forced("重置会话重试中…", draft_text="")
                         res = await adapter.run(req)
                         use_resume = False
+                        session_fallback = {
+                            "reason": "session_invalid",
+                            "old_session_id": old_session_id,
+                            "retried": True,
+                            "ok": bool(res.ok),
+                        }
+                        if not res.ok and not res.cancelled:
+                            clearer = getattr(self.store, "clear_stale_native_session", None)
+                            if callable(clearer):
+                                cleared = clearer(
+                                    group.id,
+                                    member.id,
+                                    expected_epoch=run_session_epoch,
+                                    reason="session_invalid_retry_failed",
+                                )
+                                if cleared is not False:
+                                    await self._publish_session_updated(group.id, member.id)
 
                     if res.cancelled:
                         stream_closed = True
@@ -925,6 +1079,10 @@ class GroupScheduler:
                         }
                         if res.trace:
                             err_meta["trace"] = res.trace
+                        if session_fallback is not None:
+                            err_meta["session_fallback"] = session_fallback
+                        if session_rebuild_reason is not None:
+                            err_meta["session_rebuild_reason"] = session_rebuild_reason
                         err_msg = self.store.append_message(
                             group_id=group.id,
                             sender_id=member.id,
@@ -1012,6 +1170,12 @@ class GroupScheduler:
                             reply_meta["cache_hit_rate"] = hit_rate
                     if res.trace:
                         reply_meta["trace"] = res.trace
+                    if session_fallback is not None:
+                        reply_meta["session_fallback"] = session_fallback
+                    if session_rebuild_reason is not None:
+                        reply_meta["session_rebuild_reason"] = session_rebuild_reason
+                    if context_gap is not None:
+                        reply_meta["context_gap"] = context_gap
                     reply_msg = self.store.append_message(
                         group_id=group.id,
                         sender_id=member.id,
@@ -1024,15 +1188,37 @@ class GroupScheduler:
                         hop=run.hop,
                         metadata=reply_meta,
                     )
-                    self._advance_cursor_compat(
+                    can_save_resume = bool(res.session_id and adapter.supports_session_resume)
+                    reset_reason_for_cursor = (
+                        "session_invalid_fallback"
+                        if session_fallback is not None
+                        else session_rebuild_reason
+                    )
+                    advanced = self._advance_cursor_compat(
                         group.id,
                         member.id,
                         last_seen_msg_id=max_seen_id,
                         native_session_id=res.session_id if adapter.supports_session_resume else None,
-                        context_mode="resume" if (res.session_id and adapter.supports_session_resume) else "window",
-                        header_hash=current_header_hash if (res.session_id and adapter.supports_session_resume) else None,
-                        ws_tree_hash=current_ws_tree_hash if (res.session_id and adapter.supports_session_resume) else None,
+                        context_mode="resume" if can_save_resume else "window",
+                        header_hash=current_header_hash if can_save_resume else None,
+                        ws_tree_hash=current_ws_tree_hash if can_save_resume else None,
+                        clear_hashes=not can_save_resume,
+                        expected_epoch=run_session_epoch,
+                        harness=member.harness,
+                        last_model=member.effective_model or "",
+                        workspace_path=group.workspace_path or "",
+                        inc_turns=1,
+                        add_input_tokens=int(res.input_tokens or 0),
+                        add_output_tokens=int(res.output_tokens or 0),
+                        last_reset_reason=reset_reason_for_cursor,
                     )
+                    advanced_epoch = int(getattr(advanced, "session_epoch", run_session_epoch) or 0)
+                    session_stale = advanced is not None and advanced_epoch != run_session_epoch
+                    if session_stale:
+                        reply_msg.metadata["session_stale"] = True
+                        self._persist_message_metadata(reply_msg.id, reply_msg.metadata)
+                    else:
+                        await self._publish_session_updated(group.id, member.id)
                     await self.bus.publish("message", reply_msg.model_dump(), group_id=group.id)
                     await self._finish_member_run(group.id, member.id, run_id, "idle")
 

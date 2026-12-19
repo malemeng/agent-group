@@ -247,6 +247,15 @@ CREATE TABLE IF NOT EXISTS worker_sessions (
     context_mode TEXT NOT NULL DEFAULT 'window',
     header_hash TEXT,
     ws_tree_hash TEXT,
+    session_epoch INTEGER NOT NULL DEFAULT 0,
+    harness TEXT,
+    last_model TEXT,
+    workspace_path TEXT,
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    total_input_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tokens INTEGER NOT NULL DEFAULT 0,
+    last_reset_at TEXT,
+    last_reset_reason TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (group_id, member_id),
     FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
@@ -326,6 +335,15 @@ class GroupStore:
             "worker_sessions": [
                 ("header_hash", "TEXT"),
                 ("ws_tree_hash", "TEXT"),
+                ("session_epoch", "INTEGER NOT NULL DEFAULT 0"),
+                ("harness", "TEXT"),
+                ("last_model", "TEXT"),
+                ("workspace_path", "TEXT"),
+                ("turn_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_reset_at", "TEXT"),
+                ("last_reset_reason", "TEXT"),
             ],
             "runs": [
                 ("cache_read_tokens", "INTEGER"),
@@ -1115,7 +1133,8 @@ class GroupStore:
                 """
                 SELECT m.*,
                        gm.model_override, gm.role_override, gm.title_override, gm.enabled_override,
-                       ws.native_session_id, ws.last_seen_msg_id, ws.context_mode
+                       ws.native_session_id, ws.last_seen_msg_id, ws.context_mode,
+                       ws.session_epoch, ws.turn_count
                 FROM members m
                 INNER JOIN group_members gm ON gm.member_id = m.id AND gm.group_id = ?
                 LEFT JOIN worker_sessions ws ON ws.member_id = m.id AND ws.group_id = ?
@@ -1170,6 +1189,8 @@ class GroupStore:
                         native_session_id=r["native_session_id"],
                         last_seen_msg_id=last_seen,
                         context_mode=r["context_mode"] or "window",
+                        session_epoch=int(r["session_epoch"] or 0),
+                        turn_count=int(r["turn_count"] or 0),
                     )
                 )
             return views
@@ -1408,7 +1429,15 @@ class GroupStore:
                 return None
             return self._hydrate_messages(self._conn, [row])[0]
 
-    def list_messages(self, group_id: str, *, limit: int = 200, before_id: int | None = None, after_id: int | None = None) -> list[Message]:
+    def list_messages(
+        self,
+        group_id: str,
+        *,
+        limit: int = 200,
+        before_id: int | None = None,
+        after_id: int | None = None,
+        exclude_deleted: bool = False,
+    ) -> list[Message]:
         with self._lock:
             clauses = ["group_id = ?"]
             params: list[Any] = [group_id]
@@ -1418,6 +1447,8 @@ class GroupStore:
             if after_id is not None:
                 clauses.append("id > ?")
                 params.append(after_id)
+            if exclude_deleted:
+                clauses.append("deleted = 0")
             where = " AND ".join(clauses)
             if after_id is not None:
                 rows = self._conn.execute(
@@ -1540,6 +1571,30 @@ class GroupStore:
 
     # ── Worker Sessions ──────────────────────────────────────────────────────
 
+    def count_messages_after(self, group_id: str, after_id: int) -> int:
+        """Count non-deleted messages strictly newer than after_id."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE group_id = ? AND id > ? AND deleted = 0",
+                (group_id, after_id),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def message_id_bounds_after(
+        self, group_id: str, after_id: int, before_id: int | None = None
+    ) -> tuple[int, int] | None:
+        """(min_id, max_id) of non-deleted messages in (after_id, before_id)."""
+        with self._lock:
+            sql = "SELECT MIN(id), MAX(id) FROM messages WHERE group_id = ? AND deleted = 0 AND id > ?"
+            params: list[Any] = [group_id, after_id]
+            if before_id is not None:
+                sql += " AND id < ?"
+                params.append(before_id)
+            row = self._conn.execute(sql, tuple(params)).fetchone()
+        if not row or row[0] is None:
+            return None
+        return int(row[0]), int(row[1])
+
     def get_worker_session(self, group_id: str, member_id: str) -> WorkerSession | None:
         with self._lock:
             row = self._conn.execute(
@@ -1548,6 +1603,7 @@ class GroupStore:
             ).fetchone()
             if not row:
                 return None
+            keys = set(row.keys())
             return WorkerSession(
                 group_id=row["group_id"],
                 member_id=row["member_id"],
@@ -1556,6 +1612,15 @@ class GroupStore:
                 context_mode=row["context_mode"] or "window",
                 header_hash=row["header_hash"],
                 ws_tree_hash=row["ws_tree_hash"],
+                session_epoch=int(row["session_epoch"] or 0) if "session_epoch" in keys else 0,
+                harness=row["harness"] if "harness" in keys else None,
+                last_model=row["last_model"] if "last_model" in keys else None,
+                workspace_path=row["workspace_path"] if "workspace_path" in keys else None,
+                turn_count=int(row["turn_count"] or 0) if "turn_count" in keys else 0,
+                total_input_tokens=int(row["total_input_tokens"] or 0) if "total_input_tokens" in keys else 0,
+                total_output_tokens=int(row["total_output_tokens"] or 0) if "total_output_tokens" in keys else 0,
+                last_reset_at=row["last_reset_at"] if "last_reset_at" in keys else None,
+                last_reset_reason=row["last_reset_reason"] if "last_reset_reason" in keys else None,
                 updated_at=row["updated_at"],
             )
 
@@ -1570,40 +1635,165 @@ class GroupStore:
         keep_existing_session: bool = False,
         header_hash: str | None = None,
         ws_tree_hash: str | None = None,
-    ) -> WorkerSession:
+        clear_hashes: bool = False,
+        expected_epoch: int | None = None,
+        harness: str | None = None,
+        last_model: str | None = None,
+        workspace_path: str | None = None,
+        inc_turns: int = 0,
+        add_input_tokens: int = 0,
+        add_output_tokens: int = 0,
+        last_reset_reason: str | None = None,
+    ) -> WorkerSession | None:
         now = utc_now()
         with self._tx() as conn:
             existing = conn.execute(
-                "SELECT native_session_id, header_hash, ws_tree_hash FROM worker_sessions WHERE group_id = ? AND member_id = ?",
+                "SELECT * FROM worker_sessions WHERE group_id = ? AND member_id = ?",
                 (group_id, member_id),
             ).fetchone()
-            final_session = existing["native_session_id"] if (keep_existing_session and existing) else native_session_id
-            final_header_hash = header_hash if header_hash is not None else (existing["header_hash"] if existing else None)
-            final_ws_tree_hash = ws_tree_hash if ws_tree_hash is not None else (existing["ws_tree_hash"] if existing else None)
+            current_epoch = int(existing["session_epoch"] or 0) if existing else 0
+            # Strict CAS: stale runs from an older epoch must neither overwrite session/hash
+            # nor advance last_seen_msg_id (which would swallow post-reset unread messages).
+            if expected_epoch is not None and current_epoch != expected_epoch:
+                return self.get_worker_session(group_id, member_id) if existing else None
+
+            if keep_existing_session and existing:
+                final_session = existing["native_session_id"]
+            else:
+                final_session = native_session_id
+
+            if clear_hashes:
+                final_header_hash = None
+                final_ws_tree_hash = None
+            else:
+                final_header_hash = header_hash if header_hash is not None else (existing["header_hash"] if existing else None)
+                final_ws_tree_hash = ws_tree_hash if ws_tree_hash is not None else (existing["ws_tree_hash"] if existing else None)
+
+            if keep_existing_session and existing:
+                final_harness = harness if harness is not None else existing["harness"]
+                final_last_model = last_model if last_model is not None else existing["last_model"]
+                final_workspace_path = workspace_path if workspace_path is not None else existing["workspace_path"]
+            else:
+                final_harness = harness
+                final_last_model = last_model
+                final_workspace_path = workspace_path
+
+            final_reset_reason = (
+                last_reset_reason
+                if last_reset_reason is not None
+                else (existing["last_reset_reason"] if existing else None)
+            )
+            final_reset_at = now if last_reset_reason is not None else (existing["last_reset_at"] if existing else None)
+
             conn.execute(
                 """
                 INSERT INTO worker_sessions
                     (group_id, member_id, native_session_id, last_seen_msg_id, context_mode,
-                     header_hash, ws_tree_hash, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     header_hash, ws_tree_hash, session_epoch, harness, last_model, workspace_path,
+                     turn_count, total_input_tokens, total_output_tokens,
+                     last_reset_at, last_reset_reason, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_id, member_id) DO UPDATE SET
                     native_session_id = excluded.native_session_id,
                     last_seen_msg_id = MAX(worker_sessions.last_seen_msg_id, excluded.last_seen_msg_id),
                     context_mode = excluded.context_mode,
                     header_hash = excluded.header_hash,
                     ws_tree_hash = excluded.ws_tree_hash,
+                    harness = excluded.harness,
+                    last_model = excluded.last_model,
+                    workspace_path = excluded.workspace_path,
+                    turn_count = worker_sessions.turn_count + excluded.turn_count,
+                    total_input_tokens = worker_sessions.total_input_tokens + excluded.total_input_tokens,
+                    total_output_tokens = worker_sessions.total_output_tokens + excluded.total_output_tokens,
+                    last_reset_at = excluded.last_reset_at,
+                    last_reset_reason = excluded.last_reset_reason,
                     updated_at = excluded.updated_at
                 """,
-                (group_id, member_id, final_session, last_seen_msg_id, context_mode, final_header_hash, final_ws_tree_hash, now),
+                (
+                    group_id,
+                    member_id,
+                    final_session,
+                    last_seen_msg_id,
+                    context_mode,
+                    final_header_hash,
+                    final_ws_tree_hash,
+                    current_epoch,
+                    final_harness,
+                    final_last_model,
+                    final_workspace_path,
+                    max(0, int(inc_turns or 0)),
+                    max(0, int(add_input_tokens or 0)),
+                    max(0, int(add_output_tokens or 0)),
+                    final_reset_at,
+                    final_reset_reason,
+                    now,
+                ),
             )
         return self.get_worker_session(group_id, member_id)  # type: ignore[return-value]
 
-    def reset_member_session(self, group_id: str, member_id: str) -> None:
+    def reset_member_session(self, group_id: str, member_id: str, *, reason: str = "manual") -> int:
+        """Tombstone-reset a worker session by bumping session_epoch and clearing state."""
+        now = utc_now()
         with self._tx() as conn:
             conn.execute(
-                "DELETE FROM worker_sessions WHERE group_id = ? AND member_id = ?",
-                (group_id, member_id),
+                """
+                INSERT INTO worker_sessions
+                    (group_id, member_id, native_session_id, last_seen_msg_id, context_mode,
+                     header_hash, ws_tree_hash, session_epoch, harness, last_model, workspace_path,
+                     turn_count, total_input_tokens, total_output_tokens,
+                     last_reset_at, last_reset_reason, updated_at)
+                VALUES (?, ?, NULL, 0, 'window', NULL, NULL, 1, NULL, NULL, NULL, 0, 0, 0, ?, ?, ?)
+                ON CONFLICT(group_id, member_id) DO UPDATE SET
+                    native_session_id = NULL,
+                    last_seen_msg_id = 0,
+                    context_mode = 'window',
+                    header_hash = NULL,
+                    ws_tree_hash = NULL,
+                    session_epoch = worker_sessions.session_epoch + 1,
+                    harness = NULL,
+                    last_model = NULL,
+                    workspace_path = NULL,
+                    last_reset_at = excluded.last_reset_at,
+                    last_reset_reason = excluded.last_reset_reason,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, member_id, now, reason, now),
             )
+            row = conn.execute(
+                "SELECT session_epoch FROM worker_sessions WHERE group_id = ? AND member_id = ?",
+                (group_id, member_id),
+            ).fetchone()
+            return int(row["session_epoch"]) if row else 1
+
+    def clear_stale_native_session(
+        self,
+        group_id: str,
+        member_id: str,
+        *,
+        expected_epoch: int,
+        reason: str = "session_invalid",
+    ) -> bool:
+        """Clear a broken native_session_id without wiping last_seen_msg_id (CAS on epoch)."""
+        now = utc_now()
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE worker_sessions
+                SET native_session_id = NULL,
+                    context_mode = 'window',
+                    header_hash = NULL,
+                    ws_tree_hash = NULL,
+                    harness = NULL,
+                    last_model = NULL,
+                    workspace_path = NULL,
+                    last_reset_at = ?,
+                    last_reset_reason = ?,
+                    updated_at = ?
+                WHERE group_id = ? AND member_id = ? AND session_epoch = ?
+                """,
+                (now, reason, now, group_id, member_id, expected_epoch),
+            )
+            return cur.rowcount > 0
 
     # ── Runs ─────────────────────────────────────────────────────────────────
 
