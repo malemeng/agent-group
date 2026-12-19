@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="qq-app" id="app">
+  <div class="qq-app" id="app" role="region" aria-label="Agent QQ 群工作台">
     <!-- Far-left narrow QQ NT navigation rail -->
     <aside class="qq-rail">
       <button type="button" class="rail-me" id="railOwnerBtn" title="群主资料（点击编辑头像与昵称）">
@@ -57,7 +57,7 @@
     </section>
 
     <!-- Main Content Area -->
-    <main class="qq-main">
+    <main class="qq-main" aria-label="Agent QQ 群工作台">
       <!-- Chat View -->
       <div class="view-pane active" id="view-chat">
         <header class="chat-header">
@@ -108,7 +108,7 @@
 
         <!-- Search bar overlay (in-group FTS5) -->
         <div class="search-strip" id="inGroupSearchStrip" hidden>
-          <input id="inGroupSearchInput" type="text" placeholder="搜索本群消息（FTS5 全文检索）..." />
+          <input id="inGroupSearchInput" type="text" role="searchbox" aria-label="搜索消息" placeholder="搜索本群消息（FTS5 全文检索）..." />
           <button class="mini-btn" id="runInGroupSearchBtn">搜索</button>
           <button class="mini-btn" id="closeInGroupSearchBtn">关闭</button>
         </div>
@@ -163,7 +163,7 @@
           <div class="mention-chip-bar" id="mentionChipBar" aria-label="快捷 @ 成员"></div>
           <div class="emoji-popover" id="emojiPopover" hidden></div>
           <div class="mention-popover" id="mentionPopover" hidden></div>
-          <textarea id="composerInput" placeholder="输入消息… 可 @agy @dsh @codex @qoder 或 @all，支持拖拽文件 / Ctrl+V 粘贴截图 / 直接贴本机路径"></textarea>
+          <textarea id="composerInput" aria-label="输入消息" placeholder="输入消息… 可 @agy @dsh @codex @qoder 或 @all，支持拖拽文件 / Ctrl+V 粘贴截图 / 直接贴本机路径"></textarea>
           <div class="composer-footer">
             <span class="composer-hint">Enter 发送 · Shift+Enter 换行 · 右键气泡可引用/撤回/重跑</span>
             <button class="qq-send-btn" id="sendBtn">发送</button>
@@ -259,6 +259,22 @@
     <button data-act="view_run">查看 Run 日志</button>
     <hr />
     <button data-act="delete" class="danger">撤回 / 删除</button>
+  </div>
+
+  <!-- Quick Group Picker (remote-talk / keyboard) -->
+  <div class="modal-backdrop" id="groupPickerModal" hidden>
+    <div class="modal-card group-picker-card" role="dialog" aria-modal="true" aria-label="选择群聊 / 项目">
+      <div class="modal-head">
+        <h3>选择群聊 / 项目</h3>
+        <button class="chip-close" id="groupPickerCloseBtn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-field">
+          <input id="groupPickerFilter" type="text" role="searchbox" aria-label="搜索群聊" placeholder="搜索群聊…" autocomplete="off" />
+        </div>
+        <div id="groupPickerList" class="group-picker-list" role="listbox" aria-label="群聊列表"></div>
+      </div>
+    </div>
   </div>
 
   <!-- Modal Backdrop -->

@@ -15,6 +15,7 @@
     runs: [],
     modelCatalog: {},
     pendingAttachments: [], // {id, original_name, source_type}
+    composerDrafts: new Map(), // group_id -> unsent composer text (prevents cross-group draft leaks)
     replyTo: null,
     pinnedList: [],
     pinnedIndex: 0,
@@ -101,6 +102,8 @@
   const TERMINAL_STREAM_PHASES = new Set(["完成", "done", "succeeded", "cancelled", "canceled", "failed", "timeout", "error"]);
 
   const $ = (id) => document.getElementById(id);
+  let groupSelectSeq = 0;
+  let loadedGroupId = null;
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 
   async function api(url, opts = {}) {
@@ -496,21 +499,50 @@
   }
 
   async function selectGroup(groupId) {
+    // Same-group reselect is a no-op only when that group actually finished loading;
+    // after a failed load the user can click the same target again to retry.
+    if (groupId === state.currentGroupId && groupId === loadedGroupId && state.currentGroup) return;
     clearTimeout(state.memberUpdatedTimer);
     state.memberUpdatedTimer = null;
     hideUnmentionedHint();
+    const prevGroupId = state.currentGroupId;
+    const composerEl = $("composerInput");
+    // Only persist the live composer text when the old group had actually finished loading,
+    // so a fast A→B→C switch never archives A's text under B.
+    if (prevGroupId && prevGroupId !== groupId && composerEl && loadedGroupId === prevGroupId) {
+      state.composerDrafts.set(prevGroupId, composerEl.value);
+    }
+    const seq = ++groupSelectSeq;
+    // Keep the current group's attachments/reply state intact while loading; only clear
+    // them once the target group actually loads, so a failed A→B→C switch can restore A.
     state.currentGroupId = groupId;
+    if (composerEl) composerEl.disabled = true; // lock composer while the switch is loading
+    let group, members, messages;
+    try {
+      [group, members, messages] = await Promise.all([
+        api(`/api/groups/${groupId}`),
+        api(`/api/groups/${groupId}/members`),
+        api(`/api/groups/${groupId}/messages?limit=200`),
+      ]);
+    } catch (err) {
+      if (seq === groupSelectSeq) {
+        if (composerEl) composerEl.disabled = false;
+        // Restore the last successfully loaded group; its attachments/reply were never cleared.
+        state.currentGroupId = loadedGroupId || prevGroupId;
+      }
+      throw err;
+    }
+    if (seq !== groupSelectSeq || state.currentGroupId !== groupId) return;
+    if (composerEl) composerEl.disabled = false;
     state.pendingAttachments = [];
     state.replyTo = null;
     renderPendingFiles();
     renderReplyBar();
-    const [group, members, messages] = await Promise.all([
-      api(`/api/groups/${groupId}`),
-      api(`/api/groups/${groupId}/members`),
-      api(`/api/groups/${groupId}/messages?limit=200`),
-    ]);
-    if (state.currentGroupId !== groupId) return;
     state.currentGroup = group;
+    loadedGroupId = groupId;
+    document.title = `Agent QQ 群 · ${group.name || groupId}`;
+    const composerInput = $("composerInput");
+    if (composerInput) composerInput.value = state.composerDrafts.get(groupId) || "";
     state.members = members;
     state.messages = messages;
     renderGroupList();
@@ -1631,6 +1663,8 @@
 
   async function sendMessage() {
     if (!state.currentGroupId) return;
+    // Never send while a group switch is still loading (composer still belongs to the previous group).
+    if (loadedGroupId !== state.currentGroupId) return;
     const targetGroupId = state.currentGroupId;
     const triggerMode = state.currentGroup?.trigger_mode || "smart";
     const input = $("composerInput");
@@ -1644,6 +1678,7 @@
     const hasMention = hasAnyMention(content);
     if (hasMention) hideUnmentionedHint();
     input.value = "";
+    state.composerDrafts.delete(targetGroupId);
     state.pendingAttachments = [];
     state.replyTo = null;
     renderPendingFiles();
@@ -1663,11 +1698,18 @@
         showUnmentionedHint(targetGroupId, res?.message?.id || null, res?.message?.content || content);
       }
     } catch (err) {
-      input.value = input.value ? `${rawValue}\n${input.value}` : rawValue;
-      state.pendingAttachments = [...prevPending, ...state.pendingAttachments];
-      if (!state.replyTo) state.replyTo = prevReply;
-      renderPendingFiles();
-      renderReplyBar();
+      if (state.currentGroupId === targetGroupId && loadedGroupId === targetGroupId) {
+        input.value = input.value ? `${rawValue}\n${input.value}` : rawValue;
+        state.pendingAttachments = [...prevPending, ...state.pendingAttachments];
+        if (!state.replyTo) state.replyTo = prevReply;
+        renderPendingFiles();
+        renderReplyBar();
+      } else {
+        // Switched away (or still loading that group): restore only into the original
+        // group's draft slot, never overwrite the currently loaded group's composer.
+        const saved = state.composerDrafts.get(targetGroupId) || "";
+        state.composerDrafts.set(targetGroupId, saved ? `${rawValue}\n${saved}` : rawValue);
+      }
       alert("发送失败：" + err.message);
     }
   }
@@ -1947,6 +1989,97 @@
     }
     $("modalCard").classList.remove("wide");
     $("modalBackdrop").hidden = true;
+  }
+
+  // ── Quick Group Picker (remote-talk / keyboard) ─────────────────────────────
+  const pickerState = { open: false, items: [], active: 0, prevFocus: null };
+
+  function renderGroupPicker(keyword = "") {
+    const kw = String(keyword || "").trim().toLowerCase();
+    const list = (state.groups || []).filter((g) =>
+      !kw || String(g.name || "").toLowerCase().includes(kw) || String(g.id || "").toLowerCase().includes(kw)
+    );
+    pickerState.items = list;
+    if (pickerState.active >= list.length) pickerState.active = Math.max(0, list.length - 1);
+    const box = $("groupPickerList");
+    if (!box) return;
+    box.innerHTML = list.length
+      ? list.map((g, i) => `
+        <div class="group-picker-item ${i === pickerState.active ? "active" : ""}" role="option"
+             aria-selected="${i === pickerState.active}" data-gid="${esc(g.id)}" data-idx="${i}">
+          <span class="group-picker-name">${esc(g.name || g.id)}</span>
+          <span class="group-picker-meta">${g.active_goal ? "🎯 " + esc(g.active_goal) : esc(g.id)}</span>
+        </div>`).join("")
+      : `<div class="group-picker-empty">没有匹配的群聊</div>`;
+    box.querySelectorAll('[role="option"]').forEach((el) => {
+      el.onclick = () => pickGroup(el.dataset.gid);
+      el.onmouseenter = () => {
+        pickerState.active = Number(el.dataset.idx) || 0;
+        box.querySelectorAll('[role="option"]').forEach((it, idx) => {
+          it.classList.toggle("active", idx === pickerState.active);
+          it.setAttribute("aria-selected", idx === pickerState.active ? "true" : "false");
+        });
+      };
+    });
+    const activeEl = box.querySelector(".group-picker-item.active");
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function openGroupPicker() {
+    if (!$("groupPickerModal")) return;
+    if (!$("modalBackdrop").hidden) closeModal();
+    pickerState.open = true;
+    pickerState.active = 0;
+    pickerState.prevFocus = document.activeElement;
+    $("groupPickerModal").hidden = false;
+    $("groupPickerFilter").value = "";
+    renderGroupPicker("");
+    $("groupPickerFilter").focus();
+  }
+
+  function closeGroupPicker(restoreFocus = true) {
+    const modal = $("groupPickerModal");
+    if (modal) modal.hidden = true;
+    pickerState.open = false;
+    if (restoreFocus && pickerState.prevFocus && typeof pickerState.prevFocus.focus === "function") {
+      try { pickerState.prevFocus.focus(); } catch {}
+    }
+  }
+
+  function moveGroupPicker(delta) {
+    const len = pickerState.items.length;
+    if (!len) return;
+    pickerState.active = (pickerState.active + delta + len) % len;
+    renderGroupPicker($("groupPickerFilter")?.value || "");
+  }
+
+  function pickGroup(groupId) {
+    if (!groupId) return;
+    closeGroupPicker(false);
+    switchView("chat");
+    if (groupId === state.currentGroupId) {
+      const input = $("composerInput");
+      if (input) input.focus();
+      return;
+    }
+    selectGroup(groupId).then(() => {
+      if (state.currentGroupId !== groupId) return;
+      if (!$("modalBackdrop").hidden || !$("groupPickerModal").hidden) return;
+      const input = $("composerInput");
+      if (input) input.focus();
+    }).catch(() => {});
+  }
+
+  function cycleGroup(dir) {
+    const list = state.groups || [];
+    if (list.length <= 1) return;
+    const idx = list.findIndex((g) => g.id === state.currentGroupId);
+    const next = idx < 0 ? 0 : (idx + dir + list.length) % list.length;
+    if (list[next].id === state.currentGroupId) return;
+    switchView("chat");
+    selectGroup(list[next].id).catch(() => {});
   }
 
   function buildGroupedModelSelectHtml(selectId, options, currentVal, placeholderText) {
@@ -3576,6 +3709,7 @@
     $("pinnedNextBtn").onclick = () => { state.pinnedIndex += 1; renderPinnedStrip(); };
     $("sendBtn").onclick = sendMessage;
     $("composerInput").addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
       else if (e.key === "Escape") { $("mentionPopover").hidden = true; $("emojiPopover").hidden = true; }
     });
@@ -3617,6 +3751,49 @@
       e.preventDefault(); overlay.hidden = true;
       await uploadFiles(e.dataTransfer?.files);
     });
+
+    // Remote-talk global shortcuts + quick group picker (capture phase)
+    $("groupPickerFilter")?.addEventListener("input", (e) => {
+      pickerState.active = 0;
+      renderGroupPicker(e.target.value);
+    });
+    $("groupPickerCloseBtn")?.addEventListener("click", () => closeGroupPicker(true));
+    $("groupPickerModal")?.addEventListener("click", (e) => {
+      if (e.target === $("groupPickerModal")) closeGroupPicker(true);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.repeat || e.keyCode === 229) return;
+      const mod = e.ctrlKey && e.altKey && !e.metaKey;
+      if (pickerState.open) {
+        if (e.key === "ArrowDown") { e.preventDefault(); moveGroupPicker(1); return; }
+        if (e.key === "ArrowUp") { e.preventDefault(); moveGroupPicker(-1); return; }
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const g = pickerState.items[pickerState.active];
+          if (g) pickGroup(g.id);
+          return;
+        }
+        if (e.key === "Escape") { e.preventDefault(); closeGroupPicker(true); return; }
+        if (mod) { e.preventDefault(); return; }
+        return;
+      }
+      if (mod && e.shiftKey && e.code === "KeyO") { e.preventDefault(); openGroupPicker(); return; }
+      if (mod && !e.shiftKey && e.code === "BracketLeft") { e.preventDefault(); cycleGroup(-1); return; }
+      if (mod && !e.shiftKey && e.code === "BracketRight") { e.preventDefault(); cycleGroup(1); return; }
+      if (mod && !e.shiftKey && e.code === "KeyN") {
+        e.preventDefault();
+        if ($("modalBackdrop").hidden) openNewGroupModal();
+        return;
+      }
+      if (e.key === "Escape") {
+        if (!$("modalBackdrop").hidden) { e.preventDefault(); closeModal(); }
+        else if (!$("inGroupSearchStrip").hidden) {
+          e.preventDefault();
+          $("inGroupSearchStrip").hidden = true;
+          $("searchResultsDrawer").hidden = true;
+        }
+      }
+    }, true);
 
     // Global click dismiss popovers
     document.addEventListener("click", () => {

@@ -1401,3 +1401,33 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 }
 
 [hidden] { display: none !important; }
+
+/* Remote-talk quick group picker */
+.group-picker-card { width: min(440px, 92vw); }
+.group-picker-list {
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.group-picker-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.group-picker-item.active,
+.group-picker-item:hover { background: var(--qq-blue-soft, #e8f4ff); }
+.group-picker-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-picker-meta { color: var(--text-muted); font-size: 11px; flex-shrink: 0; }
+.group-picker-empty { padding: 14px; text-align: center; color: var(--text-muted); font-size: 12px; }
+[data-theme="dark"] .group-picker-item.active,
+[data-theme="dark"] .group-picker-item:hover { background: rgba(0, 153, 255, 0.22); }
