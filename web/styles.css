@@ -420,6 +420,94 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
   border-color: var(--danger); color: var(--danger); background: rgba(245, 63, 63, 0.08);
 }
 
+/* ── Pinned Owner Decision Banner (anti-scroll-burial) ─────────────────────── */
+.decision-banner {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 16px; flex-shrink: 0; font-size: 12.5px;
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.14), rgba(245, 158, 11, 0.05));
+  border-bottom: 1px solid rgba(217, 119, 6, 0.34);
+}
+[data-theme="dark"] .decision-banner {
+  background: linear-gradient(90deg, rgba(251, 191, 36, 0.18), rgba(251, 191, 36, 0.07));
+  border-bottom-color: rgba(251, 191, 36, 0.38);
+}
+.decision-banner.is-collapsed { padding: 5px 16px; gap: 0; }
+.decision-banner.has-expired {
+  background: linear-gradient(90deg, rgba(245, 63, 63, 0.11), rgba(245, 158, 11, 0.05));
+  border-bottom-color: rgba(245, 63, 63, 0.32);
+}
+.decision-banner-head {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+}
+.decision-title-pill {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+  padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  color: #b45309; background: rgba(245, 158, 11, 0.22); white-space: nowrap;
+}
+[data-theme="dark"] .decision-title-pill {
+  color: #fcd34d; background: rgba(251, 191, 36, 0.24);
+}
+.decision-head-summary {
+  flex: 1; min-width: 0; color: var(--text); font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.decision-collapse-btn {
+  flex-shrink: 0; border: 1px solid rgba(217, 119, 6, 0.32);
+  background: var(--bg-panel); color: var(--text-sub);
+  border-radius: 6px; padding: 1px 8px; font-size: 11px; cursor: pointer;
+}
+.decision-collapse-btn:hover { border-color: #d97706; color: #b45309; }
+[data-theme="dark"] .decision-collapse-btn:hover { border-color: #fbbf24; color: #fcd34d; }
+.decision-items { display: flex; flex-direction: column; gap: 6px; }
+.decision-item {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding: 6px 10px; border-radius: 8px;
+  background: rgba(255, 255, 255, 0.68);
+  border: 1px solid rgba(217, 119, 6, 0.22);
+}
+[data-theme="dark"] .decision-item {
+  background: rgba(15, 23, 42, 0.42);
+  border-color: rgba(251, 191, 36, 0.24);
+}
+.decision-item-tag {
+  flex-shrink: 0; font-size: 10.5px; font-weight: 600;
+  padding: 1px 6px; border-radius: 4px; white-space: nowrap;
+}
+.decision-item-tag.action { color: #b91c1c; background: rgba(239, 68, 68, 0.14); }
+.decision-item-tag.goal { color: #b45309; background: rgba(245, 158, 11, 0.18); }
+[data-theme="dark"] .decision-item-tag.action { color: #fca5a5; background: rgba(239, 68, 68, 0.24); }
+[data-theme="dark"] .decision-item-tag.goal { color: #fcd34d; background: rgba(251, 191, 36, 0.22); }
+.decision-item-text {
+  flex: 1; min-width: 0; color: var(--text); line-height: 1.4;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.decision-item-meta {
+  flex-shrink: 0; font-size: 11px; color: var(--text-sub);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.decision-item-meta.expired { color: var(--danger); font-weight: 600; }
+.decision-item-actions {
+  display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+}
+.decision-btn {
+  border: 1px solid var(--border); background: var(--bg-panel); color: var(--text-sub);
+  border-radius: 6px; padding: 2px 8px; font-size: 11.5px; line-height: 1.5;
+  white-space: nowrap; cursor: pointer; transition: .12s;
+}
+.decision-btn:hover:not(:disabled) {
+  border-color: var(--qq-blue); color: var(--qq-blue); background: var(--qq-blue-soft);
+}
+.decision-btn.primary {
+  border-color: rgba(217, 119, 6, 0.48); color: #92400e; background: rgba(245, 158, 11, 0.18); font-weight: 600;
+}
+.decision-btn.primary:hover:not(:disabled) {
+  border-color: #d97706; color: #78350f; background: rgba(245, 158, 11, 0.28);
+}
+[data-theme="dark"] .decision-btn.primary {
+  border-color: rgba(251, 191, 36, 0.48); color: #fde68a; background: rgba(251, 191, 36, 0.2);
+}
+.decision-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+
 .goal-signal-wrap {
   display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;
 }

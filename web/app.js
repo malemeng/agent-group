@@ -28,6 +28,8 @@
     memberUpdatedTimer: null,
     unmentionedHintData: null, // { groupId, messageId, content }
     unmentionedHintTimer: null,
+    decisionCollapsedGroups: new Set(), // group_id collapsed by user
+    decisionLastSigByGroup: new Map(), // group_id -> signature to auto-expand on new decision
   };
 
   const EMOJIS = ["😄","😂","🤔","👍","👏","🎉","🔥","💡","✅","⚠️","❌","🐛","🚀","🍚","🐋","🐉","🐱","🌸","✨","👀","🥲","🫡","💪","📌","📎","🧠"];
@@ -592,6 +594,7 @@
         if (!state.messages.some((m) => m.id === msg.id)) {
           state.messages.push(msg);
           renderMessages(true);
+          renderDecisionBanner();
         }
       }
       loadGroups();
@@ -612,6 +615,7 @@
         state.currentGroup = g;
         renderGroupHeader();
         renderGoalBanner();
+        renderDecisionBanner();
         if (prevAdmin !== (g.admin_member_id || null) || prevMode !== (g.admin_mode || "proactive")) {
           renderMembers();
           renderMessages(false);
@@ -798,6 +802,170 @@
       wsEl.hidden = true;
     }
     renderGoalBanner();
+    renderDecisionBanner();
+  }
+
+  function parsePendingAction(g) {
+    const raw = g?.pending_action_json;
+    if (!raw || typeof raw !== "string") return null;
+    try {
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object" || !obj.id) return null;
+      const expMs = obj.expires_at ? Date.parse(obj.expires_at) : NaN;
+      const expired = Number.isFinite(expMs) ? Date.now() >= expMs : false;
+      const remainMin = Number.isFinite(expMs) && !expired ? Math.max(1, Math.ceil((expMs - Date.now()) / 60000)) : 0;
+      return { ...obj, expired, remainMin };
+    } catch {
+      return null;
+    }
+  }
+
+  function findLatestDecisionMsgId() {
+    const msgs = Array.isArray(state.messages) ? state.messages : [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (!m || m.deleted) continue;
+      const meta = m.metadata || {};
+      if (
+        meta.goal_signal === "need_user" ||
+        meta.reason === "goal_need_user" ||
+        meta.reason === "restart_recovery" ||
+        meta.reason === "goal_empty_loop_guard"
+      ) {
+        return m.id;
+      }
+    }
+    return null;
+  }
+
+  function fillComposerWithText(text, toastMsg) {
+    const ta = $("composerInput");
+    if (!ta) return;
+    ta.value = text;
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    ta.focus();
+    const len = ta.value.length;
+    if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(len, len);
+    if (toastMsg) showToast(toastMsg, "info", 2600);
+  }
+
+  function renderDecisionBanner() {
+    const banner = $("decisionBanner");
+    if (!banner) return;
+    const g = state.currentGroup;
+    if (!g) {
+      banner.hidden = true;
+      banner.className = "decision-banner";
+      banner.innerHTML = "";
+      return;
+    }
+    const items = [];
+    const pending = parsePendingAction(g);
+    let hasExpired = false;
+    if (pending) {
+      if (pending.expired) hasExpired = true;
+      const label = (pending.summary || pending.op || "高风险操作").trim();
+      const targetMsgId = pending.requested_msg_id ? Number(pending.requested_msg_id) : null;
+      const hasTargetMsg = targetMsgId && state.messages.some((m) => m.id === targetMsgId);
+      const timeMeta = pending.expired
+        ? "已过期"
+        : pending.remainMin > 0
+          ? `剩余约 ${pending.remainMin} 分钟`
+          : "";
+      items.push({
+        kind: "action",
+        tag: "高风险确认",
+        sig: `act:${pending.id}:${pending.expired ? "exp" : "ok"}`,
+        text: `${label}（#${pending.id}）`,
+        meta: timeMeta,
+        metaCls: pending.expired ? "expired" : "",
+        buttons: [
+          `<button type="button" class="decision-btn primary" data-dec-fill="确认 #${esc(pending.id)}"${pending.expired ? " disabled" : ""}>填入「确认 #${esc(pending.id)}」</button>`,
+          `<button type="button" class="decision-btn" data-dec-fill="取消 #${esc(pending.id)}">取消</button>`,
+          hasTargetMsg ? `<button type="button" class="decision-btn" data-dec-jump="${esc(targetMsgId)}">跳回原消息</button>` : "",
+        ].filter(Boolean),
+      });
+    }
+    if (g.goal_status === "waiting_user") {
+      const goalText = (g.active_goal || "当前长程目标").trim();
+      const targetMsgId = findLatestDecisionMsgId();
+      const hasTargetMsg = targetMsgId !== null;
+      items.push({
+        kind: "goal",
+        tag: "待拍板",
+        sig: `wait:${g.goal_epoch ?? 0}:${targetMsgId ?? ""}`,
+        text: `目标等待群主指示：${goalText}`,
+        meta: `第 ${Number(g.goal_round ?? 0)}/${Number(g.goal_max_rounds ?? 40) || 40} 轮`,
+        metaCls: "",
+        buttons: [
+          `<button type="button" class="decision-btn primary" data-dec-goal="resume">继续推进</button>`,
+          hasTargetMsg ? `<button type="button" class="decision-btn" data-dec-jump="${esc(targetMsgId)}">跳回原消息</button>` : "",
+        ].filter(Boolean),
+      });
+    }
+    if (!items.length) {
+      state.decisionLastSigByGroup.delete(g.id);
+      banner.hidden = true;
+      banner.className = "decision-banner";
+      banner.innerHTML = "";
+      return;
+    }
+
+    const sig = items.map((x) => x.sig).join("|");
+    const prevSig = state.decisionLastSigByGroup.get(g.id);
+    if (prevSig !== sig) {
+      // Auto-expand whenever a new decision arrives or changes.
+      state.decisionLastSigByGroup.set(g.id, sig);
+      state.decisionCollapsedGroups.delete(g.id);
+    }
+    const collapsed = state.decisionCollapsedGroups.has(g.id);
+    banner.hidden = false;
+    banner.className = ["decision-banner", collapsed ? "is-collapsed" : "", hasExpired ? "has-expired" : ""].filter(Boolean).join(" ");
+
+    const headSummary = collapsed
+      ? items.map((x) => x.text).join(" · ")
+      : `共 ${items.length} 项置顶待处理（不随消息滚动）`;
+    const bodyHtml = collapsed
+      ? ""
+      : `<div class="decision-items">${items.map((x) => `
+          <div class="decision-item">
+            <span class="decision-item-tag ${esc(x.kind)}">${esc(x.tag)}</span>
+            <span class="decision-item-text" title="${esc(x.text)}">${esc(x.text)}</span>
+            ${x.meta ? `<span class="decision-item-meta ${esc(x.metaCls)}">${esc(x.meta)}</span>` : ""}
+            <div class="decision-item-actions">${x.buttons.join("")}</div>
+          </div>`).join("")}</div>`;
+
+    banner.innerHTML = `
+      <div class="decision-banner-head">
+        <span class="decision-title-pill">⚠️ 待群主拍板 (${items.length})</span>
+        <span class="decision-head-summary" title="${esc(headSummary)}">${esc(headSummary)}</span>
+        <button type="button" class="decision-collapse-btn" data-dec-toggle="1">${collapsed ? "展开" : "折叠"}</button>
+      </div>
+      ${bodyHtml}`;
+
+    const toggleBtn = banner.querySelector("[data-dec-toggle]");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        if (state.decisionCollapsedGroups.has(g.id)) state.decisionCollapsedGroups.delete(g.id);
+        else state.decisionCollapsedGroups.add(g.id);
+        renderDecisionBanner();
+      });
+    }
+    banner.querySelectorAll("[data-dec-fill]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const text = btn.dataset.decFill || "";
+        fillComposerWithText(text, `已填入「${text}」，核对后按回车发送`);
+      });
+    });
+    banner.querySelectorAll("[data-dec-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const msgId = btn.dataset.decJump;
+        if (msgId) jumpToMessage(msgId);
+      });
+    });
+    banner.querySelectorAll("[data-dec-goal]").forEach((btn) => {
+      btn.addEventListener("click", () => controlGoal(btn.dataset.decGoal, btn));
+    });
   }
 
   function renderGoalBanner() {
