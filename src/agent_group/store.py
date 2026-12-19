@@ -284,6 +284,8 @@ CREATE TABLE IF NOT EXISTS runs (
     duration_ms INTEGER,
     error_summary TEXT,
     retry_of_run_id TEXT,
+    admin_review_hint TEXT,
+    roundtable_hint TEXT,
     pid INTEGER,
     created_at TEXT NOT NULL,
     started_at TEXT,
@@ -355,6 +357,8 @@ class GroupStore:
             ],
             "runs": [
                 ("cache_read_tokens", "INTEGER"),
+                ("admin_review_hint", "TEXT"),
+                ("roundtable_hint", "TEXT"),
             ],
         }
         for table, cols in migrations.items():
@@ -1912,6 +1916,21 @@ class GroupStore:
             )
             return cur.rowcount > 0
 
+    def recover_orphan_runs(self, reason: str = "服务重启中断") -> list[dict[str, Any]]:
+        """Mark queued/running runs left behind by a restart as failed (never kills PIDs)."""
+        now = utc_now()
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id, group_id, member_id, trigger_msg_id FROM runs "
+                "WHERE status IN ('queued', 'running')"
+            ).fetchall()
+            for r in rows:
+                conn.execute(
+                    "UPDATE runs SET status = 'failed', error_summary = ?, finished_at = ? WHERE id = ?",
+                    (reason, now, r["id"]),
+                )
+            return [dict(r) for r in rows]
+
     # ── Runs ─────────────────────────────────────────────────────────────────
 
     def _row_to_run(self, row: sqlite3.Row) -> RunRecord:
@@ -1933,6 +1952,10 @@ class GroupStore:
             duration_ms=row["duration_ms"],
             error_summary=row["error_summary"],
             retry_of_run_id=row["retry_of_run_id"],
+            admin_review_hint=(
+                row["admin_review_hint"] if "admin_review_hint" in row.keys() else None
+            ),
+            roundtable_hint=(row["roundtable_hint"] if "roundtable_hint" in row.keys() else None),
             pid=row["pid"],
             created_at=row["created_at"],
             started_at=row["started_at"],
@@ -1949,6 +1972,8 @@ class GroupStore:
         hop: int,
         model_used: str | None = None,
         retry_of_run_id: str | None = None,
+        admin_review_hint: str | None = None,
+        roundtable_hint: str | None = None,
     ) -> RunRecord:
         run_id = f"run-{uuid.uuid4().hex[:10]}"
         now = utc_now()
@@ -1957,10 +1982,13 @@ class GroupStore:
                 """
                 INSERT INTO runs
                     (id, group_id, member_id, trigger_msg_id, chain_id, hop, model_used,
-                     status, retry_of_run_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                     status, retry_of_run_id, admin_review_hint, roundtable_hint, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
                 """,
-                (run_id, group_id, member_id, trigger_msg_id, chain_id, hop, model_used, retry_of_run_id, now),
+                (
+                    run_id, group_id, member_id, trigger_msg_id, chain_id, hop, model_used,
+                    retry_of_run_id, admin_review_hint, roundtable_hint, now,
+                ),
             )
         return self.get_run(run_id)  # type: ignore[return-value]
 

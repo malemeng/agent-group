@@ -272,6 +272,8 @@ class RunRecord(BaseModel):
     duration_ms: int | None = None
     error_summary: str | None = None
     retry_of_run_id: str | None = None
+    admin_review_hint: str | None = None
+    roundtable_hint: str | None = None
     pid: int | None = None
     created_at: str
     started_at: str | None = None

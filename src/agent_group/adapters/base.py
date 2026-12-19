@@ -238,6 +238,35 @@ def kill_process_tree(pid: int) -> None:
             os.kill(pid, signal.SIGTERM)
 
 
+def _close_proc_transports(proc: Any) -> None:
+    transport = getattr(proc, "_transport", None)
+    if transport is None:
+        return
+    with contextlib.suppress(Exception):
+        for idx in (0, 1, 2):
+            pt = transport.get_pipe_transport(idx)
+            if pt is not None and not pt.is_closing():
+                pt.close()
+    with contextlib.suppress(Exception):
+        transport.close()
+
+
+async def _reap_proc(proc: Any, timeout: float = 3.0) -> None:
+    """Make sure the subprocess is really exited (returncode set) before closing pipes."""
+    try:
+        if getattr(proc, "returncode", None) is None:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+    except Exception:
+        with contextlib.suppress(Exception):
+            if getattr(proc, "returncode", None) is None:
+                proc.kill()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+    _close_proc_transports(proc)
+    with contextlib.suppress(Exception):
+        await asyncio.sleep(0.05)
+
+
 async def run_subprocess_async(
     argv: list[str],
     *,
@@ -311,6 +340,7 @@ async def run_subprocess_async(
     finally:
         if cancel_task is not None and not cancel_task.done():
             cancel_task.cancel()
+        await _reap_proc(proc)
 
     duration_ms = int((time.monotonic() - t0) * 1000)
     stdout_s = stdout_b.decode("utf-8", errors="replace") if stdout_b else ""
@@ -322,6 +352,7 @@ async def _read_stream_lines(
     stream: asyncio.StreamReader | None,
     chunks: list[bytes],
     on_line: Callable[[str], Awaitable[None] | None] | None,
+    on_chunk: Callable[[], None] | None = None,
 ) -> None:
     """Read raw chunks from a subprocess pipe and emit decoded lines without fixed line-size limits."""
     if stream is None:
@@ -331,6 +362,8 @@ async def _read_stream_lines(
         chunk = await stream.read(65536)
         if not chunk:
             break
+        if on_chunk is not None:
+            on_chunk()
         chunks.append(chunk)
         if on_line is not None:
             pending += chunk
@@ -375,9 +408,15 @@ async def run_subprocess_streaming_async(
     env: dict[str, str] | None = None,
     on_stdout_line: Callable[[str], Awaitable[None] | None] | None = None,
     on_stderr_line: Callable[[str], Awaitable[None] | None] | None = None,
+    idle_timeout_sec: int | None = 1800,
+    timeout_meta: dict[str, Any] | None = None,
 ) -> tuple[int | None, str, str, bool, bool, int]:
     """Run subprocess asynchronously while streaming stdout/stderr line-by-line."""
     t0 = time.monotonic()
+    activity = [t0]
+
+    def _touch() -> None:
+        activity[0] = time.monotonic()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = await asyncio.create_subprocess_exec(
         *argv,
@@ -395,8 +434,8 @@ async def run_subprocess_streaming_async(
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     io_tasks: list[asyncio.Task[Any]] = [
-        asyncio.create_task(_read_stream_lines(proc.stdout, stdout_chunks, on_stdout_line)),
-        asyncio.create_task(_read_stream_lines(proc.stderr, stderr_chunks, on_stderr_line)),
+        asyncio.create_task(_read_stream_lines(proc.stdout, stdout_chunks, on_stdout_line, _touch)),
+        asyncio.create_task(_read_stream_lines(proc.stderr, stderr_chunks, on_stderr_line, _touch)),
         asyncio.create_task(proc.wait()),
     ]
     if stdin_text is not None:
@@ -410,23 +449,41 @@ async def run_subprocess_streaming_async(
 
     timed_out = False
     cancelled = False
+    idle_limit = float(idle_timeout_sec) if idle_timeout_sec else 0.0
+    deadline = t0 + float(timeout_sec)
     try:
         wait_set: set[asyncio.Task[Any]] = {all_task}
         if cancel_task is not None:
             wait_set.add(cancel_task)
-        done, pending = await asyncio.wait(
-            wait_set,
-            timeout=float(timeout_sec),
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        timeout_reason = "wall"
+        while True:
+            now = time.monotonic()
+            wait_for = max(0.0, deadline - now)
+            if idle_limit > 0:
+                wait_for = min(wait_for, max(0.0, idle_limit - (now - activity[0])))
+            done, pending = await asyncio.wait(
+                wait_set,
+                timeout=wait_for,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if done:
+                break
+            now = time.monotonic()
+            if idle_limit > 0 and (now - activity[0]) >= idle_limit:
+                timed_out, timeout_reason = True, "idle"
+                break
+            if now >= deadline:
+                timed_out, timeout_reason = True, "wall"
+                break
+        if timeout_meta is not None:
+            timeout_meta["reason"] = timeout_reason if timed_out else None
         if cancel_task is not None and cancel_task in done and all_task not in done:
             cancelled = True
             if proc.pid:
                 await asyncio.to_thread(kill_process_tree, proc.pid)
             with contextlib.suppress(Exception):
                 proc.kill()
-        elif not done:
-            timed_out = True
+        elif timed_out:
             if proc.pid:
                 await asyncio.to_thread(kill_process_tree, proc.pid)
             with contextlib.suppress(Exception):
@@ -460,6 +517,7 @@ async def run_subprocess_streaming_async(
     finally:
         if cancel_task is not None and not cancel_task.done():
             cancel_task.cancel()
+        await _reap_proc(proc)
 
     duration_ms = int((time.monotonic() - t0) * 1000)
     stdout_s = b"".join(stdout_chunks).decode("utf-8", errors="replace") if stdout_chunks else ""

@@ -502,6 +502,7 @@ class DshAdapter(HarnessAdapter):
             argv.append("-")
             assert_args_for_access_mode(argv, req.access_mode)
 
+            timeout_meta: dict[str, Any] = {}
             rc, stdout_s, stderr_s, timed_out, cancelled, duration_ms = await run_subprocess_streaming_async(
                 argv,
                 cwd=str(req.cwd),
@@ -510,6 +511,7 @@ class DshAdapter(HarnessAdapter):
                 on_pid=req.on_pid,
                 cancel_event=req.cancel_event,
                 on_stdout_line=_on_stdout_line,
+                timeout_meta=timeout_meta,
             )
         finally:
             if patch_path and patch_path.exists():
@@ -519,7 +521,8 @@ class DshAdapter(HarnessAdapter):
         if cancelled:
             return RunResult(ok=False, cancelled=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary="任务已取消", trace=final_trace)
         if timed_out:
-            return RunResult(ok=False, timed_out=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary=f"执行超时（>{req.timeout_sec}s）", trace=final_trace)
+            why = "空闲无输出超时" if timeout_meta.get("reason") == "idle" else "执行超时"
+            return RunResult(ok=False, timed_out=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary=f"{why}（>{req.timeout_sec}s）", trace=final_trace)
 
         low_err = (stderr_s + "\n" + stdout_s).lower()
         session_invalid = bool(

@@ -56,17 +56,20 @@ class QoderCliAdapter(HarnessAdapter):
         argv = _make(safe_prompt)
         assert_args_for_access_mode(argv, req.access_mode)
         await emit_stream(req.on_stream, {"phase": "思考与生成中…", "text_delta": "", "draft_text": ""})
+        timeout_meta: dict[str, Any] = {}
         rc, stdout_s, stderr_s, timed_out, cancelled, duration_ms = await run_subprocess_streaming_async(
             argv,
             cwd=str(req.workspace_path or req.cwd),
             timeout_sec=req.timeout_sec,
             on_pid=req.on_pid,
             cancel_event=req.cancel_event,
+            timeout_meta=timeout_meta,
         )
         if cancelled:
             return RunResult(ok=False, cancelled=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary="任务已取消")
         if timed_out:
-            return RunResult(ok=False, timed_out=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary=f"执行超时（>{req.timeout_sec}s）")
+            why = "空闲无输出超时" if timeout_meta.get("reason") == "idle" else "执行超时"
+            return RunResult(ok=False, timed_out=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary=f"{why}（>{req.timeout_sec}s）")
         if rc not in (0, None):
             return RunResult(
                 ok=False,

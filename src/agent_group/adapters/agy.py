@@ -555,6 +555,7 @@ class AgyAdapter(HarnessAdapter):
                 )
 
         await emit_stream(req.on_stream, {"phase": "思考与生成中…", "text_delta": "", "draft_text": ""})
+        timeout_meta: dict[str, Any] = {}
         rc, stdout_s, stderr_s, timed_out, cancelled, duration_ms = await run_subprocess_streaming_async(
             argv,
             cwd=str(req.cwd),
@@ -562,12 +563,14 @@ class AgyAdapter(HarnessAdapter):
             on_pid=req.on_pid,
             cancel_event=req.cancel_event,
             on_stdout_line=_on_stdout_line,
+            timeout_meta=timeout_meta,
         )
         live_trace = snapshot_trace(collector.trace)
         if cancelled:
             return RunResult(ok=False, cancelled=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary="任务已取消", trace=live_trace)
         if timed_out:
-            return RunResult(ok=False, timed_out=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary=f"执行超时（>{req.timeout_sec}s）", trace=live_trace)
+            why = "空闲无输出超时" if timeout_meta.get("reason") == "idle" else "执行超时"
+            return RunResult(ok=False, timed_out=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary=f"{why}（>{req.timeout_sec}s）", trace=live_trace)
 
         # Windows ConPTY fallback only when direct stdout AND stderr explain nothing (never on denied_actions / permission errors)
         err_low = (stderr_s or "").lower()

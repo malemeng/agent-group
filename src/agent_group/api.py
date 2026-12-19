@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import io
 import json
 import mimetypes
@@ -40,6 +41,8 @@ from .models import (
 from .router import parse_mentions
 from .scheduler import GroupScheduler
 from .store import DuplicateMemberError, GroupStore
+
+logger = logging.getLogger(__name__)
 
 
 _BUILTIN_AVATAR_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -87,6 +90,40 @@ def create_app(
     async def lifespan(_app: FastAPI):
         # Non-blocking initial adapter probe
         asyncio.create_task(scheduler.probe_all())
+        # Recover orphan runs left queued/running by a previous process (no PID killing).
+        try:
+            orphans = store.recover_orphan_runs()
+            by_group: dict[str, list[dict]] = {}
+            for o in orphans:
+                by_group.setdefault(str(o["group_id"]), []).append(o)
+            for gid, items in by_group.items():
+                g = store.get_group(gid)
+                if not g:
+                    continue
+                meta = {"reason": "restart_recovery", "run_ids": [o["id"] for o in items]}
+                content = (
+                    f"⚠️ 服务重启：{len(items)} 个未完成任务已标记失败（不自动重放），请群主确认后重试。"
+                )
+                updated = None
+                if getattr(g, "goal_status", "idle") == "running":
+                    updated = store.update_goal_state(gid, goal_status="waiting_user", paused=True)
+                    content += " 目标已暂停为 waiting_user，等待群主确认后继续。"
+                    meta["goal_status"] = "waiting_user"
+                msg = store.append_message(
+                    group_id=gid,
+                    sender_id="system",
+                    sender_type="system",
+                    msg_type="system",
+                    content=content,
+                    chain_id=f"recover-{uuid.uuid4().hex[:6]}",
+                    hop=0,
+                    metadata=meta,
+                )
+                await bus.publish("message", msg.model_dump(), group_id=gid)
+                if updated is not None:
+                    await bus.publish("group_updated", updated.model_dump(), group_id=gid)
+        except Exception:
+            logger.exception("orphan run recovery failed")
         yield
         store.close()
 

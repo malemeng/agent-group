@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from .actions import execute_actions, extract_actions
 from .adapters.agy import AgyAdapter
-from .adapters.base import HarnessAdapter, RunRequest
+from .adapters.base import HarnessAdapter, RunRequest, RunResult
 from .adapters.codex import CodexAdapter
 from .adapters.dsh import DshAdapter
 from .adapters.openai_compat import OpenAICompatAdapter
@@ -231,6 +231,66 @@ class GroupScheduler:
         if updated is not None:
             await self.bus.publish("group_updated", updated.model_dump(), group_id=group.id)
 
+    _TRANSIENT_ERR_RE = re.compile(
+        r"(?:\bHTTP[/ ]?(?:429|500|502|503|504)\b|"
+        r"\bstatus(?:[ _]?code)?\s*[:=]\s*(?:429|500|502|503|504)\b|"
+        r"\b(?:429|500|502|503|504)\s+(?:too many requests|internal server error|bad gateway|service unavailable|gateway timeout)\b|"
+        r"rate[ _-]?limit(?:ed|ing)?|too many requests|econnreset|etimedout|"
+        r"connection (?:reset|refused|reset by peer)|network (?:error|unreachable|is unreachable)|"
+        r"temporarily unavailable|服务暂时不可用|网关错误|连接被重置|网络异常|限流)",
+        re.IGNORECASE,
+    )
+
+    def _is_recoverable_failure(self, res: Any) -> bool:
+        tail = (getattr(res, "stderr_text", "") or "")[-800:]
+        text = f"{getattr(res, 'error_summary', None) or ''}\n{tail}"
+        return bool(self._TRANSIENT_ERR_RE.search(text))
+
+    async def _notify_admin_on_failure(
+        self,
+        group: Any,
+        member: MemberView,
+        trigger_msg: Message,
+        run: RunRecord,
+        res: Any,
+        *,
+        run_session_epoch: int,
+        failure_msg_id: int | None = None,
+    ) -> None:
+        """Tell the admin about a final failure, guarded against stale goal/session epochs."""
+        if member.id == getattr(group, "admin_member_id", None):
+            return
+        cur = self.store.get_group(group.id)
+        if not cur:
+            return
+        if int(getattr(cur, "goal_epoch", 0) or 0) != int(getattr(group, "goal_epoch", 0) or 0):
+            return
+        ws_now = self.store.get_worker_session(group.id, member.id)
+        if int(getattr(ws_now, "session_epoch", 0) or 0) != run_session_epoch:
+            return
+        goal_active = self._is_goal_active(cur)
+        if not goal_active and (
+            getattr(cur, "paused", False)
+            or getattr(cur, "admin_mode", "proactive") != "proactive"
+            or bool(getattr(cur, "admin_converged", False))
+        ):
+            return
+        admin, _reason = self._resolve_usable_admin(cur)
+        if admin is None:
+            return
+        target_msg_id = failure_msg_id if failure_msg_id is not None else trigger_msg.id
+        hint = (
+            f"成员 @{member.id} 在处理 #{target_msg_id} 时最终失败：{getattr(res, 'error_summary', None) or '执行失败'}。\n"
+            "请审阅当前进展并决定：重试/改派其他成员/说明阻塞等待群主拍板；不要擅自重放有副作用的操作。"
+        )
+        await self._dispatch_goal_admin(
+            cur.id,
+            target_msg_id,
+            chain_id=run.chain_id,
+            hop=run.hop + 1,
+            hint=hint,
+        )
+
     async def _pause_goal_for_cap(
         self,
         group_id: str,
@@ -290,6 +350,7 @@ class GroupScheduler:
             chain_id=chain_id,
             hop=hop,
             model_used=admin_member.effective_model,
+            admin_review_hint=hint,
         )
         handle = ActiveRunHandle(run_id=run.id, group_id=group_id, member_id=admin_member.id)
         self._active_runs[run.id] = handle
@@ -678,7 +739,9 @@ class GroupScheduler:
             return existing
         group = self.store.get_group(old.group_id)
         member = self.store.get_member_view(old.group_id, old.member_id)
-        if not group or not member:
+        if not group or not member or not member.effective_enabled or member.adapter_type != "cli_worker":
+            return None
+        if not any(m.id == member.id for m in self.store.list_group_members(old.group_id)):
             return None
         run = self.store.create_run(
             group_id=old.group_id,
@@ -688,12 +751,22 @@ class GroupScheduler:
             hop=old.hop,
             model_used=member.effective_model,
             retry_of_run_id=old.id,
+            admin_review_hint=old.admin_review_hint,
+            roundtable_hint=old.roundtable_hint,
         )
         handle = ActiveRunHandle(run_id=run.id, group_id=old.group_id, member_id=old.member_id)
         self._active_runs[run.id] = handle
         await self.bus.publish("run_updated", run.model_dump(), group_id=old.group_id)
         await self._enqueue_member_run(old.group_id, old.member_id, run.id)
-        handle.task = self._spawn(self._execute_run(run.id, old.trigger_msg_id, handle))
+        handle.task = self._spawn(
+            self._execute_run(
+                run.id,
+                old.trigger_msg_id,
+                handle,
+                admin_review_hint=old.admin_review_hint,
+                roundtable_hint=old.roundtable_hint,
+            )
+        )
         return run
 
     async def cancel_run(self, run_id: str) -> bool:
@@ -734,6 +807,7 @@ class GroupScheduler:
             chain_id=f"nudge-{uuid.uuid4().hex[:8]}",
             hop=0,
             model_used=admin_member.effective_model,
+            admin_review_hint=hint,
         )
         handle = ActiveRunHandle(run_id=run.id, group_id=group_id, member_id=admin_member.id)
         self._active_runs[run.id] = handle
@@ -1123,6 +1197,38 @@ class GroupScheduler:
                                 if cleared is not False:
                                     await self._publish_session_updated(group.id, member.id)
 
+                    # Retry transient failures (429/5xx/network) up to twice; never timeout/cancel/session_invalid.
+                    if not res.ok and not res.cancelled and not res.timed_out and not res.session_invalid:
+                        for attempt, delay in enumerate((0.5, 1.5), start=1):
+                            if not self._is_recoverable_failure(res):
+                                break
+                            if handle.cancel_event.is_set():
+                                res = RunResult(ok=False, cancelled=True, error_summary="用户取消了本次运行")
+                                break
+                            try:
+                                await asyncio.wait_for(handle.cancel_event.wait(), timeout=delay)
+                                res = RunResult(ok=False, cancelled=True, error_summary="用户取消了本次运行")
+                                break
+                            except asyncio.TimeoutError:
+                                pass
+                            cur_ws = self.store.get_worker_session(group.id, member.id)
+                            if int(getattr(cur_ws, "session_epoch", 0) or 0) != run_session_epoch:
+                                break
+                            cur_group_check = self.store.get_group(group.id)
+                            if not cur_group_check or int(getattr(cur_group_check, "goal_epoch", 0) or 0) != run_goal_epoch:
+                                break
+                            cur_member = self.store.get_member_view(group.id, member.id)
+                            if (
+                                not cur_member
+                                or not cur_member.effective_enabled
+                                or not any(m.id == member.id for m in self.store.list_group_members(group.id))
+                            ):
+                                break
+                            await emit_forced(f"瞬时失败，第 {attempt} 次重试中…", draft_text="")
+                            res = await adapter.run(req)
+                            if res.ok or res.cancelled or res.timed_out or res.session_invalid:
+                                break
+
                     if res.cancelled:
                         stream_closed = True
                         await emit_forced("已取消", draft_text="", done=True, trace=res.trace or None)
@@ -1173,6 +1279,11 @@ class GroupScheduler:
                             metadata=err_meta,
                         )
                         await self.bus.publish("message", err_msg.model_dump(), group_id=group.id)
+                        await self._notify_admin_on_failure(
+                            group, member, trigger_msg, run, res,
+                            run_session_epoch=run_session_epoch,
+                            failure_msg_id=err_msg.id,
+                        )
                         await self._finish_member_run(group.id, member.id, run_id, "error")
                         return
 
@@ -1923,6 +2034,7 @@ class GroupScheduler:
                     chain_id=chain_id,
                     hop=step_idx,
                     model_used=member.effective_model,
+                    roundtable_hint=hint,
                 )
                 handle = ActiveRunHandle(run_id=run.id, group_id=group_id, member_id=member.id)
                 self._active_runs[run.id] = handle
