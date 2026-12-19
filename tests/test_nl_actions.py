@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -455,21 +456,35 @@ async def test_high_risk_confirmation_guard(tmp_path: Path):
         assert res[0]["ok"] is True
         assert store.get_group(group.id).access_mode == "workspace_write"
 
-        # 4. Succeeds with confirmed:true AND human confirmation
+        # One explicit owner confirmation per action, never a blanket approval.
+        async def invoke(action, text):
+            msg = store.append_message(group_id=group.id, sender_id="user", sender_type="human",
+                                       content=text, mentions=["agy"], chain_id="confirm", hop=0)
+            result = await execute_actions(scheduler, group.id, [action], admin_member_id="agy",
+                                           latest_human_text=text, trigger_msg_id=msg.id)
+            return result[0]
+
+        async def approve(action):
+            request = await invoke(action, "request")
+            assert request["status"] == "needs_confirmation"
+            raw = store.get_pending_action_json(group.id)
+            assert raw, "missing pending action"
+            pending = json.loads(raw)
+            cid = pending["id"]
+            assert pending["op"] == action["op"]
+            result = await invoke(dict(action, confirmed=True, confirm_id=cid), f"确认 #{cid}")
+            assert result["ok"], result
+            return result
+
+        access = {"op": "set_access_mode", "access_mode": "full_access"}
+        assert not (await invoke(dict(access, confirmed=True), "确认"))["ok"]
+        assert store.get_group(group.id).access_mode == "workspace_write"
+
         async def _confirm_all():
-            res = await execute_actions(
-                scheduler,
-                group.id,
-                [
-                    {"op": "set_access_mode", "access_mode": "full_access", "confirmed": True},
-                    {"op": "delete_file", "attachment_id": "att-1", "confirmed": True},
-                    {"op": "delete_member", "member_id": "temp", "confirmed": True},
-                    {"op": "delete_group", "group_id": other_group.id, "confirmed": True},
-                ],
-                admin_member_id="agy",
-                latest_human_text="确认",
-            )
-            assert all(r["ok"] is True for r in res), res
+            await approve(access)
+            await approve({"op": "delete_file", "attachment_id": "att-1"})
+            await approve({"op": "delete_member", "member_id": "temp"})
+            await approve({"op": "delete_group", "group_id": other_group.id})
 
         events = await _collect_events(bus, _confirm_all)
         event_names = {e[0] for e in events}
@@ -483,15 +498,8 @@ async def test_high_risk_confirmation_guard(tmp_path: Path):
         assert store.get_group(other_group.id) is None
 
         # 5. Deferred delete of CURRENT group
-        res = await execute_actions(
-            scheduler,
-            group.id,
-            [{"op": "delete_group", "confirmed": True}],
-            admin_member_id="agy",
-            latest_human_text="删吧",
-        )
-        assert res[0]["ok"] is True and res[0]["status"] == "scheduled"
-        await asyncio.sleep(0.12)
+        result = await approve({"op": "delete_group"})
+        assert result["status"] == "scheduled"
         await _wait_idle(scheduler)
         assert store.get_group(group.id) is None
     finally:
@@ -574,24 +582,18 @@ async def test_scheduler_admin_vs_non_admin_action_execution(tmp_path: Path):
         sys_pills = [m.content for m in store.list_messages(group.id) if m.msg_type == "system"]
         assert any("高风险操作需群主确认" in p for p in sys_pills)
 
-        # 4. High-risk succeeds on next turn when human replies 确认
+        # Confirm the exact pending request displayed to the owner.
+        raw = store.get_pending_action_json(group.id)
+        assert raw, "missing pending action"
+        pending = json.loads(raw)
+        cid = pending["id"]
+        assert any(cid in pill for pill in sys_pills)
         m_risk2 = store.append_message(
-            group_id=group.id,
-            sender_id="user",
-            sender_type="human",
-            msg_type="chat",
-            content="@agy 确认（删掉临时群 / 切换权限）",
-            mentions=["agy"],
-            chain_id="c4",
-            hop=0,
+            group_id=group.id, sender_id="user", sender_type="human", msg_type="chat",
+            content=f"@agy 确认 #{cid}", mentions=["agy"], chain_id="c4", hop=0,
         )
-        # Note: exact short confirmation without extra sentence
-        store.update_message_content(m_risk2.id, "@agy 确认", mentions=["agy"])
-        m_risk2 = store.get_message(m_risk2.id)
-        # Update handler for this turn to emit confirmed:true
-        scheduler.adapters["agy"].handler = (
-            lambda req: '已执行。\n[[ACTION: {"op": "set_access_mode", "access_mode": "full_access", "confirmed": true}]]'
-        )
+        action = dict(op="set_access_mode", access_mode="full_access", confirmed=True, confirm_id=cid)
+        scheduler.adapters["agy"].handler = lambda req: "OK [[ACTION: " + json.dumps(action) + "]]"
         await scheduler.handle_new_message(m_risk2)
         await _wait_idle(scheduler)
         assert store.get_group(group.id).access_mode == "full_access"

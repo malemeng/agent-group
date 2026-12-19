@@ -157,7 +157,7 @@ def _build_nl_actions_protocol() -> str:
         "- 成员：`add_member_to_group`(member_id)｜`remove_member_from_group`(member_id)｜`set_member_model`(member_id,model,scope=\"group\"|\"global\")｜`set_member_title`(member_id,title)｜`set_member_role`(member_id,role_prompt)｜`reset_member_session`(member_id)\n"
         "- 通讯录：`create_member`(id,display_name,harness,model?,group_title?,role_prompt?,api_base?,api_key_env?)｜`clone_member`(source_id,new_id,display_name?,model?,role_prompt?)\n"
         "- 高风险（必先确认）：`delete_group`(group_id?)｜`delete_member`(member_id)｜`delete_file`(attachment_id)｜`set_access_mode`→`full_access`\n"
-        "- 规则：高风险操作**首轮严禁附带标签**，必须先复述具体对象与风险并请群主回复「确认」；仅在群主下一条明确确认后，才输出带 `\"confirmed\": true` 的标签执行。"
+        "- 规则：高风险操作首次提交不要带 `confirmed`；系统会生成一个确认号（`确认 #xxxxxx`）并只按当时参数快照授权。必须等群主在消息里明确回复「确认 #xxxxxx」后，管理员再次提交同一操作并附 `\"confirm_id\": \"xxxxxx\"` 才会执行；确认号 10 分钟过期、一次性使用，裸「确认」或改参数均无效。"
     )
 
 
@@ -167,7 +167,7 @@ def _build_admin_instructions(admin_mode: str) -> str:
         f"【群管理员职责｜{mode_label}】\n"
         "你当前是本群的「群管理员」。\n"
         "- 职责：负责拆解需求、点名员工分工（在正文里使用 @成员id 唤醒对方）、跟进讨论进度、检查遗漏并做阶段性收口总结；并在群主明确要求时通过下方 `[[ACTION: {...}]]` 协议代为执行群管理与配置指令。\n"
-        "- 权限边界：未收到群主明确要求前严禁擅自改动群配置、成员或权限；涉及高风险操作必须先复述风险并等待群主回复「确认」一次后再带 `\"confirmed\": true` 执行。\n"
+        "- 权限边界：未收到群主明确要求前严禁擅自改动群配置、成员或权限；涉及高风险操作必须先复述风险，由群主在消息中回复带确认号的「确认 #xxxxxx」后，再附 `\"confirm_id\"` 一次性执行，不得复用或篡改已授权参数。\n"
         "- 收口准则：若目标已达成、已有明确可执行结论，或关键分歧需要群主拍板，请明确写出“结论已收敛，请群主拍板”，并且**不要**再 @ 其他人。"
     )
 

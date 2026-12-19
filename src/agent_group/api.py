@@ -271,6 +271,10 @@ def create_app(
                 view = store.get_member_view(group_id, mid)
                 if not view:
                     raise HTTPException(404, "该成员不在当前群聊中")
+                if not view.effective_enabled:
+                    raise HTTPException(400, "不能任命已禁用的成员为群管理员")
+                if view.adapter_type != "cli_worker":
+                    raise HTTPException(400, "只能任命可自动运行的 Worker 成员为群管理员")
                 updated = store.update_group(
                     group_id,
                     GroupUpdate(admin_member_id=mid, admin_mode=new_mode),

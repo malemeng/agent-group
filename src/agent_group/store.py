@@ -136,6 +136,10 @@ CREATE TABLE IF NOT EXISTS groups (
     goal_round INTEGER NOT NULL DEFAULT 0,
     goal_max_rounds INTEGER NOT NULL DEFAULT 40,
     goal_summary TEXT NOT NULL DEFAULT '',
+    goal_epoch INTEGER NOT NULL DEFAULT 0,
+    goal_nudge_count INTEGER NOT NULL DEFAULT 0,
+    pending_action_json TEXT,
+    admin_converged INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -322,6 +326,10 @@ class GroupStore:
                 ("goal_round", "INTEGER NOT NULL DEFAULT 0"),
                 ("goal_max_rounds", "INTEGER NOT NULL DEFAULT 40"),
                 ("goal_summary", "TEXT NOT NULL DEFAULT ''"),
+                ("goal_epoch", "INTEGER NOT NULL DEFAULT 0"),
+                ("goal_nudge_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("pending_action_json", "TEXT"),
+                ("admin_converged", "INTEGER NOT NULL DEFAULT 0"),
             ],
             "members": [
                 ("group_title", "TEXT NOT NULL DEFAULT '群友'"),
@@ -774,6 +782,10 @@ class GroupStore:
             goal_round=int(row["goal_round"] or 0),
             goal_max_rounds=max(1, int(row["goal_max_rounds"] or 40)),
             goal_summary=row["goal_summary"] or "",
+            goal_epoch=int(row["goal_epoch"] or 0) if "goal_epoch" in row.keys() else 0,
+            goal_nudge_count=int(row["goal_nudge_count"] or 0) if "goal_nudge_count" in row.keys() else 0,
+            pending_action_json=row["pending_action_json"] if "pending_action_json" in row.keys() else None,
+            admin_converged=bool(row["admin_converged"]) if "admin_converged" in row.keys() else False,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -990,6 +1002,10 @@ class GroupStore:
                     goal_max_rounds = ?,
                     goal_summary = '',
                     admin_member_id = ?,
+                    goal_epoch = goal_epoch + 1,
+                    goal_nudge_count = 0,
+                    admin_converged = 0,
+                    pending_action_json = NULL,
                     paused = 0,
                     paused_trigger_msg_id = NULL,
                     relay_hop_offset = 0,
@@ -1046,16 +1062,110 @@ class GroupStore:
             conn.execute(f"UPDATE groups SET {', '.join(fields)} WHERE id = ?", params)
         return self.get_group(group_id)
 
-    def increment_goal_round(self, group_id: str) -> Group | None:
+    def increment_goal_round(self, group_id: str, *, expected_epoch: int | None = None) -> Group | None:
+        """Count a successful goal round; with expected_epoch, CAS against goal switches/caps."""
         now = utc_now()
         with self._tx() as conn:
-            cur = conn.execute(
-                "UPDATE groups SET goal_round = goal_round + 1, updated_at = ? WHERE id = ?",
-                (now, group_id),
-            )
+            if expected_epoch is None:
+                cur = conn.execute(
+                    "UPDATE groups SET goal_round = goal_round + 1, updated_at = ? WHERE id = ?",
+                    (now, group_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE groups SET goal_round = goal_round + 1, updated_at = ?
+                    WHERE id = ? AND goal_status = 'running' AND paused = 0
+                      AND goal_epoch = ? AND goal_round < goal_max_rounds
+                    """,
+                    (now, group_id, expected_epoch),
+                )
             if cur.rowcount == 0:
                 return None
         return self.get_group(group_id)
+
+    def reset_goal_nudge(self, group_id: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE groups SET goal_nudge_count = 0, updated_at = ? WHERE id = ?",
+                (utc_now(), group_id),
+            )
+
+    def increment_goal_nudge(self, group_id: str, *, expected_epoch: int | None = None) -> int | None:
+        now = utc_now()
+        with self._tx() as conn:
+            if expected_epoch is None:
+                cur = conn.execute(
+                    "UPDATE groups SET goal_nudge_count = goal_nudge_count + 1, updated_at = ? WHERE id = ?",
+                    (now, group_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE groups SET goal_nudge_count = goal_nudge_count + 1, updated_at = ? "
+                    "WHERE id = ? AND goal_epoch = ?",
+                    (now, group_id, expected_epoch),
+                )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT goal_nudge_count FROM groups WHERE id = ?", (group_id,)
+            ).fetchone()
+            return int(row["goal_nudge_count"]) if row else None
+
+    def set_admin_converged(self, group_id: str, converged: bool) -> Group | None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE groups SET admin_converged = ?, updated_at = ? WHERE id = ?",
+                (1 if converged else 0, utc_now(), group_id),
+            )
+        return self.get_group(group_id)
+
+    def set_pending_action(self, group_id: str, raw_json: str | None) -> bool:
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE groups SET pending_action_json = ?, updated_at = ? WHERE id = ?",
+                (raw_json, utc_now(), group_id),
+            )
+            return cur.rowcount > 0
+
+    def get_pending_action_json(self, group_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT pending_action_json FROM groups WHERE id = ?", (group_id,)
+            ).fetchone()
+            return row["pending_action_json"] if row else None
+
+    def consume_pending_action(
+        self, group_id: str, pending_id: str, *, now: str | None = None
+    ) -> dict[str, Any] | None:
+        """Atomically consume a pending high-risk action: id + TTL check + one-shot CAS clear."""
+        now_s = now or utc_now()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT pending_action_json FROM groups WHERE id = ?", (group_id,)
+            ).fetchone()
+            raw = row["pending_action_json"] if row else None
+            if not raw:
+                return None
+            try:
+                data = json.loads(raw)
+            except Exception:
+                return None
+            if not isinstance(data, dict):
+                return None
+            if str(data.get("id") or "").lower() != str(pending_id or "").lower():
+                return None
+            expires = str(data.get("expires_at") or "")
+            if not expires or expires <= now_s:
+                return None
+            cur = conn.execute(
+                "UPDATE groups SET pending_action_json = NULL, updated_at = ? "
+                "WHERE id = ? AND pending_action_json = ?",
+                (now_s, group_id, raw),
+            )
+            if cur.rowcount == 0:
+                return None
+            return data
 
     def delete_group(self, group_id: str) -> bool:
         with self._tx() as conn:

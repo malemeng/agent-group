@@ -70,6 +70,10 @@ class Group(BaseModel):
     goal_round: int = 0
     goal_max_rounds: int = 40
     goal_summary: str = ""
+    goal_epoch: int = 0
+    goal_nudge_count: int = 0
+    pending_action_json: str | None = None
+    admin_converged: bool = False
     created_at: str
     updated_at: str
 

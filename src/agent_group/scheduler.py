@@ -104,7 +104,6 @@ class GroupScheduler:
         self._member_status: dict[tuple[str, str], tuple[str, str | None]] = {}
         self._health_cache: dict[str, AdapterHealth] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
-        self._consecutive_admin_nudges: dict[str, int] = {}
 
     def _supports_kwarg(self, fn: Any, name: str) -> bool:
         try:
@@ -187,7 +186,6 @@ class GroupScheduler:
             self._member_status.pop(key, None)
         for key in [k for k in self._member_runs if k[0] == group_id]:
             self._member_runs.pop(key, None)
-        self._consecutive_admin_nudges.pop(group_id, None)
 
     def _is_goal_active(self, group: Any) -> bool:
         return bool(
@@ -196,6 +194,42 @@ class GroupScheduler:
             and getattr(group, "goal_status", "idle") == "running"
             and not group.paused
         )
+
+    def _resolve_usable_admin(self, group: Any) -> tuple[MemberView | None, str | None]:
+        admin_id = getattr(group, "admin_member_id", None)
+        if not admin_id:
+            return None, "当前群尚未任命群管理员"
+        view = self.store.get_member_view(group.id, admin_id)
+        if not view:
+            return None, f"群管理员 @{admin_id} 不在当前群聊中"
+        if not view.effective_enabled:
+            return None, f"群管理员 @{admin_id} 已被禁用"
+        if view.adapter_type != "cli_worker":
+            return None, f"群管理员 @{admin_id} 不是可自动运行的 Worker"
+        return view, None
+
+    async def _notify_admin_unavailable(self, group: Any, reason: str) -> None:
+        if self._is_goal_active(group):
+            updated = self.store.update_goal_state(group.id, goal_status="waiting_user", paused=True)
+            content = f"⚠️ 群管理员不可用：{reason}；目标已暂停，请群主重新任命或启用管理员后回复继续。"
+            meta = {"reason": "admin_unavailable", "goal_status": "waiting_user"}
+        else:
+            updated = None
+            content = f"⚠️ 群管理员不可用：{reason}；请群主重新任命或启用管理员。"
+            meta = {"reason": "admin_unavailable"}
+        sys_msg = self.store.append_message(
+            group_id=group.id,
+            sender_id="system",
+            sender_type="system",
+            msg_type="system",
+            content=content,
+            chain_id=f"adm-warn-{uuid.uuid4().hex[:6]}",
+            hop=0,
+            metadata=meta,
+        )
+        await self.bus.publish("message", sys_msg.model_dump(), group_id=group.id)
+        if updated is not None:
+            await self.bus.publish("group_updated", updated.model_dump(), group_id=group.id)
 
     async def _pause_goal_for_cap(
         self,
@@ -240,10 +274,11 @@ class GroupScheduler:
         hint: str,
     ) -> RunRecord | None:
         group = self.store.get_group(group_id)
-        if not group or not group.admin_member_id:
+        if not group:
             return None
-        admin_member = self.store.get_member_view(group_id, group.admin_member_id)
-        if not admin_member or not admin_member.effective_enabled or admin_member.adapter_type != "cli_worker":
+        admin_member, reason = self._resolve_usable_admin(group)
+        if admin_member is None:
+            await self._notify_admin_unavailable(group, reason or "管理员不可用")
             return None
         existing = self.store.find_active_run(group_id, admin_member.id, trigger_msg_id)
         if existing is not None:
@@ -419,13 +454,24 @@ class GroupScheduler:
         if not group or msg.deleted or msg.msg_type in ("system", "error", "summary"):
             return []
 
+        if getattr(group, "admin_converged", False) and (
+            msg.sender_type == "human"
+            or (
+                getattr(group, "admin_member_id", None)
+                and any(str(m).lower() == str(group.admin_member_id).lower() for m in msg.mentions)
+            )
+        ):
+            updated_conv = self.store.set_admin_converged(group.id, False)
+            if updated_conv is not None:
+                group = updated_conv
+
         resumed_from_waiting = False
         if msg.sender_type == "human" and getattr(group, "goal_status", "idle") == "waiting_user":
             resumed = self.store.update_goal_state(group.id, goal_status="running", paused=False)
             if resumed:
                 group = resumed
                 resumed_from_waiting = True
-                self._consecutive_admin_nudges[group.id] = 0
+                self.store.reset_goal_nudge(group.id)
                 await self.bus.publish("group_updated", group.model_dump(), group_id=group.id)
 
         goal_active = self._is_goal_active(group)
@@ -444,8 +490,39 @@ class GroupScheduler:
                     chosen_admin = None
                     if group.admin_member_id:
                         chosen_admin = next((m for m in enabled_cli if m.id == group.admin_member_id), None)
-                    if not chosen_admin and enabled_cli:
+                        if chosen_admin is None:
+                            # Never silently swap an existing (but unusable) admin.
+                            admin_view = self.store.get_member_view(group.id, group.admin_member_id)
+                            why = (
+                                "已被禁用或不是可自动运行的 Worker"
+                                if admin_view
+                                else "不在当前群聊中"
+                            )
+                            warn = self.store.append_message(
+                                group_id=group.id,
+                                sender_id="system",
+                                sender_type="system",
+                                msg_type="system",
+                                content=f"⚠️ 当前群管理员 @{group.admin_member_id} 不可用（{why}），无法开启目标托管；请群主重新任命管理员后再试。",
+                                chain_id=msg.chain_id,
+                                hop=msg.hop,
+                                metadata={"reason": "admin_unavailable_prefix", "trigger_msg_id": msg.id},
+                            )
+                            await self.bus.publish("message", warn.model_dump(), group_id=group.id)
+                            return []
+                    elif enabled_cli:
                         chosen_admin = enabled_cli[0]
+                        appoint = self.store.append_message(
+                            group_id=group.id,
+                            sender_id="system",
+                            sender_type="system",
+                            msg_type="system",
+                            content=f"👑 自动任命 @{chosen_admin.id} 为群管理员以承接目标托管",
+                            chain_id=msg.chain_id,
+                            hop=msg.hop,
+                            metadata={"reason": "admin_auto_appoint", "member_id": chosen_admin.id},
+                        )
+                        await self.bus.publish("message", appoint.model_dump(), group_id=group.id)
                     if chosen_admin is not None:
                         started = self.store.set_group_goal(
                             group.id,
@@ -456,7 +533,7 @@ class GroupScheduler:
                         if started:
                             group = started
                             goal_active = True
-                            self._consecutive_admin_nudges[group.id] = 0
+                            self.store.reset_goal_nudge(group.id)
                             sys_msg = self.store.append_message(
                                 group_id=group.id,
                                 sender_id="system",
@@ -629,10 +706,11 @@ class GroupScheduler:
     async def trigger_admin_nudge(self, group_id: str) -> RunRecord | None:
         """Manually nudge the group admin to review the latest discussion and advance or conclude."""
         group = self.store.get_group(group_id)
-        if not group or not group.admin_member_id:
+        if not group:
             return None
-        admin_member = self.store.get_member_view(group_id, group.admin_member_id)
-        if not admin_member or not admin_member.effective_enabled or admin_member.adapter_type != "cli_worker":
+        admin_member, reason = self._resolve_usable_admin(group)
+        if admin_member is None:
+            await self._notify_admin_unavailable(group, reason or "管理员不可用")
             return None
         recent = self.store.list_messages(group_id, limit=60)
         trigger_msg = next(
@@ -685,6 +763,8 @@ class GroupScheduler:
             return None
         if speaker_member_id == admin_id or group.paused:
             return None
+        if not goal_active and bool(getattr(group, "admin_converged", False)):
+            return None
         next_hop = reply_msg.hop + 1
         if goal_active:
             if group.goal_round >= group.goal_max_rounds:
@@ -698,8 +778,9 @@ class GroupScheduler:
         else:
             if next_hop > effective_hop_limit(group):
                 return None
-        admin_member = self.store.get_member_view(group.id, admin_id)
-        if not admin_member or not admin_member.effective_enabled or admin_member.adapter_type != "cli_worker":
+        admin_member, admin_reason = self._resolve_usable_admin(group)
+        if admin_member is None:
+            await self._notify_admin_unavailable(group, admin_reason or "管理员不可用")
             return None
         if self.store.find_active_run(group.id, admin_member.id, reply_msg.id) is not None:
             return None
@@ -778,6 +859,7 @@ class GroupScheduler:
 
                     session = self.store.get_worker_session(group.id, member.id)
                     run_session_epoch = int(getattr(session, "session_epoch", 0) or 0) if session else 0
+                    run_goal_epoch = int(getattr(group, "goal_epoch", 0) or 0)
                     use_resume = bool(adapter.supports_session_resume and session and session.native_session_id)
                     session_rebuild_reason: str | None = None
                     old_session_id: str | None = session.native_session_id if session else None
@@ -849,13 +931,9 @@ class GroupScheduler:
                     admin_mode = getattr(group, "admin_mode", "proactive") or "proactive"
                     is_admin = bool(admin_id and member.id == admin_id)
                     goal_active_for_run = (not skip_relay) and self._is_goal_active(group)
-                    if goal_active_for_run:
-                        inc_group = self.store.increment_goal_round(group.id)
-                        if inc_group is not None:
-                            group = inc_group
-                            await self.bus.publish("group_updated", group.model_dump(), group_id=group.id)
-                        if not is_admin:
-                            self._consecutive_admin_nudges[group.id] = 0
+                    if goal_active_for_run and not is_admin:
+                        # A non-admin successful reply means the admin delegated correctly; reset empty-loop guard.
+                        self.store.reset_goal_nudge(group.id)
                     current_header_hash = compute_header_hash(
                         group,
                         member,
@@ -1115,7 +1193,12 @@ class GroupScheduler:
                         await self.bus.publish("run_updated", updated.model_dump(), group_id=group.id)
 
                     cur_group = self.store.get_group(group.id)
-                    goal_still_running = bool(goal_active_for_run and cur_group and self._is_goal_active(cur_group))
+                    goal_epoch_stale = bool(
+                        cur_group and int(getattr(cur_group, "goal_epoch", 0) or 0) != run_goal_epoch
+                    )
+                    goal_still_running = bool(
+                        goal_active_for_run and cur_group and not goal_epoch_stale and self._is_goal_active(cur_group)
+                    )
 
                     # Strip [[ACTION: {...}]] tags from ALL agents; only group admin may execute them.
                     stripped_action_text, raw_actions = extract_actions(res.text)
@@ -1219,6 +1302,13 @@ class GroupScheduler:
                         self._persist_message_metadata(reply_msg.id, reply_msg.metadata)
                     else:
                         await self._publish_session_updated(group.id, member.id)
+                    if goal_active_for_run and not session_stale:
+                        # Count only successful (non-stale) rounds, CAS-protected against goal switches/cap.
+                        inc_group = self.store.increment_goal_round(group.id, expected_epoch=run_goal_epoch)
+                        if inc_group is not None:
+                            cur_group = inc_group
+                            goal_still_running = bool(self._is_goal_active(inc_group))
+                            await self.bus.publish("group_updated", inc_group.model_dump(), group_id=group.id)
                     await self.bus.publish("message", reply_msg.model_dump(), group_id=group.id)
                     await self._finish_member_run(group.id, member.id, run_id, "idle")
 
@@ -1258,7 +1348,12 @@ class GroupScheduler:
                             return reply_msg
                         # Refresh group state after actions (e.g. goal_pause / pause_relay / goal_done)
                         cur_group = self.store.get_group(group.id)
-                        goal_still_running = bool(goal_active_for_run and cur_group and self._is_goal_active(cur_group))
+                        goal_epoch_stale = bool(
+                            cur_group and int(getattr(cur_group, "goal_epoch", 0) or 0) != run_goal_epoch
+                        )
+                        goal_still_running = bool(
+                            goal_active_for_run and cur_group and not goal_epoch_stale and self._is_goal_active(cur_group)
+                        )
 
                     if not skip_relay and is_admin and goal_started_title and not goal_started_by_action:
                         started_g = self.store.set_group_goal(
@@ -1268,7 +1363,9 @@ class GroupScheduler:
                             admin_member_id=member.id,
                         )
                         if started_g:
-                            self._consecutive_admin_nudges[group.id] = 0
+                            cur_group = started_g
+                            goal_still_running = self._is_goal_active(started_g)
+                            self.store.reset_goal_nudge(group.id)
                             sys_msg = self.store.append_message(
                                 group_id=group.id,
                                 sender_id="system",
@@ -1296,7 +1393,7 @@ class GroupScheduler:
                                     goal_summary=clean_goal_text,
                                     paused=False,
                                 )
-                                self._consecutive_admin_nudges.pop(group.id, None)
+                                self.store.reset_goal_nudge(group.id)
                                 sys_msg = self.store.append_message(
                                     group_id=group.id,
                                     sender_id="system",
@@ -1317,7 +1414,7 @@ class GroupScheduler:
                                     goal_status="waiting_user",
                                     paused=True,
                                 )
-                                self._consecutive_admin_nudges.pop(group.id, None)
+                                self.store.reset_goal_nudge(group.id)
                                 sys_msg = self.store.append_message(
                                     group_id=group.id,
                                     sender_id="system",
@@ -1339,7 +1436,7 @@ class GroupScheduler:
                                 if (m.id.lower() in mentions or "all" in mentions or "所有人" in mentions)
                             )
                             if has_valid_delegate:
-                                self._consecutive_admin_nudges[group.id] = 0
+                                self.store.reset_goal_nudge(group.id)
                                 if cur_group.goal_round >= cur_group.goal_max_rounds:
                                     await self._pause_goal_for_cap(
                                         group.id,
@@ -1358,9 +1455,9 @@ class GroupScheduler:
                                         trigger_msg_id=reply_msg.id,
                                     )
                                 else:
-                                    nudges = self._consecutive_admin_nudges.get(group.id, 0)
-                                    if nudges < 1:
-                                        self._consecutive_admin_nudges[group.id] = nudges + 1
+                                    nudge_epoch = int(getattr(cur_group, "goal_epoch", run_goal_epoch) or 0)
+                                    nudges = self.store.increment_goal_nudge(group.id, expected_epoch=nudge_epoch)
+                                    if nudges is not None and nudges <= 1:
                                         nudge_hint = (
                                             f"你刚才的回复 #{reply_msg.id} 既未 @ 任何成员派发任务，也未附带结束/求助信号。"
                                             "请立即严格三选一：\n"
@@ -1376,7 +1473,7 @@ class GroupScheduler:
                                             hint=nudge_hint,
                                         )
                                     else:
-                                        self._consecutive_admin_nudges.pop(group.id, None)
+                                        self.store.reset_goal_nudge(group.id)
                                         updated_g = self.store.update_goal_state(
                                             group.id,
                                             goal_status="waiting_user",
@@ -1399,6 +1496,10 @@ class GroupScheduler:
                             if mentions:
                                 await self.handle_new_message(reply_msg)
                             else:
+                                if is_admin and not goal_active_for_run and admin_mode == "proactive":
+                                    conv = self.store.set_admin_converged(group.id, True)
+                                    if conv is not None:
+                                        await self.bus.publish("group_updated", conv.model_dump(), group_id=group.id)
                                 await self._maybe_dispatch_admin_review(reply_msg, member.id)
                     return reply_msg
         except Exception as exc:
@@ -1505,7 +1606,6 @@ class GroupScheduler:
         )
         if not updated_group:
             raise ValueError("群聊不存在")
-        self._consecutive_admin_nudges[group_id] = 0
         await self.bus.publish("group_updated", updated_group.model_dump(), group_id=group_id)
 
         chain_id = f"goal-{uuid.uuid4().hex[:8]}"
@@ -1563,7 +1663,7 @@ class GroupScheduler:
             sys_text = "⏸ 已暂停目标托管"
         elif action == "done":
             updated = self.store.update_goal_state(group_id, goal_status="done", paused=False)
-            self._consecutive_admin_nudges.pop(group_id, None)
+            self.store.reset_goal_nudge(group_id)
             sys_text = "🎯 目标已标记完成"
         elif action == "clear":
             updated = self.store.update_goal_state(
@@ -1575,7 +1675,7 @@ class GroupScheduler:
                 goal_summary="",
                 paused=False,
             )
-            self._consecutive_admin_nudges.pop(group_id, None)
+            self.store.reset_goal_nudge(group_id)
             sys_text = "已清除托管目标"
         elif action == "resume":
             if not group.active_goal:
@@ -1583,7 +1683,7 @@ class GroupScheduler:
             if group.goal_round >= group.goal_max_rounds:
                 raise ValueError("已达到目标托管轮数上限，请使用「继续」增加轮数")
             updated = self.store.update_goal_state(group_id, goal_status="running", paused=False)
-            self._consecutive_admin_nudges[group_id] = 0
+            self.store.reset_goal_nudge(group_id)
             sys_text = "▶️ 已恢复目标托管"
         elif action == "extend":
             if not group.active_goal:
@@ -1596,7 +1696,6 @@ class GroupScheduler:
                 goal_status="running",
                 paused=False,
             )
-            self._consecutive_admin_nudges[group_id] = 0
             actual_max = updated.goal_max_rounds if updated else new_max
             sys_text = f"🎯 已延续目标托管（+{inc} 轮，当前上限 {actual_max} 轮）"
         else:

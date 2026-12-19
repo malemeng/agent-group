@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -411,14 +412,74 @@ async def execute_actions(
             outcomes.append(_outcome(op or "unknown", False, "error", summary))
             continue
 
-        # High-risk one-step human confirmation guard
+        # High-risk guard: bound to a stored pending action + human confirmation carrying its id.
         if _is_high_risk(op, raw_action):
-            is_flag_confirmed = raw_action.get("confirmed") is True
-            if not (is_flag_confirmed and human_confirmed):
+            pending_id = str(raw_action.get("confirm_id") or "").strip()
+            if pending_id:
+                consumer = getattr(scheduler.store, "consume_pending_action", None)
+                pending = None
+                # Strict whole-sentence whitelist: optional leading @mention, then one of the
+                # confirmation verbs, the exact id, and nothing but trailing punctuation.
+                # Any prefix/suffix (不/不要/拒绝/取消/多余字符…) fails the fullmatch.
+                stripped = re.sub(
+                    r"^(?:\s*@[A-Za-z0-9_-]+\s*)+", "", (latest_human_text or "").strip()
+                ).strip()
+                strict_match = re.fullmatch(
+                    r"(?:确认|确定|同意|批准|执行|confirm|approve|yes|ok)"
+                    r"\s*[#＃]?\s*(" + re.escape(pending_id) + r")\s*[。.!！]*",
+                    stripped,
+                    flags=re.IGNORECASE,
+                )
+                if strict_match and callable(consumer):
+                    pending = consumer(group_id, pending_id)
+                if pending is not None and str(pending.get("op") or "") == op:
+                    # Trust only the stored params snapshot; ignore any re-supplied params.
+                    raw_action = dict(pending.get("params") or {})
+                    raw_action["op"] = op
+                else:
+                    summary = (
+                        f"⚠️ 高风险操作确认无效（确认号 #{pending_id} 不存在、已过期、"
+                        f"已使用，或未出现在群主确认消息中）：{op}"
+                    )
+                    await _emit_pill(
+                        scheduler,
+                        group_id,
+                        summary,
+                        chain_id=eff_chain_id,
+                        hop=hop,
+                        metadata={
+                            "action": op,
+                            "status": "error",
+                            "pending_id": pending_id,
+                            "trigger_msg_id": trigger_msg_id,
+                        },
+                    )
+                    outcomes.append(_outcome(op, False, "error", summary))
+                    continue
+            else:
                 desc = _describe_high_risk(scheduler, group_id, op, raw_action)
+                params = {k: v for k, v in raw_action.items() if k not in ("confirmed", "confirm_id")}
+                new_pending_id = uuid.uuid4().hex[:6]
+                now_dt = datetime.now(timezone.utc)
+                created_at = now_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                expires_at = (now_dt + timedelta(minutes=10)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                payload = {
+                    "id": new_pending_id,
+                    "op": op,
+                    "params": params,
+                    "summary": desc,
+                    "requested_by_admin": admin_member_id,
+                    "requested_msg_id": trigger_msg_id,
+                    "created_at": created_at,
+                    "expires_at": expires_at,
+                }
+                setter = getattr(scheduler.store, "set_pending_action", None)
+                if callable(setter):
+                    setter(group_id, json.dumps(payload, ensure_ascii=False))
                 summary = (
-                    f"⚠️ 高风险操作需群主确认：{desc}"
-                    "（请管理员先复述风险，等群主回复「确认」后带 confirmed:true 执行）"
+                    f"⚠️ 高风险操作需群主确认：{desc}\n"
+                    f"请群主回复「确认 #{new_pending_id}」（10 分钟内有效）；"
+                    f"管理员复核时须带 confirm_id=\"{new_pending_id}\"，仅按本次授权参数执行。"
                 )
                 await _emit_pill(
                     scheduler,
@@ -429,10 +490,21 @@ async def execute_actions(
                     metadata={
                         "action": op,
                         "status": "needs_confirmation",
+                        "pending_id": new_pending_id,
+                        "expires_at": expires_at,
                         "trigger_msg_id": trigger_msg_id,
                     },
                 )
-                outcomes.append(_outcome(op, False, "needs_confirmation", summary))
+                outcomes.append(
+                    _outcome(
+                        op,
+                        False,
+                        "needs_confirmation",
+                        summary,
+                        pending_id=new_pending_id,
+                        expires_at=expires_at,
+                    )
+                )
                 continue
 
         try:
