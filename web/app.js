@@ -1714,15 +1714,179 @@
     }
   }
 
-  // ── Secondary Views ────────────────────────────────────────────────────────
+  // ── Secondary Views & Customizable Shortcuts ───────────────────────────────
+
+  const SHORTCUTS_STORAGE_KEY = "agent_group_shortcuts_v1";
+  const MODIFIER_CODES = new Set([
+    "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight",
+    "AltLeft", "AltRight", "MetaLeft", "MetaRight", "OSLeft", "OSRight",
+    "CapsLock", "NumLock", "ScrollLock"
+  ]);
+  const SHORTCUT_DEFS = [
+    { id: "openPicker", label: "切群弹窗（K4）", scope: "全局", def: { ctrl: true, alt: true, shift: true, meta: false, code: "KeyO" } },
+    { id: "prevGroup", label: "上一群（旋钮左）", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "BracketLeft" } },
+    { id: "nextGroup", label: "下一群（旋钮右）", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "BracketRight" } },
+    { id: "newGroup", label: "新建群聊", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "KeyN" } },
+    { id: "focusComposer", label: "聚焦输入框（旋钮按下）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "KeyI" } },
+    { id: "sendMessage", label: "发送消息（K2）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "Enter" } },
+    { id: "nudgeAdmin", label: "催更管理员（K3）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "KeyG" } }
+  ];
+  const isFunctionKey = (code) => /^F([1-9]|1[0-9]|2[0-4])$/.test(String(code || ""));
+  const isBrowserRiskFKey = (b) => !!b && !b.ctrl && !b.alt && !b.shift && !b.meta && /^F([1-9]|1[0-2])$/.test(b.code);
+  const ALLOWED_CODE_RE = /^(Key[A-Z]|Digit[0-9]|F([1-9]|1[0-9]|2[0-4])|Enter|NumpadEnter|Space|Tab|Arrow(Up|Down|Left|Right)|BracketLeft|BracketRight|Semicolon|Quote|Comma|Period|Slash|Backslash|Backquote|Minus|Equal)$/;
+  const normalizeBinding = (b) => {
+    if (b === null) return null;
+    if (!b || typeof b !== "object" || typeof b.code !== "string" || !ALLOWED_CODE_RE.test(b.code) || MODIFIER_CODES.has(b.code)) return undefined;
+    const norm = { ctrl: !!b.ctrl, alt: !!b.alt, shift: !!b.shift, meta: !!b.meta, code: b.code };
+    const hasMod = norm.ctrl || norm.alt || norm.shift || norm.meta;
+    if (!hasMod && !isFunctionKey(norm.code)) return undefined;
+    return norm;
+  };
+  const cloneDefaultShortcuts = () => {
+    const out = {};
+    for (const d of SHORTCUT_DEFS) out[d.id] = { ...d.def };
+    return out;
+  };
+  const loadShortcuts = () => {
+    const out = cloneDefaultShortcuts();
+    try {
+      const raw = localStorage.getItem(SHORTCUTS_STORAGE_KEY);
+      if (!raw) return out;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return out;
+      for (const d of SHORTCUT_DEFS) {
+        if (!Object.prototype.hasOwnProperty.call(parsed, d.id)) continue;
+        const norm = normalizeBinding(parsed[d.id]);
+        if (norm !== undefined) out[d.id] = norm;
+      }
+    } catch {}
+    return out;
+  };
+  const saveShortcuts = () => {
+    try { localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(shortcuts)); } catch {}
+  };
+  const bindingKey = (b) => b ? `${b.ctrl ? "C" : ""}${b.alt ? "A" : ""}${b.shift ? "S" : ""}${b.meta ? "M" : ""}:${b.code}` : "";
+  const codeLabel = (code) => {
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    const map = {
+      BracketLeft: "[", BracketRight: "]", Semicolon: ";", Quote: "'",
+      Comma: ",", Period: ".", Slash: "/", Backslash: "\\", Backquote: "`",
+      Minus: "-", Equal: "=", ArrowUp: "↑", ArrowDown: "↓", ArrowLeft: "←", ArrowRight: "→",
+      NumpadEnter: "NumEnter"
+    };
+    return map[code] || code;
+  };
+  const formatBinding = (b) => {
+    if (!b) return "未绑定";
+    const parts = [];
+    if (b.ctrl) parts.push("Ctrl");
+    if (b.alt) parts.push("Alt");
+    if (b.shift) parts.push("Shift");
+    if (b.meta) parts.push("Meta");
+    parts.push(codeLabel(b.code));
+    return parts.join("+");
+  };
+  const matchesBinding = (e, b) => !!b && e.code === b.code && !!e.ctrlKey === b.ctrl && !!e.altKey === b.alt && !!e.shiftKey === b.shift && !!e.metaKey === b.meta;
+  let shortcuts = loadShortcuts();
+  let shortcutRecordingId = null;
+  let shortcutHint = "";
+
+  function cancelShortcutRecording(rerender = false) {
+    if (!shortcutRecordingId && !shortcutHint) return;
+    shortcutRecordingId = null;
+    shortcutHint = "";
+    if (rerender && $("view-settings")?.classList.contains("active")) renderShortcutsPane();
+  }
+
+  function computeShortcutConflicts() {
+    const byKey = new Map();
+    for (const d of SHORTCUT_DEFS) {
+      const k = bindingKey(shortcuts[d.id]);
+      if (!k) continue;
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k).push(d);
+    }
+    const conflicts = {};
+    for (const list of byKey.values()) {
+      if (list.length < 2) continue;
+      for (const d of list) {
+        conflicts[d.id] = list.filter((x) => x.id !== d.id).map((x) => x.label);
+      }
+    }
+    return conflicts;
+  }
+
+  function renderShortcutsPane() {
+    const pane = $("shortcutsPane");
+    if (!pane) return;
+    const conflicts = computeShortcutConflicts();
+    pane.innerHTML = `
+      <div class="shortcuts-card">
+        <div class="shortcuts-head">
+          <div>
+            <strong>快捷键设置（本机浏览器保存）</strong>
+            <div class="shortcuts-desc">点「修改」后直接按键盘或 4KMCH（支持 <code>F13–F24</code> 与组合键，<code>Esc</code> 取消）。聊天视图热键仅在聊天页生效；搜索条打开时自动屏蔽发送与催更，旋钮按下可关搜索并聚焦输入框。</div>
+          </div>
+          <button class="mini-btn" id="resetShortcutsBtn" type="button">恢复默认</button>
+        </div>
+        ${shortcutHint ? `<div class="shortcuts-hint">${esc(shortcutHint)}</div>` : ""}
+        <div class="shortcuts-list">
+          ${SHORTCUT_DEFS.map((d) => {
+            const b = shortcuts[d.id];
+            const isRec = shortcutRecordingId === d.id;
+            const cf = conflicts[d.id];
+            return `
+              <div class="shortcut-row${cf ? " has-conflict" : ""}">
+                <div class="shortcut-info">
+                  <div class="shortcut-label-line">
+                    <span>${esc(d.label)}</span>
+                    <span class="shortcut-scope">${esc(d.scope)}</span>
+                  </div>
+                  ${cf ? `<div class="shortcut-conflict">与「${esc(cf.join("、"))}」冲突（按列表顺序仅首项生效）</div>` : ""}
+                </div>
+                <div class="shortcut-actions">
+                  <span class="shortcut-key${isRec ? " recording" : (!b ? " empty" : "")}">${isRec ? "请按键…" : esc(formatBinding(b))}</span>
+                  <button class="mini-btn" type="button" data-sc-act="record" data-sc-id="${esc(d.id)}">${isRec ? "取消" : "修改"}</button>
+                  <button class="mini-btn" type="button" data-sc-act="clear" data-sc-id="${esc(d.id)}"${!b && !isRec ? " disabled" : ""}>清空</button>
+                </div>
+              </div>`;
+          }).join("")}
+        </div>
+      </div>`;
+    $("resetShortcutsBtn")?.addEventListener("click", () => {
+      shortcuts = cloneDefaultShortcuts();
+      shortcutRecordingId = null;
+      shortcutHint = "";
+      saveShortcuts();
+      renderShortcutsPane();
+    });
+    pane.querySelectorAll("[data-sc-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.scId;
+        const act = btn.dataset.scAct;
+        if (act === "record") {
+          shortcutRecordingId = shortcutRecordingId === id ? null : id;
+          shortcutHint = "";
+        } else if (act === "clear") {
+          shortcuts[id] = null;
+          if (shortcutRecordingId === id) shortcutRecordingId = null;
+          shortcutHint = "";
+          saveShortcuts();
+        }
+        renderShortcutsPane();
+      });
+    });
+  }
 
   function switchView(name) {
+    if (name !== "settings") cancelShortcutRecording(false);
     document.querySelectorAll(".rail-btn[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
     document.querySelectorAll(".view-pane").forEach((p) => p.classList.toggle("active", p.id === `view-${name}`));
     if (name === "contacts") loadAllMembers();
     if (name === "files") loadFiles();
     if (name === "runs") loadRuns();
-    if (name === "settings") loadAdaptersPane();
+    if (name === "settings") { renderShortcutsPane(); loadAdaptersPane(); }
   }
 
   function renderContacts() {
@@ -1960,6 +2124,7 @@
   // ── Modals ─────────────────────────────────────────────────────────────────
 
   function openModal(title, bodyHtml, opts = {}) {
+    cancelShortcutRecording(true);
     if (typeof state.modalCleanup === "function") {
       try { state.modalCleanup(); } catch {}
       state.modalCleanup = null;
@@ -2029,6 +2194,7 @@
 
   function openGroupPicker() {
     if (!$("groupPickerModal")) return;
+    cancelShortcutRecording(true);
     if (!$("modalBackdrop").hidden) closeModal();
     pickerState.open = true;
     pickerState.active = 0;
@@ -3752,6 +3918,8 @@
       await uploadFiles(e.dataTransfer?.files);
     });
 
+    renderShortcutsPane();
+
     // Remote-talk global shortcuts + quick group picker (capture phase)
     $("groupPickerFilter")?.addEventListener("input", (e) => {
       pickerState.active = 0;
@@ -3761,8 +3929,57 @@
     $("groupPickerModal")?.addEventListener("click", (e) => {
       if (e.target === $("groupPickerModal")) closeGroupPicker(true);
     });
+    const hasActiveGroup = () => !!state.currentGroupId && loadedGroupId === state.currentGroupId && !!state.currentGroup;
+    const isChatViewActive = () => !!$("view-chat")?.classList.contains("active");
+    const isSearchOpen = () => !$("inGroupSearchStrip")?.hidden;
+    const matchAction = (e) => {
+      for (const d of SHORTCUT_DEFS) {
+        if (matchesBinding(e, shortcuts[d.id])) return d.id;
+      }
+      return null;
+    };
+
     document.addEventListener("keydown", (e) => {
-      if (e.isComposing || e.repeat || e.keyCode === 229) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (shortcutRecordingId) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+          shortcutRecordingId = null;
+          shortcutHint = "";
+          renderShortcutsPane();
+          return;
+        }
+        if (MODIFIER_CODES.has(e.code)) return;
+        const hasMod = !!(e.ctrlKey || e.altKey || e.shiftKey || e.metaKey);
+        if (!hasMod && !isFunctionKey(e.code)) {
+          shortcutHint = "单键仅支持 F1–F24（推荐 F13–F24）；其他按键请搭配 Ctrl / Alt / Shift。";
+          renderShortcutsPane();
+          return;
+        }
+        const next = normalizeBinding({ ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey, code: e.code });
+        if (!next) {
+          shortcutHint = "暂不支持该按键，请换个按键或按 Esc 取消。";
+          renderShortcutsPane();
+          return;
+        }
+        const savedId = shortcutRecordingId;
+        const nextKey = bindingKey(next);
+        const dup = SHORTCUT_DEFS.find((d) => d.id !== savedId && bindingKey(shortcuts[d.id]) === nextKey);
+        if (dup) {
+          shortcutHint = `与「${dup.label}」冲突，未保存；请换个按键或先清空对方。`;
+          renderShortcutsPane();
+          return;
+        }
+        shortcuts[savedId] = next;
+        saveShortcuts();
+        shortcutRecordingId = null;
+        shortcutHint = isBrowserRiskFKey(next) ? "已保存，注意 F1–F12 单键可能与浏览器热键冲突，推荐改用 F13–F24。" : "";
+        renderShortcutsPane();
+        return;
+      }
+      if (e.repeat) return;
       const mod = e.ctrlKey && e.altKey && !e.metaKey;
       if (pickerState.open) {
         if (e.key === "ArrowDown") { e.preventDefault(); moveGroupPicker(1); return; }
@@ -3777,17 +3994,44 @@
         if (mod) { e.preventDefault(); return; }
         return;
       }
-      if (mod && e.shiftKey && e.code === "KeyO") { e.preventDefault(); openGroupPicker(); return; }
-      if (mod && !e.shiftKey && e.code === "BracketLeft") { e.preventDefault(); cycleGroup(-1); return; }
-      if (mod && !e.shiftKey && e.code === "BracketRight") { e.preventDefault(); cycleGroup(1); return; }
-      if (mod && !e.shiftKey && e.code === "KeyN") {
-        e.preventDefault();
-        if ($("modalBackdrop").hidden) openNewGroupModal();
+      const action = matchAction(e);
+      if (action === "openPicker") { e.preventDefault(); e.stopPropagation(); openGroupPicker(); return; }
+      if (action === "prevGroup") { e.preventDefault(); e.stopPropagation(); cycleGroup(-1); return; }
+      if (action === "nextGroup") { e.preventDefault(); e.stopPropagation(); cycleGroup(1); return; }
+      if (action === "newGroup") {
+        if ($("modalBackdrop").hidden) {
+          e.preventDefault(); e.stopPropagation();
+          openNewGroupModal();
+        }
         return;
+      }
+      if (action && isChatViewActive() && $("modalBackdrop").hidden) {
+        if (action === "focusComposer") {
+          e.preventDefault(); e.stopPropagation();
+          if (isSearchOpen()) {
+            $("inGroupSearchStrip").hidden = true;
+            $("searchResultsDrawer").hidden = true;
+          }
+          $("composerInput")?.focus();
+          return;
+        }
+        if (action === "sendMessage") {
+          e.preventDefault(); e.stopPropagation();
+          if (isSearchOpen()) return;
+          sendMessage();
+          return;
+        }
+        if (action === "nudgeAdmin") {
+          e.preventDefault(); e.stopPropagation();
+          if (isSearchOpen()) return;
+          const btn = $("adminNudgeBtn");
+          if (hasActiveGroup() && state.currentGroup.admin_member_id && btn && !btn.disabled) btn.click();
+          return;
+        }
       }
       if (e.key === "Escape") {
         if (!$("modalBackdrop").hidden) { e.preventDefault(); closeModal(); }
-        else if (!$("inGroupSearchStrip").hidden) {
+        else if (isSearchOpen()) {
           e.preventDefault();
           $("inGroupSearchStrip").hidden = true;
           $("searchResultsDrawer").hidden = true;
