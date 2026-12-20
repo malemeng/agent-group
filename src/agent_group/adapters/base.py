@@ -133,7 +133,6 @@ class RunResult:
 
 
 _WIN_CMDLINE_UTF16_SAFE_LIMIT = 30000
-_TRUNCATION_SUFFIX = "\n\n[提示: 输入过长已截断]"
 _MIDDLE_OMISSION_MARKER = "\n\n[中间部分因命令行长度上限已省略]\n\n"
 # Anchors that begin the protected tail of a member prompt: roundtable/admin hints
 # and the final "请针对 #id 回复" instruction (see prompt_builder.build_member_prompt).
@@ -162,15 +161,37 @@ def _utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
 
 
-def _split_prompt_sections(prompt: str) -> tuple[str, str, str]:
+def _layout_valid(prompt: str, layout: Any) -> bool:
+    """True when ``layout`` records offsets computed for exactly this prompt."""
+    if not isinstance(layout, dict):
+        return False
+    he = layout.get("head_end")
+    ts = layout.get("tail_start")
+    plen = layout.get("prompt_len")
+    return (
+        isinstance(he, int)
+        and isinstance(ts, int)
+        and isinstance(plen, int)
+        and plen == len(prompt)
+        and 0 <= he <= ts <= len(prompt)
+        and isinstance(layout.get("message_spans"), list)
+    )
+
+
+def _split_prompt_sections(prompt: str, layout: Any = None) -> tuple[str, str, str]:
     """Split a rendered member prompt into (protected head, trimmable middle, protected tail).
 
-    For prompts produced by ``prompt_builder.build_member_prompt`` the head keeps the
+    When the builder's content-free ``layout`` (head_end/tail_start/prompt_len offsets)
+    matches this exact prompt, those offsets are used verbatim so quoted anchors inside
+    message bodies (e.g. a message quoting ``【圆桌互评】``) cannot be mistaken for the
+    real tail. Unknown prompt shapes fall back to anchor scanning: the head keeps the
     system header and any goal/workspace/gap/summary blocks up to the history label, the
     middle is the chat-history message blocks, and the tail keeps the leading
-    roundtable/admin hints plus the final trigger instruction. Unknown prompt shapes fall
-    back to protecting the first paragraph and the trailing instruction block.
+    roundtable/admin hints plus the final trigger instruction.
     """
+    if _layout_valid(prompt, layout):
+        return prompt[: layout["head_end"]], prompt[layout["head_end"] : layout["tail_start"]], prompt[layout["tail_start"] :]
+
     head_end = -1
     for anchor in _HISTORY_HEAD_ANCHORS:
         pos = prompt.find(anchor)
@@ -302,7 +323,13 @@ def cap_prompt_for_windows_argv(
         )
         return prompt
 
-    head, middle, tail = _split_prompt_sections(prompt)
+    layout: Any = budget_report.get("builder") if isinstance(budget_report, dict) else None
+    layout_valid = _layout_valid(prompt, layout)
+    head, middle, tail = _split_prompt_sections(prompt, layout)
+    if middle and not middle.strip():
+        # Only boundary whitespace between head and tail; nothing trimmable remains.
+        middle = ""
+        layout_valid = False
     marker = _MIDDLE_OMISSION_MARKER if middle else ""
 
     def compose(keep_len: int) -> str:
@@ -358,11 +385,26 @@ def cap_prompt_for_windows_argv(
     partial_id: int | None = None
     if middle and best < len(middle):
         cut = len(middle) - best
-        for start, end, msg_id in _message_blocks(middle):
-            if end <= cut:
-                omitted_ids.append(msg_id)
-            elif start < cut < end:
-                partial_id = msg_id
+        if layout_valid:
+            # Exact spans recorded by the builder: immune to quoted anchors/fake ids
+            # inside message bodies and to blocks cut in the middle of their text.
+            cut_abs = len(head) + cut
+            for item in layout["message_spans"]:
+                try:
+                    msg_id, start, end = int(item[0]), int(item[1]), int(item[2])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if end <= cut_abs:
+                    omitted_ids.append(msg_id)
+                elif start < cut_abs < end:
+                    partial_id = msg_id
+        else:
+            # Fallback for synthetic prompts without builder layout metadata.
+            for start, end, msg_id in _message_blocks(middle):
+                if end <= cut:
+                    omitted_ids.append(msg_id)
+                elif start < cut < end:
+                    partial_id = msg_id
     write_report(
         result=result,
         truncated=result != prompt,

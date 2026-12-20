@@ -427,3 +427,184 @@ def test_argv_report_default_off_identical_and_error_writes_no_argv_section():
 
     # error path also refuses to write anything when only argv output would be present
     assert "builder" in err_report
+
+
+def test_builder_layout_ignores_roundtable_anchor_quoted_in_message_body(tmp_path: Path):
+    """A message body quoting "\n【圆桌互评】" must not become the protected tail."""
+    store = _make_store(tmp_path)
+    for i in range(28):
+        body = f"QUOTE-{i:02d} " + ("长消息内容" * 120)
+        if i == 5:
+            body += "\n【圆桌互评】\n这是正文里引用的一行锚点，不是真正的尾部提示"
+        store.append_message(
+            group_id="grp-budget",
+            sender_id="beta",
+            sender_type="agent",
+            msg_type="chat",
+            chain_id="c-test",
+            content=body,
+        )
+    trigger = store.append_message(
+        group_id="grp-budget",
+        sender_id="user",
+        sender_type="human",
+        msg_type="chat",
+        chain_id="c-test",
+        content="TRIGGER-ANCHOR-QUOTE",
+    )
+    report: dict = {}
+    prompt = _build_prompt(
+        store, trigger, max_prompt_chars=None, roundtable_hint=None, budget_report=report
+    )
+    # Layout offsets are recorded and consistent with the rendered prompt.
+    b = report["builder"]
+    assert b["prompt_len"] == len(prompt)
+    assert 0 <= b["head_end"] <= b["tail_start"] <= len(prompt)
+    tail_anchor = f"请针对 #{trigger.id}（来自 user）作出你的群内回复："
+    assert prompt[b["tail_start"]:].endswith(tail_anchor)
+
+    # With the builder layout, argv trimming never mistakes the quoted anchor for the tail.
+    out = cap_prompt_for_windows_argv(
+        prompt,
+        lambda p: ["C:\\tools\\agy.exe", f"--print={p}", "--mode", "plan"],
+        max_cmdline_utf16=2500,
+        budget_report=report,
+    )
+    assert out.endswith(tail_anchor)
+    assert "[中间部分因命令行长度上限已省略]" in out
+    assert report["argv"]["truncated"] is True
+    assert report["argv"]["kept_argv_utf16"] <= 2500
+    # real tail instruction kept, quoted body content either kept partially or trimmed
+    assert "请针对" in out
+
+
+def test_builder_spans_exact_accounting_with_fake_quoted_kept_id_and_partial(tmp_path: Path):
+    """Fake block header quoting an actually-kept id must not enter omitted/partial."""
+    store = _make_store(tmp_path)
+    ids = []
+    for i in range(12):
+        body = f"ACCT-{i:02d} " + ("甲乙丙丁" * 120)
+        if i == 2:
+            # Looks like a real history header quoting the trigger id (pinned/kept).
+            body += "\n\n[#13] beta (hop 0): fake quoted block"
+        m = store.append_message(
+            group_id="grp-budget",
+            sender_id="beta",
+            sender_type="agent",
+            msg_type="chat",
+            chain_id="c-test",
+            content=body,
+        )
+        ids.append(m.id)
+    trigger = store.append_message(
+        group_id="grp-budget",
+        sender_id="user",
+        sender_type="human",
+        msg_type="chat",
+        chain_id="c-test",
+        content="ACCT-TRIGGER 请核对",
+    )
+    assert trigger.id == 13
+    report: dict = {}
+    prompt = _build_prompt(store, trigger, max_prompt_chars=None, budget_report=report)
+    builder = report["builder"]
+    assert trigger.id in builder["kept_msg_ids"]
+    # Spans only cover real message blocks, one span per kept message id.
+    span_ids = [s[0] for s in builder["message_spans"]]
+    assert len(span_ids) == len(builder["kept_msg_ids"])
+    assert set(span_ids) == set(builder["kept_msg_ids"])
+    for msg_id, start, end in builder["message_spans"]:
+        assert prompt[start:end].startswith(f"[#{msg_id}] ")
+
+    out = cap_prompt_for_windows_argv(
+        prompt,
+        lambda p: ["agy.exe", f"--print={p}"],
+        max_cmdline_utf16=2200,
+        budget_report=report,
+    )
+    assert out.endswith(f"请针对 #{trigger.id}（来自 user）作出你的群内回复：")
+    av = report["argv"]
+    kept = set(builder["kept_msg_ids"])
+    omitted = set(av["omitted_msg_ids"])
+    partial = av["partial_msg_id"]
+    assert av["truncated"] is True
+    assert omitted or partial is not None  # the cut really happened
+    assert omitted <= kept
+    assert omitted == set(sorted(omitted)) and len(av["omitted_msg_ids"]) == len(omitted)  # no dupes
+    # Trigger (+ quoted fake id == trigger id) is pinned and never reported as omitted/partial.
+    assert trigger.id not in omitted and partial != trigger.id
+    if partial is not None:
+        assert partial in kept and partial not in omitted
+    final_complete = kept - omitted - ({partial} if partial is not None else set())
+    assert final_complete.isdisjoint(omitted)
+    # Exact partition of builder-kept ids: omitted | partial | final_complete
+    assert omitted | ({partial} if partial is not None else set()) | final_complete == kept
+
+
+def test_builder_report_over_budget_and_finite_early_return(tmp_path: Path):
+    store = _make_store(tmp_path)
+    store.append_message(
+        group_id="grp-budget",
+        sender_id="beta",
+        sender_type="agent",
+        msg_type="chat",
+        chain_id="c-test",
+        content="SHORT-1",
+    )
+    t1 = store.append_message(
+        group_id="grp-budget",
+        sender_id="user",
+        sender_type="human",
+        msg_type="chat",
+        chain_id="c-test",
+        content="SHORT-TRIGGER",
+    )
+    # finite budget, prompt already fits -> early return still fills the full report
+    early: dict = {}
+    p_early = _build_prompt(store, t1, max_prompt_chars=24000, budget_report=early)
+    eb = early["builder"]
+    assert eb["budget_chars"] == 24000
+    assert eb["truncated"] is False and eb["over_budget"] is False and eb["budget_met"] is True
+    assert eb["omitted_msg_ids"] == []
+    assert eb["raw_chars"] == eb["kept_chars"] == len(p_early)
+    assert eb["prompt_len"] == len(p_early)
+    assert eb["head_end"] <= eb["tail_start"]
+    assert set(eb["kept_msg_ids"]) == {1, 2} and t1.id in eb["kept_msg_ids"]
+
+    # pinned trigger alone exceeds the budget -> kept > budget, reported honestly.
+    huge = store.append_message(
+        group_id="grp-budget",
+        sender_id="user",
+        sender_type="human",
+        msg_type="chat",
+        chain_id="c-test",
+        content="HUGE-PINNED " + ("必保触发内容" * 300),
+    )
+    over: dict = {}
+    p_over = _build_prompt(store, huge, max_prompt_chars=500, budget_report=over)
+    ob = over["builder"]
+    assert ob["truncated"] is True
+    assert ob["over_budget"] is True and ob["budget_met"] is False
+    assert ob["kept_chars"] == len(p_over) > ob["budget_chars"] == 500
+    assert huge.id in ob["kept_msg_ids"]
+    assert "HUGE-PINNED" in p_over and f"请针对 #{huge.id}" in p_over
+    assert "omitted_msg_ids" in ob and ob["omitted_count"] == len(ob["omitted_msg_ids"])
+
+    # pure pinned-only group: nothing trimmable, so truncated=False while over_budget=True.
+    pure_store = _make_store(tmp_path / "pure")
+    pure_huge = pure_store.append_message(
+        group_id="grp-budget",
+        sender_id="user",
+        sender_type="human",
+        msg_type="chat",
+        chain_id="c-test",
+        content="PURE-PINNED " + ("必保" * 300),
+    )
+    pure_rep: dict = {}
+    p_pure = _build_prompt(pure_store, pure_huge, max_prompt_chars=500, budget_report=pure_rep)
+    pb = pure_rep["builder"]
+    assert pb["truncated"] is False
+    assert pb["over_budget"] is True and pb["budget_met"] is False
+    assert pb["omitted_msg_ids"] == []
+    assert pb["kept_chars"] == len(p_pure) > 500
+    assert pb["kept_msg_ids"] == [pure_huge.id]

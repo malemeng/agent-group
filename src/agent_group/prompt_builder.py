@@ -310,6 +310,84 @@ def _assemble_prompt(header_block: str, segments: list[Any]) -> str:
     return header_block + "\n\n" + "\n\n".join(parts)
 
 
+def _kept_parts(
+    segments: list[dict[str, Any]],
+    keep: list[bool],
+) -> list[tuple[str, dict[str, Any] | None]]:
+    """Materialize kept segments plus omission markers, preserving order."""
+    parts: list[tuple[str, dict[str, Any] | None]] = []
+    i = 0
+    n = len(segments)
+    while i < n:
+        if keep[i]:
+            parts.append((str(segments[i]["text"]), segments[i]))
+            i += 1
+            continue
+        seg = segments[i]
+        if seg["kind"] == "message":
+            start = i
+            while i < n and not keep[i] and segments[i]["kind"] == "message":
+                i += 1
+            ids = [int(segments[j]["msg_id"]) for j in range(start, i) if segments[j].get("msg_id") is not None]
+            if ids:
+                parts.append((f"[已省略 #{min(ids)}–#{max(ids)} 共 {len(ids)} 条消息]", None))
+            continue
+        if seg["kind"] == "workspace":
+            parts.append((_WORKSPACE_OMITTED_MARKER, None))
+        elif seg["kind"] == "summary":
+            parts.append((_SUMMARY_OMITTED_MARKER, None))
+        i += 1
+    return parts
+
+
+def _join_parts(header_block: str, parts: list[tuple[str, dict[str, Any] | None]]) -> str:
+    if not parts:
+        return header_block
+    return header_block + "\n\n" + "\n\n".join(t for t, _ in parts)
+
+
+def _join_parts_with_layout(
+    header_block: str,
+    parts: list[tuple[str, dict[str, Any] | None]],
+) -> tuple[str, dict[str, Any]]:
+    """Join parts and record exact section offsets + kept message spans (content-free)."""
+    text = _join_parts(header_block, parts)
+    layout: dict[str, Any] = {
+        "prompt_len": len(text),
+        "head_end": len(header_block),
+        "tail_start": len(text),
+        "message_spans": [],
+    }
+    pos = len(header_block) + (2 if parts else 0)
+    head_end: int | None = None
+    tail_start: int | None = None
+    spans: list[list[int]] = []
+    for idx, (t, seg) in enumerate(parts):
+        if idx:
+            pos += 2  # "\n\n" separator between parts
+        start = pos
+        end = start + len(t)
+        pos = end
+        if seg is None:
+            continue
+        kind = seg.get("kind")
+        if kind == "label":
+            head_end = end
+        elif kind in ("hint", "final") and tail_start is None:
+            # Include the last separator newline so tail starts at "\n【圆桌互评】" / "\n请针对 #..."
+            tail_start = start - 1 if idx else start
+        if kind == "message" and seg.get("msg_id") is not None:
+            spans.append([int(seg["msg_id"]), start, end])
+    if head_end is None:
+        head_end = len(header_block)
+    if tail_start is None:
+        tail_start = len(text)
+    layout["head_end"] = head_end
+    layout["tail_start"] = tail_start
+    layout["message_spans"] = spans
+    return text, layout
+
+
 def _fill_builder_report(
     report: dict[str, Any] | None,
     segments: list[dict[str, Any]],
@@ -317,6 +395,8 @@ def _fill_builder_report(
     max_chars: int | None,
     raw_chars: int,
     kept_chars: int,
+    layout: dict[str, Any],
+    over_budget: bool,
 ) -> None:
     """Record content-free budget metadata into ``report['builder']``."""
     if not isinstance(report, dict):
@@ -331,6 +411,7 @@ def _fill_builder_report(
     kept_ids = sorted(set(kept))
     workspace_omitted = any(seg.get("kind") == "workspace" and not k for seg, k in zip(segments, keep))
     summary_omitted = any(seg.get("kind") == "summary" and not k for seg, k in zip(segments, keep))
+    budget_met = max_chars is None or max_chars <= 0 or kept_chars <= max_chars
     report["builder"] = {
         "budget_chars": max_chars,
         "raw_chars": raw_chars,
@@ -343,6 +424,13 @@ def _fill_builder_report(
         "workspace_omitted": workspace_omitted,
         "summary_omitted": summary_omitted,
         "kept_msg_ids": kept_ids,
+        "over_budget": bool(over_budget),
+        "budget_met": bool(budget_met),
+        # Structural layout for the argv-layer safety net (integers only, no content).
+        "prompt_len": int(layout["prompt_len"]),
+        "head_end": int(layout["head_end"]),
+        "tail_start": int(layout["tail_start"]),
+        "message_spans": layout["message_spans"],
     }
 
 
@@ -356,52 +444,42 @@ def _render_budgeted_prompt(
     full = _assemble_prompt(header_block, segments)
     keep = [True] * len(segments)
     if max_chars is None or max_chars <= 0 or len(full) <= max_chars:
-        _fill_builder_report(report, segments, keep, max_chars, len(full), len(full))
-        return full
+        parts = _kept_parts(segments, keep)
+        text, layout = _join_parts_with_layout(header_block, parts)
+        if isinstance(report, dict):
+            # Early return still fills the report (finite-budget no-trim path included).
+            _fill_builder_report(report, segments, keep, max_chars, len(full), len(text), layout, over_budget=False)
+        return text
 
-    def render() -> str:
-        out: list[str] = []
-        i = 0
-        n = len(segments)
-        while i < n:
-            if keep[i]:
-                out.append(str(segments[i]["text"]))
-                i += 1
-                continue
-            seg = segments[i]
-            if seg["kind"] == "message":
-                start = i
-                while i < n and not keep[i] and segments[i]["kind"] == "message":
-                    i += 1
-                ids = [int(segments[j]["msg_id"]) for j in range(start, i) if segments[j].get("msg_id") is not None]
-                if ids:
-                    out.append(f"[已省略 #{min(ids)}–#{max(ids)} 共 {len(ids)} 条消息]")
-                continue
-            if seg["kind"] == "workspace":
-                out.append(_WORKSPACE_OMITTED_MARKER)
-            elif seg["kind"] == "summary":
-                out.append(_SUMMARY_OMITTED_MARKER)
-            i += 1
-        return _assemble_prompt(header_block, out)
-
-    def fits() -> bool:
-        return len(render()) <= max_chars
+    def keep_met() -> bool:
+        return len(_join_parts(header_block, _kept_parts(segments, keep))) <= max_chars
 
     # 1) Drop oldest non-pinned history messages first (middle of the prompt).
     for idx, seg in enumerate(segments):
-        if fits():
+        if keep_met():
             break
         if seg["kind"] == "message" and not seg["pinned"]:
             keep[idx] = False
     # 2) Still too large: drop optional workspace snapshot, then group summary.
     for kind in ("workspace", "summary"):
-        if fits():
+        if keep_met():
             break
         for idx, seg in enumerate(segments):
             if seg["kind"] == kind and keep[idx]:
                 keep[idx] = False
-    result = render()
-    _fill_builder_report(report, segments, keep, max_chars, len(full), len(result))
+    parts = _kept_parts(segments, keep)
+    result, layout = _join_parts_with_layout(header_block, parts)
+    if isinstance(report, dict):
+        _fill_builder_report(
+            report,
+            segments,
+            keep,
+            max_chars,
+            len(full),
+            len(result),
+            layout,
+            over_budget=len(result) > max_chars,
+        )
     return result
 
 
