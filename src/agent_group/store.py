@@ -2131,6 +2131,16 @@ class GroupStore:
                 ).fetchone()
             return self._row_to_run(row) if row else None
 
+    def runs_for_dispatch(self, group_id: str, trigger_msg_id: int, chain_id: str) -> list[RunRecord]:
+        """Recover only tasks created by this POST, even if scheduling stopped midway."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs WHERE group_id = ? AND trigger_msg_id = ? "
+                "AND chain_id = ? AND retry_of_run_id IS NULL ORDER BY rowid",
+                (group_id, trigger_msg_id, chain_id),
+            ).fetchall()
+            return [self._row_to_run(row) for row in rows]
+
     def list_runs(self, group_id: str, *, limit: int = 80) -> list[RunRecord]:
         with self._lock:
             rows = self._conn.execute(

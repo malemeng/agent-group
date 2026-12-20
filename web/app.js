@@ -1886,6 +1886,18 @@
     if (hint) hint.hidden = true;
   }
 
+  function reportPostWarning(res) {
+    if (!res?.dispatch_error && !res?.publish_error) return false;
+    const issues = [];
+    if (res.dispatch_error) {
+      const count = res.dispatched_runs?.length || 0;
+      issues.push(count ? `已创建 ${count} 个任务，调度未全部完成` : "调度异常，请核对任务状态");
+    }
+    if (res.publish_error) issues.push("实时广播失败，请刷新查看");
+    showToast(`消息 #${res.message.id} 已保存，${issues.join("；")}，请勿重复发送`, "error", 6500);
+    return true;
+  }
+
   async function sendToAllFromHint() {
     const info = state.unmentionedHintData;
     if (!info || info.groupId !== state.currentGroupId) {
@@ -1899,8 +1911,9 @@
     }
     const clean = String(info.content || "").replace(/\s+/g, " ").trim();
     const snippet = clean.length > 160 ? `${clean.slice(0, 160)}…` : clean;
+    let res;
     try {
-      await api(`/api/groups/${info.groupId}/messages`, {
+      res = await api(`/api/groups/${info.groupId}/messages`, {
         method: "POST",
         body: JSON.stringify({
           sender_id: "user",
@@ -1909,14 +1922,16 @@
           reply_to_id: info.messageId || null,
         }),
       });
-      hideUnmentionedHint();
     } catch (err) {
       if (btn) {
         btn.disabled = false;
         btn.textContent = "发给 @all";
       }
       showToast("发送失败：" + err.message, "error");
+      return;
     }
+    if (state.unmentionedHintData === info) hideUnmentionedHint();
+    reportPostWarning(res);
   }
 
   async function sendMessage() {
@@ -1943,19 +1958,12 @@
     renderPendingFiles();
     renderReplyBar();
     closeComposerMenus();
+    let res;
     try {
-      const res = await api(`/api/groups/${targetGroupId}/messages`, {
+      res = await api(`/api/groups/${targetGroupId}/messages`, {
         method: "POST",
         body: JSON.stringify({ sender_id: "user", sender_type: "human", content, reply_to_id, attachment_ids }),
       });
-      if (
-        triggerMode === "mention" &&
-        !hasMention &&
-        !(res?.dispatched_runs?.length) &&
-        state.currentGroupId === targetGroupId
-      ) {
-        showUnmentionedHint(targetGroupId, res?.message?.id || null, res?.message?.content || content);
-      }
     } catch (err) {
       const live = state.currentGroupId === targetGroupId && loadedGroupId === targetGroupId;
       const draft = live ? liveDraft() : savedDraft(targetGroupId);
@@ -1965,6 +1973,16 @@
       if (live) restoreDraft(draft);
       if (!live || pendingGroupId) state.composerDrafts.set(targetGroupId, draft);
       showToast("发送失败：" + err.message, "error");
+      return;
+    }
+    if (reportPostWarning(res)) return;
+    if (
+      triggerMode === "mention" &&
+      !hasMention &&
+      !(res?.dispatched_runs?.length) &&
+      state.currentGroupId === targetGroupId
+    ) {
+      showUnmentionedHint(targetGroupId, res?.message?.id || null, res?.message?.content || content);
     }
   }
 

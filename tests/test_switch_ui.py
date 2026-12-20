@@ -23,7 +23,7 @@ def test_web_revalidation(tmp_path):
         assert cached.headers["cache-control"] == "no-cache"
 
 
-@pytest.mark.parametrize("scenario", ["switch", "upload", "modal", "rollback", "history", "pending", "hint"])
+@pytest.mark.parametrize("scenario", ["switch", "upload", "modal", "rollback", "history", "pending", "hint", "partial", "hint_partial", "publish"])
 def test_switch_runtime(scenario):
     src = (Path(__file__).parents[1] / "web/app.js").read_text("utf8")
     def section(start, end):
@@ -54,7 +54,8 @@ const noop=()=>{}, hideUnmentionedHint=noop,renderPendingFiles=noop,renderReplyB
  renderCabinet=noop,renderRuns=noop,renderGroupList=noop,renderGroupHeader=noop,renderMembers=noop,
  renderDrafts=noop,updateTypingBar=noop,switchView=noop,cancelShortcutRecording=noop,
  renderGroupPicker=noop,pickerState={};
-const api = url => new Promise((resolve,reject)=>{waits[url]={resolve,reject}});
+let posts=0;
+const api = url => new Promise((resolve,reject)=>{if(url.endsWith("/messages")) posts++; waits[url]={resolve,reject}});
 function finish(id) {
   for(const suffix of ["","/members","/messages?limit=200"]) waits["/api/groups/"+id+suffix].resolve(suffix ? [] : {id});
 }
@@ -63,7 +64,7 @@ function finish(id) {
     ) + section("  function reportSwitchFailure", "  function buildGroupedModel") + section(
         '    $("runInGroupSearchBtn").onclick', '    $("pinnedText").onclick'
     ) + section("  async function uploadFiles", "  function showUnmentionedHint") + section(
-        "  async function sendToAllFromHint", "  // ── Secondary Views"
+        "  function reportPostWarning", "  // ── Secondary Views"
     ) + section("  function isChatNearBottom", "  function hasAnyMention") + section(
         '    es.addEventListener("message",', '    es.addEventListener("message_updated",'
     ) + "const scenario='" + scenario + "';" + r"""
@@ -71,6 +72,25 @@ const timer=setTimeout(()=>process.exit(1),3000);
 (async()=>{
   $("inGroupSearchStrip").hidden=false;
   async function go(id){const job=selectGroup(id);finish(id);await job}
+  if(["partial","hint_partial","publish"].includes(scenario)){
+    state.currentGroup.trigger_mode="mention";
+    state.unmentionedHintData={groupId:"A",messageId:7,content:"test"};
+    const hint=scenario==="hint_partial";
+    const sending=hint ? sendToAllFromHint() : sendMessage();
+    if (!hint) input.value="next";
+    const issue=scenario==="publish" ? {publish_error:"message_publish_failed"} :
+      {dispatch_error:"dispatch_incomplete",dispatched_runs:[{id:"one"}]};
+    waits["/api/groups/A/messages"].resolve({message:{id:17},...issue});
+    await sending;
+    assert.equal(posts,1);
+    assert.equal(input.value,hint ? "draft" : "next");
+    assert.equal(state.pendingAttachments.length,hint ? 1 : 0);
+    assert.equal(state.replyTo,hint ? 1 : null);
+    assert.equal(notices.length,1);
+    assert.match(notices[0][0],/消息 #17 已保存/);
+    assert.ok(notices[0][0].includes(scenario==="publish" ? "广播失败" : "已创建 1 个任务"));
+    return;
+  }
   if(scenario==="hint"){
     state.unmentionedHintData={groupId:"A",messageId:7,content:"test"};
     const sending=sendToAllFromHint();

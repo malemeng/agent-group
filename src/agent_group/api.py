@@ -883,9 +883,31 @@ def create_app(
             hop=0,
             metadata=payload.metadata,
         )
-        await bus.publish("message", msg.model_dump(), group_id=group_id)
-        runs = await scheduler.handle_new_message(msg)
-        return {"message": msg.model_dump(), "dispatched_runs": [r.model_dump() for r in runs]}
+        # The insert is committed. Neither side effect should invite a duplicate POST.
+        saved = msg.model_dump()
+        result: dict[str, Any] = {"message": saved, "dispatched_runs": []}
+        try:
+            await bus.publish("message", saved, group_id=group_id)
+        except Exception:
+            logger.warning("Message %s: live publication failed", msg.id)
+            result["publish_error"] = "message_publish_failed"
+
+        try:
+            runs = await scheduler.handle_new_message(msg)
+        except Exception:
+            logger.warning("Message %s: dispatch incomplete", msg.id)
+            result["dispatch_error"] = "dispatch_incomplete"
+            try:
+                # Re-read rows can already contain prompts and output; only expose task identity/state.
+                runs = store.runs_for_dispatch(group_id, msg.id, chain_id)
+                fields = {"id", "group_id", "member_id", "trigger_msg_id", "chain_id", "hop", "status"}
+                result["dispatched_runs"] = [r.model_dump(include=fields) for r in runs]
+            except Exception:
+                logger.warning("Message %s: cannot verify created runs", msg.id)
+                result["dispatch_error"] = "dispatch_status_unknown"
+            return result
+        result["dispatched_runs"] = [r.model_dump() for r in runs]
+        return result
 
     @app.patch("/api/messages/{message_id}")
     async def edit_message(message_id: int, patch: MessageUpdate):
