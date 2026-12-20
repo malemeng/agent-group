@@ -59,7 +59,48 @@
   - `workbuddy-a.png` / `workbuddy-b.png` ← `workbuddy 头像 a.png` / `workbuddy 头像 b.png`
 - 合计 50 张，全部位于 `web/avatars/`，均为 512×512 RGB PNG。
 
-## 三、其他说明
+## 三、Apprentice-Geo 系列（10 组角色 × Q 版/少女版头像，共 20 张）
+
+- 原作者：**Apprentice-Geo**（AI 辅助派生图）
+- 来源仓库：`https://github.com/Apprentice-Geo/AI-Fanworks`（`ApprenTice/AI-Girls-and-Chibis/`，经 `https://github.com/HABAI182/ai-girls-atlas` commit `c5336a88a1415595fc0bcc26d0d27df0733d609e` 收录）
+- 许可：**CC BY-NC-SA 4.0**（证据：`https://github.com/Apprentice-Geo/AI-Fanworks/blob/ee1f5176710f3bcfd60ee5cb0af00f77ed96748e/ApprenTice/AI-Girls-and-Chibis/README.md`）
+- 署名链：基于 **ZipZipPipe**《大 AI 与小 AI 们》(BV1tE9XBbErS) 角色再创作；DeepSeek 鲸鱼娘原始角色为 **上善无形** → **ZipZipPipe** 二次设计 → **Apprentice-Geo** 改编
+- 暂存包来源：`F:\dev\avatar-assets-874\`（含 `manifest.json` 与 `credits/` 原文）
+- 文件与上游逐张对应（均为 512×512 RGB PNG）：
+  - `apprentice-chatgpt-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/ChatGPT-Chibi.png`（头部方形裁切 (150, 55, 800, 705) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-claude-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Claude-Chibi.png`（头部方形裁切 (135, 120, 790, 775) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-deepseek-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/DeepSeek-Chibi.png`（头部方形裁切 (130, 140, 760, 770) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-gemini-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Gemini-Chibi.png`（头部方形裁切 (180, 145, 830, 795) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-glm-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/GLM-Chibi.png`（头部方形裁切 (200, 125, 815, 740) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-glm-fox-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/GLM-Fox-Chibi.png`（头部方形裁切 (120, 150, 745, 775) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-grok-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Grok-Chibi.png`（头部方形裁切 (215, 205, 825, 815) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-kimi-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Kimi-Chibi.png`（头部方形裁切 (170, 120, 795, 745) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-minimax-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/MiniMax-Chibi.png`（头部方形裁切 (145, 115, 785, 755) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-qwen-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Qwen-Chibi.png`（头部方形裁切 (145, 210, 795, 860) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-chatgpt-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/ChatGPT-Girl.png`（头部方形裁切 (290, 40, 650, 400) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-claude-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Claude-Girl.png`（头部方形裁切 (270, 70, 650, 450) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-deepseek-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/DeepSeek-Girl.png`（头部方形裁切 (230, 80, 610, 460) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-gemini-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Gemini-Girl.png`（头部方形裁切 (280, 70, 660, 450) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-glm-fox-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/GLM-Fox-Girl.png`（头部方形裁切 (290, 90, 670, 470) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-glm-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/GLM-Girl.png`（头部方形裁切 (230, 90, 610, 470) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-grok-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Grok-Girl.png`（头部方形裁切 (290, 110, 670, 490) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-kimi-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Kimi-Girl.png`（头部方形裁切 (300, 60, 680, 440) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-minimax-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/MiniMax-Girl.png`（头部方形裁切 (300, 72, 680, 452) 并 LANCZOS 缩放至 512x512 RGB PNG）
+  - `apprentice-qwen-girl-avatar.png` ← `ApprenTice/AI-Girls-and-Chibis/Qwen-Girl.png`（头部方形裁切 (330, 100, 710, 480) 并 LANCZOS 缩放至 512x512 RGB PNG）
+
+## 四、Small-tailqwq / maid-atelier 系列（DeepSeek 鲸鱼女仆透明表情，共 3 张）
+
+- 作者：**Small-tailqwq**
+- 来源仓库：`https://github.com/Small-tailqwq/dsh-deep-whale`（`maid-atelier/`，经 `https://github.com/HABAI182/ai-girls-atlas` commit `c5336a88a1415595fc0bcc26d0d27df0733d609e` 收录）
+- 许可：**CC BY-NC-SA 4.0**（证据：`https://github.com/Small-tailqwq/dsh-deep-whale/blob/e74fa8439b8584ed16113920894491b5e0e1e4a0/maid-atelier/LICENSE-ARTWORK`）
+- 署名链：**上善无形**（原始鲸鱼娘角色）→ **ZipZipPipe**（DeepSeek 女仆二次设计）→ **Small-tailqwq**（素材再设计与抠图）
+- 暂存包来源：`F:\dev\avatar-assets-874\`（含 `manifest.json` 与 `credits/` 原文）
+- 文件与上游逐张对应（均为 512×512 RGBA PNG）：
+  - `deepseek-delighted.png` ← `maid-atelier/assets/icons/delighted-cutout.png`（等比缩放至 512x512 RGBA PNG，保留透明通道）
+  - `deepseek-determined.png` ← `maid-atelier/assets/icons/determined-cutout.png`（等比缩放至 512x512 RGBA PNG，保留透明通道）
+  - `deepseek-sleepy.png` ← `maid-atelier/assets/icons/sleepy-cutout.png`（等比缩放至 512x512 RGBA PNG，保留透明通道）
+
+## 五、其他说明
 
 - 应用与托盘图标 `app_icon.ico` 基于 ZipZipPipe GPT 白龙娘 Q 版（`codex.png`）制作。
 - 以上素材的著作权归各自原作者所有，本仓库仅为个人/非商业交流的二次分发，不改变原始授权；商用请另行联系原作者。
