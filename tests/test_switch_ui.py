@@ -23,7 +23,7 @@ def test_web_revalidation(tmp_path):
         assert cached.headers["cache-control"] == "no-cache"
 
 
-@pytest.mark.parametrize("scenario", ["switch", "upload", "modal", "rollback", "history", "pending", "hint", "partial", "hint_partial", "publish"])
+@pytest.mark.parametrize("scenario", ["switch", "upload", "modal", "rollback", "history", "pending", "hint", "hint_switch", "partial", "hint_partial", "publish"])
 def test_switch_runtime(scenario):
     src = (Path(__file__).parents[1] / "web/app.js").read_text("utf8")
     def section(start, end):
@@ -32,6 +32,12 @@ def test_switch_runtime(scenario):
 
     program = r"""
 const assert = require("node:assert/strict");
+const timers=new Map();
+const setTimeout=(fn,ms)=>{
+  if(ms!==12000) return global.setTimeout(fn,ms);
+  timers.set(fn,ms); return fn;
+};
+const clearTimeout=id=>timers.delete(id) || global.clearTimeout(id);
 const document = {}, nodes = {}, waits = {}, events = {};
 const window = {innerHeight:900};
 const notices=[], showToast=(...args)=>notices.push(args), hasAnyMention=()=>false, renderDecisionBanner=()=>{},
@@ -50,7 +56,7 @@ const scrolls=[];
 const renderPinnedStrip=()=>{}, appendMessageRow=i=>scrolls.push(i), replaceMessageRow=()=>{};
 
 const renderMessages=follow=>{scrolls.push(follow);$("chatBody").scrollTop=0};
-const noop=()=>{}, hideUnmentionedHint=noop,renderPendingFiles=noop,renderReplyBar=noop,
+const noop=()=>{}, renderPendingFiles=noop,renderReplyBar=noop,
  renderCabinet=noop,renderRuns=noop,renderGroupList=noop,renderGroupHeader=noop,renderMembers=noop,
  renderDrafts=noop,updateTypingBar=noop,switchView=noop,cancelShortcutRecording=noop,
  renderGroupPicker=noop,pickerState={};
@@ -64,7 +70,7 @@ function finish(id) {
     ) + section("  function reportSwitchFailure", "  function buildGroupedModel") + section(
         '    $("runInGroupSearchBtn").onclick', '    $("pinnedText").onclick'
     ) + section("  async function uploadFiles", "  function showUnmentionedHint") + section(
-        "  function reportPostWarning", "  // ── Secondary Views"
+        "  function showUnmentionedHint", "  // ── Secondary Views"
     ) + section("  function isChatNearBottom", "  function hasAnyMention") + section(
         '    es.addEventListener("message",', '    es.addEventListener("message_updated",'
     ) + "const scenario='" + scenario + "';" + r"""
@@ -86,18 +92,38 @@ const timer=setTimeout(()=>process.exit(1),3000);
     assert.equal(input.value,hint ? "draft" : "next");
     assert.equal(state.pendingAttachments.length,hint ? 1 : 0);
     assert.equal(state.replyTo,hint ? 1 : null);
+    assert.equal($("unmentionedHint").hidden,scenario!=="publish");
     assert.equal(notices.length,1);
     assert.match(notices[0][0],/消息 #17 已保存/);
     assert.ok(notices[0][0].includes(scenario==="publish" ? "广播失败" : "已创建 1 个任务"));
     return;
   }
-  if(scenario==="hint"){
-    state.unmentionedHintData={groupId:"A",messageId:7,content:"test"};
+  if(scenario==="hint" || scenario==="hint_switch"){
+    showUnmentionedHint("A",7,"test");
+    assert.equal(timers.size,1);
     const sending=sendToAllFromHint();
+    assert.equal(timers.size,0);
+    assert.equal($("unmentionedHint").hidden,false);
+    if(scenario==="hint_switch"){
+      state.currentGroupId="B";
+      showUnmentionedHint("B",8,"new");
+      const info=state.unmentionedHintData, timerB=state.unmentionedHintTimer;
+      waits["/api/groups/A/messages"].reject(Error("offline"));
+      await sending;
+      assert.equal(state.unmentionedHintData,info);
+      assert.equal(state.unmentionedHintTimer,timerB);
+      assert.equal(timers.size,1);
+      assert.ok(timers.has(timerB));
+      timerB();
+      assert.equal(state.unmentionedHintData,null);
+      return;
+    }
     assert.equal($("sendToAllBtn").disabled,true);
     waits["/api/groups/A/messages"].reject(Error("offline"));
     await sending;
     assert.equal($("sendToAllBtn").disabled,false);
+    assert.equal(timers.size,1);
+    assert.equal($("unmentionedHint").hidden,false);
     assert.deepEqual(notices,[["发送失败：offline","error"]]);
     return;
   }

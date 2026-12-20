@@ -72,6 +72,13 @@ def _process_avatar_png(raw: bytes, dest_path: Path) -> None:
         raise ValueError("无法解析图片文件，请上传 PNG / JPG / WebP 图片") from exc
 
 
+def _run_summary(run, *, stats=False):
+    fields = {"id", "group_id", "member_id", "trigger_msg_id", "chain_id", "hop", "status", "prompt_meta"}
+    if stats:
+        fields.update({"model_used", "duration_ms", "input_tokens", "output_tokens", "cache_read_tokens", "created_at"})
+    return run.model_dump(include=fields)
+
+
 def create_app(
     settings: AppSettings | None = None,
     *,
@@ -417,7 +424,7 @@ def create_app(
         return {
             "group": g.model_dump(),
             "message": sys_msg.model_dump(),
-            "dispatched_runs": [r.model_dump() for r in dispatched_runs],
+            "dispatched_runs": [_run_summary(r) for r in dispatched_runs],
         }
 
     # ── Members & Models ─────────────────────────────────────────────────────
@@ -888,25 +895,24 @@ def create_app(
         result: dict[str, Any] = {"message": saved, "dispatched_runs": []}
         try:
             await bus.publish("message", saved, group_id=group_id)
-        except Exception:
-            logger.warning("Message %s: live publication failed", msg.id)
+        except Exception as exc:
+            logger.warning("Message %s: live publication failed err_type=%s", msg.id, type(exc).__name__)
             result["publish_error"] = "message_publish_failed"
 
         try:
             runs = await scheduler.handle_new_message(msg)
-        except Exception:
-            logger.warning("Message %s: dispatch incomplete", msg.id)
+        except Exception as exc:
+            logger.warning("Message %s: dispatch incomplete err_type=%s", msg.id, type(exc).__name__)
             result["dispatch_error"] = "dispatch_incomplete"
             try:
                 # Re-read rows can already contain prompts and output; only expose task identity/state.
                 runs = store.runs_for_dispatch(group_id, msg.id, chain_id)
-                fields = {"id", "group_id", "member_id", "trigger_msg_id", "chain_id", "hop", "status"}
-                result["dispatched_runs"] = [r.model_dump(include=fields) for r in runs]
-            except Exception:
-                logger.warning("Message %s: cannot verify created runs", msg.id)
+                result["dispatched_runs"] = [_run_summary(r) for r in runs]
+            except Exception as exc:
+                logger.warning("Message %s: cannot verify created runs err_type=%s", msg.id, type(exc).__name__)
                 result["dispatch_error"] = "dispatch_status_unknown"
             return result
-        result["dispatched_runs"] = [r.model_dump() for r in runs]
+        result["dispatched_runs"] = [_run_summary(r) for r in runs]
         return result
 
     @app.patch("/api/messages/{message_id}")
@@ -941,7 +947,7 @@ def create_app(
         if not msg:
             raise HTTPException(404, "消息不存在")
         runs = await scheduler.handle_new_message(msg, force_relay=True)
-        return {"dispatched_runs": [r.model_dump() for r in runs]}
+        return {"dispatched_runs": [_run_summary(r) for r in runs]}
 
     @app.get("/api/groups/{group_id}/search")
     async def search_group(group_id: str, q: str = Query(default=""), limit: int = 50):
@@ -957,7 +963,7 @@ def create_app(
 
     @app.get("/api/groups/{group_id}/runs")
     async def list_runs(group_id: str, limit: int = 80):
-        return [r.model_dump() for r in store.list_runs(group_id, limit=limit)]
+        return [_run_summary(r, stats=True) for r in store.list_runs(group_id, limit=limit)]
 
     @app.get("/api/runs/{run_id}")
     async def get_run(run_id: str):

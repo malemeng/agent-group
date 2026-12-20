@@ -194,6 +194,16 @@ async def test_failure(room, case):
 
     async def run(req):
         calls.append(req)
+        if case == "exhausted":
+            assert "argv" not in req.budget_report
+            if len(calls) == 1:
+                base.cap_prompt_for_windows_argv(req.prompt, lambda text: ["cli", text],
+                                                 budget_report=req.budget_report)
+                req.on_argv_built()
+                req.on_pid(123)
+            else:
+                meta = r.s.get_run(req.run_id).prompt_meta
+                assert meta["stage"] == "started" and meta["argv"] is None
         if case == "goal":
             r.s.set_group_goal(r.gid, "new")
         if case == "session":
@@ -215,3 +225,20 @@ async def test_failure(room, case):
         err = next(m for m in r.s.list_messages(r.gid) if m.msg_type == "error")
         r.notice.assert_awaited_once()
         assert r.notice.await_args.args[1] == err.id
+
+
+async def test_prompt_budget_failure_before_spawn(room):
+    r = room
+
+    async def run(req):
+        base.cap_prompt_for_windows_argv(req.prompt, lambda text: ["cli", text],
+                                        max_cmdline_utf16=1, budget_report=req.budget_report)
+        raise AssertionError("expected budget error")
+
+    r.adapter.run = run
+    await r.sch.handle_new_message(r.msg)
+    await drain(r)
+    row = r.s.list_runs(r.gid)[0]
+    assert row.status == "failed" and row.pid is None
+    assert row.prompt_meta["stage"] == "built" and row.prompt_meta["argv"] is None
+    assert "AssertionError" not in row.error_summary

@@ -52,9 +52,11 @@ class QoderCliAdapter(HarnessAdapter):
                 cmd.extend(["--model", req.model])
             return cmd
 
-        safe_prompt = cap_prompt_for_windows_argv(req.prompt, _make)
+        safe_prompt = cap_prompt_for_windows_argv(req.prompt, _make, budget_report=req.budget_report)
         argv = _make(safe_prompt)
         assert_args_for_access_mode(argv, req.access_mode)
+        if req.on_argv_built:
+            req.on_argv_built()
         await emit_stream(req.on_stream, {"phase": "思考与生成中…", "text_delta": "", "draft_text": ""})
         timeout_meta: dict[str, Any] = {}
         rc, stdout_s, stderr_s, timed_out, cancelled, duration_ms = await run_subprocess_streaming_async(

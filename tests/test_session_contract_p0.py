@@ -78,6 +78,9 @@ def test_session_contract(tmp_path, case):
             assert after.header_hash is None and after.ws_tree_hash is None
             return
         if case in ("retry", "failed", "cancelled"):
+            meta = store.list_runs(gid)[0].prompt_meta
+            assert meta["session_fallback"] and meta["initial_truncated"] is False
+            assert meta["builder"]["kept_chars"] == len(calls[1][1])
             assert [c[0] for c in calls] == ["old", None]
             if case != "retry":
                 assert after is not None and after.last_seen_msg_id == seed.id

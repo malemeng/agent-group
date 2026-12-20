@@ -112,6 +112,8 @@ class RunRequest:
     on_pid: Callable[[int], None] | None = None
     on_stream: StreamCallback | None = None
     cancel_event: asyncio.Event | None = None
+    budget_report: dict[str, Any] | None = None
+    on_argv_built: Callable[[], None] | None = None
 
 
 @dataclass(slots=True)

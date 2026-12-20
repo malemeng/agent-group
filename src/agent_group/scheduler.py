@@ -33,6 +33,7 @@ from .prompt_builder import (
     select_window_messages,
 )
 from .router import effective_hop_limit, parse_mentions, resolve_smart_targets
+from .prompt_meta import PromptMeta, STAGES
 from .store import GroupStore, utc_now
 
 logger = logging.getLogger(__name__)
@@ -1032,6 +1033,7 @@ class GroupScheduler:
                     )
                     current_ws_tree_hash = compute_ws_tree_hash(group.workspace_path)
 
+                    report = {}
                     static_sys = ""
                     history_msgs: list[dict[str, str]] = []
                     if member.harness == "openai_compat":
@@ -1051,6 +1053,7 @@ class GroupScheduler:
                         prompt_log = f"[SYSTEM]\n{static_sys}\n\n[HISTORY: {len(history_msgs)} blocks]\n\n[USER]\n{user_turn}"
                     else:
                         prompt = build_member_prompt(
+                            budget_report=report,
                             group=group,
                             member=member,
                             all_members=all_members,
@@ -1089,6 +1092,23 @@ class GroupScheduler:
                         prompt_text=prompt_log,
                         started_at=utc_now(),
                     )
+                    initial_truncated = None
+                    stage = "built"
+
+                    def save_meta(next_stage, pid=None):
+                        nonlocal stage
+                        if not report:
+                            if pid is not None:
+                                self.store.update_run(run_id, pid=pid)
+                            return
+                        # Run high-water mark; each attempt has fresh argv statistics.
+                        stage = max(stage, next_stage, key=STAGES.index)
+                        meta = PromptMeta.project(report, stage, initial_truncated)
+                        self.store.record_prompt_meta(run_id, meta, pid)
+
+                    save_meta("built")
+                    if started_run and report:
+                        started_run = self.store.get_run(run_id)
                     if started_run:
                         await self.bus.publish("run_updated", started_run.model_dump(), group_id=group.id)
                     await self._mark_member_run_running(group.id, member.id, run_id)
@@ -1096,8 +1116,27 @@ class GroupScheduler:
                     on_stream, emit_forced = self._make_stream_emitter(run_id, group.id, member.id)
                     await emit_forced("启动中…", draft_text="")
 
-                    def _on_pid(pid: int) -> None:
-                        self.store.update_run(run_id, pid=pid)
+                    async def run_attempt(*, retry=False):
+                        active = True
+                        report.pop("argv", None)
+                        req.budget_report = report if report else None
+
+                        def on_pid(pid):
+                            if active:
+                                save_meta("started", pid)
+
+                        def on_argv():
+                            if active:
+                                save_meta("argv_built")
+
+                        req.on_pid = on_pid
+                        req.on_argv_built = on_argv
+                        try:
+                            if retry:
+                                save_meta("built")
+                            return await adapter.run(req)
+                        finally:
+                            active = False
 
                     req = RunRequest(
                         run_id=run_id,
@@ -1116,11 +1155,10 @@ class GroupScheduler:
                         api_key_env=getattr(member, "api_key_env", None),
                         static_system_prompt=static_sys,
                         history_messages=history_msgs,
-                        on_pid=_on_pid,
                         on_stream=on_stream,
                         cancel_event=handle.cancel_event,
                     )
-                    res = await adapter.run(req)
+                    res = await run_attempt()
 
                     # Auto-fallback from broken native session to rolling window once
                     # Keep last_seen_msg_id intact (do NOT DELETE the row before retry!).
@@ -1170,7 +1208,11 @@ class GroupScheduler:
                                     "dropped": omitted,
                                     "count": omitted,
                                 }
+                        initial_truncated = any(report.get(layer, {}).get("truncated", False)
+                                                for layer in ("builder", "argv"))
+                        report = {}
                         fallback_prompt = build_member_prompt(
+                            budget_report=report,
                             group=group,
                             member=member,
                             all_members=all_members,
@@ -1192,7 +1234,7 @@ class GroupScheduler:
                         ]
                         self.store.update_run(run_id, prompt_text=fallback_prompt)
                         await emit_forced("重置会话重试中…", draft_text="")
-                        res = await adapter.run(req)
+                        res = await run_attempt(retry=True)
                         use_resume = False
                         session_fallback = {
                             "reason": "session_invalid",
@@ -1240,7 +1282,7 @@ class GroupScheduler:
                             ):
                                 break
                             await emit_forced(f"瞬时失败，第 {attempt} 次重试中…", draft_text="")
-                            res = await adapter.run(req)
+                            res = await run_attempt(retry=True)
                             if res.ok or res.cancelled or res.timed_out or res.session_invalid:
                                 break
 

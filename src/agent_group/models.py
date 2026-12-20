@@ -264,6 +264,7 @@ class RunRecord(BaseModel):
     hop: int = 0
     model_used: str | None = None
     status: RunStatus = "queued"
+    prompt_meta: dict[str, Any] | None = None
     prompt_text: str = ""
     stdout_text: str = ""
     stderr_text: str = ""

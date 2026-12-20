@@ -1904,6 +1904,10 @@
       hideUnmentionedHint();
       return;
     }
+    if (info.pending) return;
+    info.pending = true;
+    clearTimeout(state.unmentionedHintTimer);
+    state.unmentionedHintTimer = null;
     const btn = $("sendToAllBtn");
     if (btn) {
       btn.disabled = true;
@@ -1923,6 +1927,11 @@
         }),
       });
     } catch (err) {
+      info.pending = false;
+      if (state.currentGroupId !== info.groupId || state.unmentionedHintData !== info) return;
+      state.unmentionedHintTimer = setTimeout(() => {
+        if (state.unmentionedHintData === info && !info.pending) hideUnmentionedHint();
+      }, 12000);
       if (btn) {
         btn.disabled = false;
         btn.textContent = "发给 @all";
@@ -1930,7 +1939,7 @@
       showToast("发送失败：" + err.message, "error");
       return;
     }
-    if (state.unmentionedHintData === info) hideUnmentionedHint();
+    if (state.currentGroupId === info.groupId && state.unmentionedHintData === info) hideUnmentionedHint();
     reportPostWarning(res);
   }
 
@@ -1975,7 +1984,8 @@
       showToast("发送失败：" + err.message, "error");
       return;
     }
-    if (reportPostWarning(res)) return;
+    reportPostWarning(res);
+    if (res?.dispatch_error) return;
     if (
       triggerMode === "mention" &&
       !hasMention &&

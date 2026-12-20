@@ -79,6 +79,16 @@ def test_scheduler_isolation_hop_limit_and_api(tmp_path: Path):
     calls: list[tuple[str, str | None]] = []
 
     async def ok_agy(req: RunRequest) -> RunResult:
+        from agent_group.adapters.base import cap_prompt_for_windows_argv
+
+        assert app.state.store.get_run(req.run_id).prompt_meta["stage"] == "built"
+        cap_prompt_for_windows_argv(req.prompt, lambda x: ["cli", x], budget_report=req.budget_report)
+        req.on_argv_built()
+        assert app.state.store.get_run(req.run_id).prompt_meta["stage"] == "argv_built"
+        req.on_pid(123)
+        req.on_pid(124)
+        req.on_argv_built()
+        assert app.state.store.get_run(req.run_id).prompt_meta["stage"] == "started"
         calls.append(("agy", req.model))
         await asyncio.sleep(0.02)
         return RunResult(ok=True, text="收到！继续让 @dsh 补充", session_id="agy-s1", duration_ms=20)
@@ -88,6 +98,10 @@ def test_scheduler_isolation_hop_limit_and_api(tmp_path: Path):
         return RunResult(ok=False, error_summary="模拟超时", timed_out=True, duration_ms=30)
 
     async def ok_codex(req: RunRequest) -> RunResult:
+        req.on_pid(125)
+        meta = app.state.store.get_run(req.run_id).prompt_meta
+        assert meta["layers"] == ["builder"] and meta["argv"] is None
+        assert meta["final_kept_msg_ids"] == meta["builder"]["kept_msg_ids"]
         calls.append(("codex", req.model))
         return RunResult(ok=True, text="白龙娘确认无误。", session_id="cx-s1", duration_ms=15)
 
@@ -118,6 +132,8 @@ def test_scheduler_isolation_hop_limit_and_api(tmp_path: Path):
             json={"sender_id": "user", "sender_type": "human", "content": "@agy @codex 看附件", "attachment_ids": [att_id]},
         )
         assert r_msg.status_code == 200
+        dispatched = r_msg.json()["dispatched_runs"]
+        assert dispatched and all(set(r) == SUMMARY for r in dispatched)
 
         # Wait briefly for background tasks
         import time
@@ -148,3 +164,57 @@ def test_scheduler_isolation_hop_limit_and_api(tmp_path: Path):
         client.post(f"/api/groups/{gid}/members/join", json={"member_id": "qoder", "display_name": "Qoder娘"})
         inbox = client.get(f"/api/groups/{gid}/members/qoder/inbox").json()
         assert len(inbox["messages"]) >= 1
+
+
+SUMMARY = {"id", "group_id", "member_id", "trigger_msg_id", "chain_id", "hop", "status", "prompt_meta"}
+
+
+def test_prompt_meta_contract(tmp_path):
+    import pytest
+    from agent_group.prompt_meta import PromptMeta
+    from agent_group.prompt_builder import _render_budgeted_prompt
+
+    app = create_app(AppSettings(data_dir=tmp_path / "data", web_dir=tmp_path / "web"))
+    store = app.state.store
+    gid = store.list_groups()[0].id
+    client = TestClient(app)
+    try:
+        run = store.create_run(group_id=gid, member_id="one", trigger_msg_id=None, chain_id="c", hop=1)
+        with store._tx() as conn:
+            conn.execute("ALTER TABLE runs DROP COLUMN prompt_meta_json")
+            store._migrate_schema()
+            store._migrate_schema()
+        assert store.get_run(run.id).prompt_meta is None
+        report = {}
+        _render_budgeted_prompt("secret-body", [], 1, report)
+        b = report["builder"]
+        assert b["over_budget"] and not b["truncated"]
+        b.update(kept_msg_ids=[1, 2, 3], secret="secret-body")
+        for key, invalid in (("raw_chars", True), ("kept_msg_ids", [False]), ("truncated", 1)):
+            with pytest.raises(ValueError):
+                PromptMeta.project({"builder": {**b, key: invalid}}, "built")
+        built = PromptMeta.project(report, "built")
+        assert built.initial_truncated is None
+        report["argv"] = dict(limit_utf16=30, truncated=True, raw_prompt_chars=35, kept_prompt_chars=20,
+                              kept_argv_utf16=28, omitted_chars=15, omitted_msg_ids=[1], partial_msg_id=2,
+                              marker_inserted=True, body="secret-body")
+        meta = PromptMeta.project(report, "started", True)
+        assert meta.final_kept_msg_ids == [3] and meta.session_fallback and meta.initial_truncated
+        store.update_run(run.id, status="running", prompt_text="secret-body", stdout_text="out", stderr_text="err")
+        assert store.record_prompt_meta(run.id, meta, 20)
+        assert not store.record_prompt_meta(run.id, built)
+        for status in ("timeout", "succeeded", "failed", "cancelled"):
+            store.update_run(run.id, status=status)
+            assert not store.record_prompt_meta(run.id, meta, 99)
+            assert store.get_run(run.id).pid == 20
+        rows = client.get(f"/api/groups/{gid}/runs").json()
+        assert set(rows[0]) == SUMMARY | {"duration_ms", "created_at", "input_tokens", "output_tokens",
+                                         "cache_read_tokens", "model_used"}
+        for key in ("secret-body", "budget_met", "prompt_len", "head_end", "tail_start", "message_spans"):
+            assert key not in str(rows)
+        for full in (client.get(f"/api/runs/{run.id}").json(), store.export_group_bundle(gid)["runs"][0]):
+            assert full["prompt_meta"] == rows[0]["prompt_meta"] == meta.model_dump()
+            assert (full["prompt_text"], full["stdout_text"], full["stderr_text"]) == ("secret-body", "out", "err")
+    finally:
+        client.close()
+        store.close()

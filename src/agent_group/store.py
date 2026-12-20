@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+
+from .prompt_meta import PromptMeta, STAGES
 import re
 import sqlite3
 import threading
@@ -277,6 +279,7 @@ CREATE TABLE IF NOT EXISTS runs (
     hop INTEGER NOT NULL DEFAULT 0,
     model_used TEXT,
     status TEXT NOT NULL DEFAULT 'queued',
+    prompt_meta_json TEXT,
     prompt_text TEXT NOT NULL DEFAULT '',
     stdout_text TEXT NOT NULL DEFAULT '',
     stderr_text TEXT NOT NULL DEFAULT '',
@@ -360,6 +363,7 @@ class GroupStore:
                 ("last_reset_reason", "TEXT"),
             ],
             "runs": [
+                ("prompt_meta_json", "TEXT"),
                 ("cache_read_tokens", "INTEGER"),
                 ("admin_review_hint", "TEXT"),
                 ("roundtable_hint", "TEXT"),
@@ -2006,6 +2010,8 @@ class GroupStore:
             hop=int(row["hop"]),
             model_used=row["model_used"],
             status=row["status"],
+            prompt_meta=(PromptMeta.model_validate_json(row["prompt_meta_json"], strict=True).model_dump()
+                         if row["prompt_meta_json"] else None),
             prompt_text=row["prompt_text"] or "",
             stdout_text=row["stdout_text"] or "",
             stderr_text=row["stderr_text"] or "",
@@ -2054,6 +2060,18 @@ class GroupStore:
                 ),
             )
         return self.get_run(run_id)  # type: ignore[return-value]
+
+    def record_prompt_meta(self, run_id: str, meta: PromptMeta, pid: int | None = None) -> bool:
+        # Compare and advance atomically, including cancellation by another writer.
+        with self._tx() as conn:
+            result = conn.execute(
+                """UPDATE runs SET prompt_meta_json=?, pid=COALESCE(?,pid)
+                   WHERE id=? AND status NOT IN ('succeeded','failed','timeout','cancelled')
+                   AND CASE json_extract(prompt_meta_json, '$.stage')
+                       WHEN 'started' THEN 2 WHEN 'argv_built' THEN 1 ELSE 0 END <= ?""",
+                (meta.model_dump_json(), pid, run_id, STAGES.index(meta.stage)),
+            )
+            return result.rowcount == 1
 
     def update_run(
         self,

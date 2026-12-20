@@ -518,9 +518,11 @@ class AgyAdapter(HarnessAdapter):
                 cmd.extend(["--model", req.model])
             return cmd
 
-        safe_prompt = cap_prompt_for_windows_argv(req.prompt, _make)
+        safe_prompt = cap_prompt_for_windows_argv(req.prompt, _make, budget_report=req.budget_report)
         argv = _make(safe_prompt)
         assert_args_for_access_mode(argv, req.access_mode)
+        if req.on_argv_built:
+            req.on_argv_built()
         return argv
 
     async def run(self, req: RunRequest) -> RunResult:
