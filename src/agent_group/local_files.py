@@ -1,5 +1,6 @@
 """Loopback-only Explorer selection and bounded raster previews for chat links."""
 
+import hashlib
 import io
 import ipaddress
 import os
@@ -92,6 +93,43 @@ def _parse(raw: str) -> Path:
 
 
 def _checked(request: Request, target: Target) -> Path:
+    try:
+        return _primary(request, target)
+    except HTTPException as exc:
+        if exc.status_code != 404 or not target.att_id:
+            raise
+        # A local_ref stores the original path only. Never infer a sibling copy
+        # or reuse a different group's upload solely because the name matches.
+        store = request.app.state.store
+        att = store.get_attachment(target.att_id)
+        if not att or att.source_type != "local_ref" or not att.sha256:
+            raise
+        files = request.app.state.settings.files_dir.absolute()
+        for copy in store.list_group_attachments(att.group_id):
+            if copy.source_type != "upload" or copy.sha256 != att.sha256 or not copy.storage_path:
+                continue
+            if not _absolute(copy.storage_path).is_relative_to(files):
+                continue
+            try:
+                path = _primary(request, Target(att_id=copy.id))
+            except HTTPException as error:
+                if error.status_code == 404:
+                    continue
+                raise
+            if path.suffix.lower() != Path(att.original_name).suffix.lower() or not path.is_file():
+                continue
+            try:
+                if path.stat().st_size != att.size_bytes:
+                    continue
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() == att.sha256:
+                        return path
+            except OSError:
+                continue
+        raise
+
+
+def _primary(request: Request, target: Target) -> Path:
     store: GroupStore = request.app.state.store
     if (target.path is None) == (target.att_id is None):
         raise HTTPException(422, "请提供 path 或 att_id 其中一项")
@@ -102,6 +140,8 @@ def _checked(request: Request, target: Target) -> Path:
         path = _absolute(att.storage_path)
     else:
         path = _parse(target.path or "")
+    if path.name.casefold() == "vault.json":
+        _deny()
     roots = [request.app.state.settings.data_dir.absolute(), Path.home() / ".gemini/antigravity-cli/brain"]
     for raw in store.local_workspace_paths():
         try:
@@ -146,12 +186,36 @@ def reveal(request: Request, target: Target):
         subprocess.Popen([str(explorer), arg], shell=False)
     except OSError:
         raise HTTPException(503, "无法启动资源管理器") from None
-    return {"ok": True}
+    return {"ok": True, "resolved": str(path)}
 
 
-@router.get("/media")
-def media(request: Request, path: str):
-    src = _checked(request, Target(path=path))
+@router.post("/open")
+def open_local(request: Request, target: Target):
+    path = _checked(request, target)
+    ext = path.suffix.lower()
+    directory = path.is_dir()
+    image = not directory and ext in _FORMATS
+    if image:
+        _read_image(path)
+    elif not directory and ext not in {".md", ".txt", ".log", ".json"}:
+        raise HTTPException(403, "该类型仅支持定位文件，不允许直接打开")
+    if os.name != "nt":
+        raise HTTPException(501, "仅支持 Windows 本机打开")
+    system = Path(os.environ["SystemRoot"])
+    try:
+        if directory:
+            subprocess.Popen([str(system / "explorer.exe"), str(path)], shell=False)
+        elif image:
+            # Only verified raster files may use the Windows image association.
+            os.startfile(str(path), "open")
+        else:
+            subprocess.Popen([str(system / "System32/notepad.exe"), str(path)], shell=False)
+    except OSError:
+        raise HTTPException(503, "无法打开文件或目录，请尝试定位文件") from None
+    return {"ok": True, "resolved": str(path)}
+
+
+def _read_image(src: Path) -> tuple[bytes, str]:
     fmt = _FORMATS.get(src.suffix.lower())
     if not fmt or not src.is_file():
         raise HTTPException(415, "仅支持 PNG、JPEG、GIF、WebP 图片")
@@ -173,7 +237,14 @@ def media(request: Request, path: str):
             image.verify()
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         raise HTTPException(415, "图片无效或格式不符") from None
-    return Response(raw, media_type=Image.MIME[fmt], headers={
+    return raw, Image.MIME[fmt]
+
+
+@router.get("/media")
+def media(request: Request, path: str | None = None, att_id: str | None = None):
+    raw, mime = _read_image(_checked(request, Target(path=path, att_id=att_id)))
+    return Response(raw, media_type=mime, headers={
+        "Content-Disposition": "inline",
         "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
         "Cross-Origin-Resource-Policy": "same-origin", "Content-Security-Policy": "default-src 'none'; sandbox",
     })
