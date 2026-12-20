@@ -221,6 +221,16 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 [data-theme="dark"] .hop-pill.paused { background: rgba(255,125,0,0.2); color: #ffb366; }
 
 .chat-header-actions, .pane-actions { display: flex; align-items: center; gap: 6px; }
+.header-chip-btn { white-space: nowrap; flex-shrink: 0; }
+.chat-header-actions { min-width: 0; max-width: 68%; overflow-x: auto; scrollbar-width: thin; }
+.chat-header-actions > * { flex-shrink: 0; }
+.composer-footer { gap: 6px; flex-wrap: wrap; }
+.composer-footer .composer-hint { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.batch-label { font-size: 12px; display: flex; align-items: center; white-space: nowrap; }
+.right-sec-head [aria-pressed="true"] { color: var(--qq-blue); font-weight: 600; }
+.work-card { padding: 9px 6px; border-bottom: 1px solid var(--border); font-size: 12px; overflow-wrap: anywhere; }
+.work-card small { display: block; color: var(--text-muted); margin: 4px 0; }
+.work-card button { text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .header-chip-btn, .mini-btn {
   border: 1px solid var(--border); background: var(--bg-panel); color: var(--text);
   padding: 5px 10px; border-radius: 7px; font-size: 12px;

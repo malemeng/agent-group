@@ -70,6 +70,7 @@
             <span class="hop-pill" id="chatHopBadge">接力 0/6</span>
           </div>
           <div class="chat-header-actions">
+            <button class="header-chip-btn" id="stopRound">打断本轮</button>
             <button class="header-chip-btn" id="togglePauseBtn" title="暂停/继续自动接力">暂停接力</button>
             <button class="header-chip-btn" id="continueRelayBtn" title="延长接力上限 +6 轮" hidden>继续 +6轮</button>
             <button class="header-chip-btn admin-nudge-btn" id="adminNudgeBtn" type="button" title="请群管理员审视进展并推进讨论" hidden>推进</button>
@@ -167,6 +168,8 @@
           <textarea id="composerInput" aria-label="输入消息" placeholder="输入消息… 可 @agy @dsh @codex @qoder 或 @all，支持拖拽文件 / Ctrl+V 粘贴截图 / 直接贴本机路径"></textarea>
           <div class="composer-footer">
             <span class="composer-hint">Enter 发送 · Shift+Enter 换行 · 右键气泡可引用/撤回/重跑</span>
+            <label class="batch-label"><input type="checkbox" id="batchMode">连续发言</label>
+            <button class="mini-btn" id="finishBatch" hidden>说完了，开始处理</button>
             <button class="qq-send-btn" id="sendBtn">发送</button>
           </div>
         </footer>
@@ -245,10 +248,12 @@
       </div>
       <div class="right-section members-sec">
         <div class="right-sec-head">
-          <span id="rightMemberTitle">群成员 4/4</span>
+          <button class="mini-link-btn" id="rightMemberTitle" aria-pressed="true">群成员</button>
+          <button class="mini-link-btn" id="workTab" aria-pressed="false">工作</button>
           <button class="mini-link-btn invite-member-btn" id="inviteMemberBtn" type="button" title="从通讯录拉人进当前群">+ 拉人</button>
         </div>
         <div class="member-list" id="memberList"></div>
+        <div class="member-list" id="workList" hidden></div>
       </div>
     </aside>
   </div>

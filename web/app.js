@@ -737,6 +737,7 @@
     state.members = members;
     restoreDraft(savedDraft(groupId));
     state.messages = messages;
+    if (!$("workList").hidden) loadRuns();
     renderGroupList();
     renderGroupHeader();
     renderMembers();
@@ -771,6 +772,7 @@
       const rows = await api(`/api/groups/${groupId}/runs`);
       if (seq !== runsSeq || state.currentGroupId !== groupId) return;
       state.runs = rows;
+      renderWork();
       renderRuns();
     } catch (err) {
       if (seq === runsSeq && state.currentGroupId === groupId) showToast(err.message, "error");
@@ -981,9 +983,10 @@
         const r = JSON.parse(e.data);
         if (r?.id && TERMINAL_RUN_STATUSES.has(r.status)) {
           removeDraft(r.id);
+          stopping.delete(r.id);
         }
       } catch {}
-      if ($("view-runs").classList.contains("active")) loadRuns();
+      if (!$("workList").hidden || $("view-runs").classList.contains("active")) loadRuns();
     });
     es.addEventListener("file_added", () => {
       if ($("view-files").classList.contains("active")) loadFiles();
@@ -1051,12 +1054,16 @@
     if (triggerKey !== "mention") hideUnmentionedHint();
 
     const maxH = g.max_relay_hops + (g.relay_hop_offset || 0);
-    const lastHop = state.messages.length ? state.messages[state.messages.length - 1].hop || 0 : 0;
+    const lastHop = g.relay_hop ?? "–";
+    const reason = g.pause_reason || (g.paused ? "manual" : "none");
+    const label = {manual:"手动暂停", waiting_user:"等待回复", goal_paused:"目标暂停", hop_limit:"已达上限"}[reason];
     const hopEl = $("chatHopBadge");
-    hopEl.textContent = g.paused ? `已暂停 (${lastHop}/${maxH})` : `接力 ${lastHop}/${maxH}`;
-    hopEl.classList.toggle("paused", !!g.paused);
+    hopEl.textContent = label ? `${label} (${lastHop}/${maxH})` : `接力 ${lastHop}/${maxH}`;
+    hopEl.classList.toggle("paused", !!label);
     $("togglePauseBtn").textContent = g.paused ? "恢复接力" : "暂停接力";
-    $("continueRelayBtn").hidden = !g.paused;
+    $("continueRelayBtn").hidden = reason !== "hop_limit";
+    $("togglePauseBtn").hidden = !["none", "manual"].includes(reason);
+    syncControls();
     const nudgeBtn = $("adminNudgeBtn");
     if (nudgeBtn) {
       const adminId = g.admin_member_id || null;
@@ -1335,6 +1342,7 @@
   }
 
   function renderMembers() {
+    renderWork();
     const activeCount = state.members.filter((m) => m.effective_enabled).length;
     $("rightMemberTitle").textContent = `群成员 ${activeCount}/${state.members.length}`;
     $("memberList").innerHTML = state.members.map((m) => {
@@ -1628,7 +1636,7 @@
           draft.cancelling = false;
           cancelBtn.disabled = false;
           cancelBtn.textContent = "取消";
-          alert("取消失败：" + err.message);
+          showToast("取消失败：" + err.message, "error");
         }
       };
     }
@@ -1943,11 +1951,96 @@
     reportPostWarning(res);
   }
 
+  const batches = new Map(), locks = new Set(), stopping = new Set(), stoppingGroups = new Set();
+  const activeRun = r => ["queued","running"].includes(r.status);
+  function syncControls() {
+    const id = state.currentGroupId, batch = batches.get(id);
+    const busy = locks.has(id), legacy = !state.currentGroup?.pause_reason;
+    $("batchMode").checked = !!batch;
+    $("batchMode").disabled = busy || legacy || !!batch?.sent || !!batch?.sending;
+    $("finishBatch").hidden = !batch;
+    $("finishBatch").disabled = busy || !batch?.sent || !!batch?.sending;
+    $("sendBtn").disabled = busy;
+    $("stopRound").textContent = stoppingGroups.has(id) ? "正在停止…" : "打断本轮";
+    $("stopRound").disabled = busy || legacy;
+    $("togglePauseBtn").disabled = $("continueRelayBtn").disabled = busy;
+  }
+
+  async function groupAction(path, body) {
+    const id = state.currentGroupId;
+    if (!id || pendingGroupId || loadedGroupId !== id || locks.has(id)) return;
+    const stop = path === "/cancel-active";
+    if (stop) stoppingGroups.add(id);
+    locks.add(id);
+    syncControls();
+    try {
+      const result = await api(`/api/groups/${id}${path}`, {
+        method: path ? "POST" : "PATCH", body: JSON.stringify(body || {})
+      });
+      if (stop) {
+        if (result.ok === false) throw new Error("打断请求未接受");
+        // Cancellation is asynchronous. Check only the original runs, never cancel new ones.
+        const rows = () => api(`/api/groups/${id}/runs`);
+        let live = (await rows()).filter(activeRun);
+        const ids = new Set(live.map(r => r.id));
+        for (let i = 0; live.length && i < 12; ++i) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          live = (await rows()).filter(r => ids.has(r.id) && activeRun(r));
+        }
+        if (live.length) throw new Error("停止尚未确认，请查看工作栏");
+        showToast("本轮已无运行或排队任务");
+      } else if (path === "/dispatch-pending") {
+        if (result.dispatch_error) throw new Error(result.dispatch_error);
+        batches.delete(id);
+        showToast("连续发言已提交");
+      }
+    } catch (err) {
+      showToast("操作失败：" + err.message, "error");
+    } finally {
+      locks.delete(id);
+      stoppingGroups.delete(id);
+      syncControls();
+    }
+  }
+
+  function renderWork() {
+    const list = $("workList");
+    if (list.hidden) return;
+    list.innerHTML = state.members.map(m => {
+      const runs = state.runs.filter(r => r.member_id === m.id && activeRun(r));
+      return `<div class="work-card"><strong>${esc(m.display_name)}</strong>` +
+        (runs.map(r => {
+          const msg = state.messages.find(x => x.id === r.trigger_msg_id);
+          const start = Date.parse(r.started_at || r.created_at);
+          return `<small><span data-phase="${esc(r.id)}">${r.status === "queued" ? "排队中" : "执行中"}</span>
+            <time data-start="${start}"></time></small>
+            <button class="mini-link-btn" data-source="${Number(r.trigger_msg_id)}">#${Number(r.trigger_msg_id)} ${esc(msg?.content?.slice(0,60) || "触发消息")}</button>
+            <button class="mini-link-btn" data-stop="${esc(r.id)}" ${stopping.has(r.id) ? "disabled" : ""}>${stopping.has(r.id) ? "正在停止…" : "打断"}</button>`;
+        }).join("") || `<small>${["running","queued"].includes(m.runtime_status) ? "同步中…" : "空闲"}</small>`) + "</div>";
+    }).join("");
+    tickWork();
+  }
+
+  function tickWork() {
+    const list = $("workList");
+    if (list.hidden) return;
+    for (const el of list.querySelectorAll("[data-start]")) {
+      const start = Number(el.dataset.start);
+      if (Number.isFinite(start)) el.textContent = fmtElapsed(Math.max(0, Date.now() - start));
+    }
+    for (const el of list.querySelectorAll("[data-phase]")) {
+      const phase = state.drafts.get(el.dataset.phase)?.phase;
+      if (phase) el.textContent = phase;
+    }
+  }
+
   async function sendMessage() {
     if (!state.currentGroupId) return;
     // Never send while a group switch is still loading (composer still belongs to the previous group).
     if (pendingGroupId || loadedGroupId !== state.currentGroupId) return;
     const targetGroupId = state.currentGroupId;
+    if (locks.has(targetGroupId)) return;
+    const batch = batches.get(targetGroupId);
     const triggerMode = state.currentGroup?.trigger_mode || "smart";
     const input = $("composerInput");
     const rawValue = input.value;
@@ -1968,10 +2061,11 @@
     renderReplyBar();
     closeComposerMenus();
     let res;
+    if (batch) { batch.sending++; syncControls(); }
     try {
       res = await api(`/api/groups/${targetGroupId}/messages`, {
         method: "POST",
-        body: JSON.stringify({ sender_id: "user", sender_type: "human", content, reply_to_id, attachment_ids }),
+        body: JSON.stringify({ sender_id: "user", sender_type: "human", content, reply_to_id, attachment_ids, ...(batch ? {defer_dispatch: true} : {}) }),
       });
     } catch (err) {
       const live = state.currentGroupId === targetGroupId && loadedGroupId === targetGroupId;
@@ -1983,9 +2077,15 @@
       if (!live || pendingGroupId) state.composerDrafts.set(targetGroupId, draft);
       showToast("发送失败：" + err.message, "error");
       return;
+    } finally {
+      if (batch) {
+        if (res) batch.sent++;
+        batch.sending--;
+        syncControls();
+      }
     }
     reportPostWarning(res);
-    if (res?.dispatch_error) return;
+    if (batch || res?.dispatch_error) return;
     if (
       triggerMode === "mention" &&
       !hasMention &&
@@ -4114,11 +4214,43 @@
     $("sendToAllBtn").onclick = sendToAllFromHint;
     $("dismissUnmentionedBtn").onclick = hideUnmentionedHint;
     $("toggleRightPaneBtn").onclick = () => $("app").classList.toggle("hide-right");
-    $("togglePauseBtn").onclick = async () => {
-      await api(`/api/groups/${state.currentGroupId}`, { method: "PATCH", body: JSON.stringify({ paused: !state.currentGroup.paused }) });
+    $("togglePauseBtn").onclick = () => groupAction("", {paused: !state.currentGroup.paused});
+    $("continueRelayBtn").onclick = () => groupAction("/continue-relay?add_hops=6");
+    $("stopRound").onclick = () => groupAction("/cancel-active");
+    $("batchMode").onchange = e => {
+      if (e.target.checked) {
+        hideUnmentionedHint();
+        batches.set(state.currentGroupId, {sent:0, sending:0});
+      } else batches.delete(state.currentGroupId);
+      syncControls();
     };
-    $("continueRelayBtn").onclick = async () => {
-      await api(`/api/groups/${state.currentGroupId}/continue-relay?add_hops=6`, { method: "POST" });
+    $("finishBatch").onclick = () => groupAction("/dispatch-pending");
+    function selectWork(on) {
+      $("memberList").hidden = $("inviteMemberBtn").hidden = on;
+      $("workList").hidden = !on;
+      $("workTab").setAttribute("aria-pressed", String(on));
+      $("rightMemberTitle").setAttribute("aria-pressed", String(!on));
+      if (on) { renderWork(); loadRuns(); }
+    }
+    $("workTab").onclick = () => selectWork(true);
+    $("rightMemberTitle").onclick = () => selectWork(false);
+    setInterval(tickWork, 1000);
+    $("workList").onclick = async e => {
+      const {source, stop} = e.target.dataset;
+      if (source) {
+        if (!$("msg-" + source)) return showToast("原消息不在已加载范围内");
+        jumpToMessage(Number(source));
+      }
+      if (!stop || stopping.has(stop)) return;
+      stopping.add(stop);
+      renderWork();
+      try {
+        const result = await api(`/api/runs/${stop}/cancel`, {method:"POST"});
+        if (!result.ok) throw new Error("任务已结束或无法取消");
+      } catch (err) {
+        stopping.delete(stop);
+        showToast(err.message, "error");
+      } finally { loadRuns(); }
     };
     $("adminNudgeBtn").onclick = async () => {
       if (!state.currentGroupId) return;
