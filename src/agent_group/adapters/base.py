@@ -6,10 +6,11 @@ import asyncio
 import contextlib
 import inspect
 import json
+import re
 import subprocess
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -147,6 +148,10 @@ _HISTORY_HEAD_ANCHORS: tuple[str, ...] = (
     "\n\n【以下是你上次发言后的群内新消息】",
     "\n\n【最近群聊记录】",
 )
+# A real history message block starts at the beginning of a block (or the history
+# section) with "[#id] sender (hop N)"; quoted text inside a body is not preceded by
+# the "\n\n" block separator, and ids are further intersected with builder.kept_msg_ids.
+_MESSAGE_HEADER_RE = re.compile(r"(?:(?<=\n\n)|^)\[#(\d+)\] [^\n]*?\(hop \d+\)")
 
 
 class PromptBudgetError(ValueError):
@@ -193,12 +198,28 @@ def _split_prompt_sections(prompt: str) -> tuple[str, str, str]:
     return head, middle, tail
 
 
+def _message_blocks(text: str) -> list[tuple[int, int, int]]:
+    """Return ``(start, end_exclusive, msg_id)`` for complete history blocks in ``text``."""
+    matches = list(_MESSAGE_HEADER_RE.finditer(text))
+    blocks: list[tuple[int, int, int]] = []
+    for i, m in enumerate(matches):
+        start = m.start()
+        if i + 1 < len(matches):
+            end = max(start + 1, matches[i + 1].start() - 2)  # exclude the "\n\n" separator
+        else:
+            end = len(text)
+        blocks.append((start, end, int(m.group(1))))
+    return blocks
+
+
 def cap_prompt_for_windows_argv(
     prompt: str,
     build_argv: Callable[[str], list[str]],
     *,
     max_raw_chars: int | None = None,
     max_cmdline_utf16: int = _WIN_CMDLINE_UTF16_SAFE_LIMIT,
+    budget_report: dict[str, Any] | None = None,
+    kept_msg_ids: Iterable[int] | None = None,
 ) -> str:
     """Fit a prompt into the Windows command line by trimming only middle history.
 
@@ -206,19 +227,79 @@ def cap_prompt_for_windows_argv(
     whole prompt does not fit, a middle omission marker is inserted and the largest
     suffix of the middle history that fits is kept. Raises ``PromptBudgetError`` if
     the protected head + tail alone cannot fit (instead of silently dropping them).
+
+    When ``budget_report`` is a dict, a content-free ``report["argv"]`` summary is
+    filled in. Omitted message ids are detected only for complete message blocks cut
+    from the middle and are intersected with ``kept_msg_ids`` (or the ids recorded by
+    ``report["builder"]``); a block cut mid-body is reported separately as
+    ``partial_msg_id`` instead of being counted as fully omitted.
     """
+    def argv_utf16(text: str) -> int:
+        return _utf16_len(subprocess.list2cmdline(build_argv(text)))
+
     def fits(text: str) -> bool:
         # Every code point encodes to at least one UTF-16 unit, and argv adds overhead.
         if len(text) > max_cmdline_utf16:
             return False
-        return _utf16_len(subprocess.list2cmdline(build_argv(text))) <= max_cmdline_utf16
+        return argv_utf16(text) <= max_cmdline_utf16
 
     def ok(text: str) -> bool:
         if max_raw_chars is not None and len(text) > max_raw_chars:
             return False
         return fits(text)
 
+    def allowed_message_ids() -> set[int] | None:
+        if kept_msg_ids is not None:
+            return {int(x) for x in kept_msg_ids}
+        if isinstance(budget_report, dict):
+            builder = budget_report.get("builder")
+            if isinstance(builder, dict) and isinstance(builder.get("kept_msg_ids"), (list, tuple, set)):
+                out: set[int] = set()
+                for x in builder["kept_msg_ids"]:
+                    try:
+                        out.add(int(x))
+                    except (TypeError, ValueError):
+                        continue
+                return out
+        return None
+
+    def write_report(
+        *,
+        result: str,
+        truncated: bool,
+        total_argv_utf16: int,
+        omitted_ids: list[int],
+        partial_id: int | None,
+        marker_inserted: bool,
+    ) -> None:
+        if not isinstance(budget_report, dict):
+            return
+        allowed = allowed_message_ids()
+        if allowed is not None:
+            omitted_ids = [i for i in omitted_ids if i in allowed]
+            if partial_id is not None and partial_id not in allowed:
+                partial_id = None
+        budget_report["argv"] = {
+            "limit_utf16": max_cmdline_utf16,
+            "truncated": truncated,
+            "raw_prompt_chars": len(prompt),
+            "kept_prompt_chars": len(result),
+            "kept_argv_utf16": total_argv_utf16,
+            "omitted_chars": len(prompt) - len(result),
+            "omitted_msg_ids": sorted(set(omitted_ids)),
+            "partial_msg_id": partial_id,
+            "marker_inserted": marker_inserted,
+        }
+
     if ok(prompt):
+        write_report(
+            result=prompt,
+            truncated=False,
+            total_argv_utf16=argv_utf16(prompt),
+            omitted_ids=[],
+            partial_id=None,
+            marker_inserted=False,
+        )
         return prompt
 
     head, middle, tail = _split_prompt_sections(prompt)
@@ -235,7 +316,7 @@ def cap_prompt_for_windows_argv(
 
     protected = compose(0)
     if not ok(protected):
-        detail_utf16 = _utf16_len(subprocess.list2cmdline(build_argv(protected)))
+        detail_utf16 = argv_utf16(protected)
         raise PromptBudgetError(
             "提示词必要部分（系统头+尾部指令）无法放入命令行："
             f"{detail_utf16} UTF-16 单元 > 上限 {max_cmdline_utf16}"
@@ -261,14 +342,35 @@ def cap_prompt_for_windows_argv(
             trial = compose(cand)
             if ok(trial):
                 result = trial
+                best = cand
                 break
         else:
             result = protected
+            best = 0
     if not ok(result) or (tail and not result.endswith(tail)):
         raise PromptBudgetError(
             "提示词必要部分（系统头+尾部指令）无法放入命令行上限 "
             f"{max_cmdline_utf16} UTF-16 单元"
         )
+
+    # Classify which complete message blocks were fully dropped vs cut mid-body.
+    omitted_ids: list[int] = []
+    partial_id: int | None = None
+    if middle and best < len(middle):
+        cut = len(middle) - best
+        for start, end, msg_id in _message_blocks(middle):
+            if end <= cut:
+                omitted_ids.append(msg_id)
+            elif start < cut < end:
+                partial_id = msg_id
+    write_report(
+        result=result,
+        truncated=result != prompt,
+        total_argv_utf16=argv_utf16(result),
+        omitted_ids=omitted_ids,
+        partial_id=partial_id,
+        marker_inserted=bool(middle) and best < len(middle),
+    )
     return result
 
 

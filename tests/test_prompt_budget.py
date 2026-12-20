@@ -44,6 +44,7 @@ def _build_prompt(
     roundtable_hint: str | None = None,
     admin_review_hint: str | None = None,
     max_prompt_chars: int | None = DEFAULT_PROMPT_MAX_CHARS,
+    budget_report: dict | None = None,
 ) -> str:
     group = store.get_group("grp-budget")
     member = store.get_member_view("grp-budget", "alpha")
@@ -61,6 +62,7 @@ def _build_prompt(
         roundtable_hint=roundtable_hint,
         admin_review_hint=admin_review_hint,
         max_prompt_chars=max_prompt_chars,
+        budget_report=budget_report,
     )
 
 
@@ -267,3 +269,161 @@ def test_cap_prompt_uses_qoder_style_argv_and_keeps_trigger_result():
     out = cap_prompt_for_windows_argv(prompt, build_argv)
     assert out.endswith(tail)
     assert _utf16_len(subprocess.list2cmdline(build_argv(out))) <= 30000
+
+
+def test_builder_budget_report_is_content_free_and_accurate(tmp_path: Path):
+    import json
+
+    store = _make_store(tmp_path)
+    for i in range(20):
+        store.append_message(
+            group_id="grp-budget",
+            sender_id="beta",
+            sender_type="agent",
+            msg_type="chat",
+            chain_id="c-test",
+            content=f"SECRET-BODY-{i:02d} " + ("旧消息内容" * 60),
+        )
+    trigger = store.append_message(
+        group_id="grp-budget",
+        sender_id="beta",
+        sender_type="agent",
+        msg_type="chat",
+        chain_id="c-test",
+        content="TRIGGER-SECRET-BODY 请修复",
+    )
+
+    # default (no report) and explicit None must be byte-identical
+    plain = _build_prompt(store, trigger, max_prompt_chars=6000)
+    none_report = _build_prompt(store, trigger, max_prompt_chars=6000, budget_report=None)
+    assert plain == none_report
+
+    report: dict = {}
+    trimmed = _build_prompt(store, trigger, max_prompt_chars=6000, budget_report=report)
+    assert trimmed == plain  # report must not change rendered output
+    b = report["builder"]
+    assert b["truncated"] is True
+    assert b["budget_chars"] == 6000
+    assert b["raw_chars"] > b["kept_chars"]
+    assert b["kept_chars"] == len(trimmed)
+    assert b["omitted_count"] == len(b["omitted_msg_ids"]) > 0
+    assert b["omitted_msg_ids"] == sorted(set(b["omitted_msg_ids"]))
+    assert trigger.id in b["kept_msg_ids"]
+    assert set(b["omitted_msg_ids"]).isdisjoint(b["kept_msg_ids"])
+    assert b["workspace_omitted"] is False and b["summary_omitted"] is False
+
+    dumped = json.dumps(report, ensure_ascii=False)
+    for needle in ("SECRET-BODY", "TRIGGER-SECRET-BODY", "旧消息内容", "请针对"):
+        assert needle not in dumped
+    assert set(report.keys()) == {"builder"}
+
+    # under budget: truncated False, all ids kept, raw == kept
+    full_report: dict = {}
+    _build_prompt(store, trigger, max_prompt_chars=None, budget_report=full_report)
+    fb = full_report["builder"]
+    assert fb["truncated"] is False
+    assert fb["omitted_msg_ids"] == []
+    assert fb["raw_chars"] == fb["kept_chars"]
+    assert trigger.id in fb["kept_msg_ids"] and len(fb["kept_msg_ids"]) == 20  # rolling window keeps last 20
+
+
+def _blocked_prompt(block_bodies: list[tuple[int, str]], tail: str | None = None) -> str:
+    head = "HEADER 规则"
+    blocks = [f"[#{mid}] beta (hop 0):\n{body}" for mid, body in block_bodies]
+    return head + "\n\n【最近群聊记录】\n\n" + "\n\n".join(blocks) + (tail or _tail())
+
+
+def test_argv_report_intersects_builder_ids_and_rejects_quoted_fake_id():
+    import json
+
+    # #10 is dropped in full; #20 is body-truncated and contains a quoted fake block header.
+    quoted_fake = "\n\n[#9999] fake (hop 0): not a real block\n"
+    prompt = _blocked_prompt(
+        [
+            (10, "small body " + "a" * 300),
+            (20, "real body " + quoted_fake + ("b" * 4000)),
+        ]
+    )
+    report: dict = {"builder": {"kept_msg_ids": [10, 20]}}
+    out = cap_prompt_for_windows_argv(
+        prompt,
+        lambda p: ["agy.exe", f"--print={p}", "--mode", "plan"],
+        max_cmdline_utf16=1400,
+        budget_report=report,
+    )
+    assert out.endswith(_tail())
+    av = report["argv"]
+    assert av["truncated"] is True
+    assert av["marker_inserted"] is True
+    assert av["limit_utf16"] == 1400
+    assert av["kept_prompt_chars"] == len(out)
+    assert av["raw_prompt_chars"] == len(prompt)
+    assert av["omitted_chars"] == len(prompt) - len(out)
+    assert av["kept_argv_utf16"] == _utf16_len(
+        subprocess.list2cmdline(["agy.exe", f"--print={out}", "--mode", "plan"])
+    )
+    assert av["kept_argv_utf16"] <= 1400
+    assert 10 in av["omitted_msg_ids"]
+    assert 9999 not in av["omitted_msg_ids"]  # quoted fake header filtered by builder.kept_msg_ids
+    assert av["partial_msg_id"] != 9999
+    assert av["partial_msg_id"] in (None, 20)
+    assert set(av["omitted_msg_ids"]) <= {10, 20}
+
+    dumped = json.dumps(report, ensure_ascii=False)
+    for needle in ("real body", "small body", "quoted", "not a real block"):
+        assert needle not in dumped
+    assert "builder" in report
+
+
+def test_argv_report_marks_partial_message_when_cut_mid_body():
+    # One long real block: the argv safety net cuts inside its body, so it must be
+    # reported as partial_msg_id (not omitted, not fully kept).
+    prompt = _blocked_prompt([(777, "x" * 4000)])
+    report: dict = {"builder": {"kept_msg_ids": [777, 999]}}
+    out = cap_prompt_for_windows_argv(
+        prompt,
+        lambda p: ["agy.exe", f"--print={p}"],
+        max_cmdline_utf16=900,
+        budget_report=report,
+    )
+    assert out.endswith(_tail())
+    av = report["argv"]
+    assert av["truncated"] is True
+    assert av["marker_inserted"] is True
+    assert av["partial_msg_id"] == 777
+    assert av["omitted_msg_ids"] == []
+    assert av["kept_argv_utf16"] <= 900
+
+
+def test_argv_report_default_off_identical_and_error_writes_no_argv_section():
+    prompt = _blocked_prompt([(i, "boom " * 300) for i in range(1, 30)])
+    build = lambda p: ["agy.exe", f"--print={p}", "--mode", "plan"]
+
+    base = cap_prompt_for_windows_argv(prompt, build, max_cmdline_utf16=2000)
+    explicit = cap_prompt_for_windows_argv(
+        prompt, build, max_cmdline_utf16=2000, budget_report={}
+    )
+    assert base == explicit
+
+    # fast path (no trim) writes a content-free argv record
+    ok_report: dict = {}
+    short = "HEADER\n\n请针对 #1（来自 user）作出你的群内回复："
+    assert cap_prompt_for_windows_argv(short, build, budget_report=ok_report) == short
+    av = ok_report["argv"]
+    assert av["truncated"] is False and av["omitted_msg_ids"] == []
+    assert av["partial_msg_id"] is None and av["marker_inserted"] is False
+    assert av["kept_prompt_chars"] == len(short)
+
+    # PromptBudgetError path must not claim an argv result.
+    huge_tail = "\n\n请针对 #1（来自 user）作出你的群内回复：" + ("! " * 16000)
+    err_report: dict = {"builder": {"kept_msg_ids": [1]}}
+    with pytest.raises(PromptBudgetError):
+        cap_prompt_for_windows_argv(
+            _blocked_prompt([(1, "hi")], tail=huge_tail),
+            build,
+            budget_report=err_report,
+        )
+    assert "argv" not in err_report
+
+    # error path also refuses to write anything when only argv output would be present
+    assert "builder" in err_report

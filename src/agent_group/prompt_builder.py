@@ -310,17 +310,54 @@ def _assemble_prompt(header_block: str, segments: list[Any]) -> str:
     return header_block + "\n\n" + "\n\n".join(parts)
 
 
+def _fill_builder_report(
+    report: dict[str, Any] | None,
+    segments: list[dict[str, Any]],
+    keep: list[bool],
+    max_chars: int | None,
+    raw_chars: int,
+    kept_chars: int,
+) -> None:
+    """Record content-free budget metadata into ``report['builder']``."""
+    if not isinstance(report, dict):
+        return
+    omitted: list[int] = []
+    kept: list[int] = []
+    for seg, k in zip(segments, keep):
+        if seg.get("kind") != "message" or seg.get("msg_id") is None:
+            continue
+        (kept if k else omitted).append(int(seg["msg_id"]))
+    omitted_ids = sorted(set(omitted))
+    kept_ids = sorted(set(kept))
+    workspace_omitted = any(seg.get("kind") == "workspace" and not k for seg, k in zip(segments, keep))
+    summary_omitted = any(seg.get("kind") == "summary" and not k for seg, k in zip(segments, keep))
+    report["builder"] = {
+        "budget_chars": max_chars,
+        "raw_chars": raw_chars,
+        "kept_chars": kept_chars,
+        "truncated": bool(
+            kept_chars != raw_chars or omitted_ids or workspace_omitted or summary_omitted
+        ),
+        "omitted_msg_ids": omitted_ids,
+        "omitted_count": len(omitted_ids),
+        "workspace_omitted": workspace_omitted,
+        "summary_omitted": summary_omitted,
+        "kept_msg_ids": kept_ids,
+    }
+
+
 def _render_budgeted_prompt(
     header_block: str,
     segments: list[dict[str, Any]],
     max_chars: int | None,
+    report: dict[str, Any] | None = None,
 ) -> str:
     """Join prompt segments, dropping middle history first when over budget."""
     full = _assemble_prompt(header_block, segments)
-    if max_chars is None or max_chars <= 0 or len(full) <= max_chars:
-        return full
-
     keep = [True] * len(segments)
+    if max_chars is None or max_chars <= 0 or len(full) <= max_chars:
+        _fill_builder_report(report, segments, keep, max_chars, len(full), len(full))
+        return full
 
     def render() -> str:
         out: list[str] = []
@@ -363,7 +400,9 @@ def _render_budgeted_prompt(
         for idx, seg in enumerate(segments):
             if seg["kind"] == kind and keep[idx]:
                 keep[idx] = False
-    return render()
+    result = render()
+    _fill_builder_report(report, segments, keep, max_chars, len(full), len(result))
+    return result
 
 
 def build_member_prompt(
@@ -382,11 +421,14 @@ def build_member_prompt(
     admin_review_hint: str | None = None,
     context_gap_note: str | None = None,
     max_prompt_chars: int | None = DEFAULT_PROMPT_MAX_CHARS,
+    budget_report: dict[str, Any] | None = None,
 ) -> str:
     """Build either cache-friendly incremental delta prompt (resume) or rolling window prompt.
 
     Prompts longer than ``max_prompt_chars`` drop oldest middle history first and keep
     the header, trigger message, newest messages and trailing instructions intact.
+    When ``budget_report`` is a dict, a content-free ``report["builder"]`` summary
+    (raw/kept sizes, omitted & kept message ids, omitted context blocks) is filled in.
     """
     resuming = bool(use_resume and session and session.native_session_id)
     if resuming and session is not None:
@@ -502,7 +544,7 @@ def build_member_prompt(
             pinned=True,
         )
     )
-    return _render_budgeted_prompt(header_block, segments, max_prompt_chars)
+    return _render_budgeted_prompt(header_block, segments, max_prompt_chars, budget_report)
 
 
 def build_stateless_chat_payload(
