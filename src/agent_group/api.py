@@ -23,6 +23,7 @@ from .bus import EventBus
 from .config import AppSettings, load_default_members
 from .exporter import export_html, export_json, export_markdown
 from .files import FilePipeline, detect_local_paths_in_text
+from .local_files import router as local_files_router
 from .models import (
     GoalControl,
     GoalCreate,
@@ -143,6 +144,7 @@ def create_app(
     app.state.bus = bus
     app.state.files = file_pipe
     app.state.scheduler = scheduler
+    app.include_router(local_files_router)
 
     custom_avatars_dir = cfg.data_dir / "avatars"
     custom_avatars_dir.mkdir(parents=True, exist_ok=True)

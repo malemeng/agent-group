@@ -1437,6 +1437,18 @@ class GroupStore:
             )
         return att
 
+    def local_workspace_paths(self) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self._conn.execute(
+                "SELECT DISTINCT workspace_path FROM groups WHERE workspace_path IS NOT NULL"
+            ) if r[0]]
+
+    def has_attachment_path(self, path: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM attachments WHERE storage_path=? LIMIT 1", (path,)
+            ).fetchone() is not None
+
     def get_attachment(self, attachment_id: str) -> Attachment | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
