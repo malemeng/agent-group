@@ -248,7 +248,7 @@
     } catch (err) {
       state.retryingRuns.delete(runId);
       syncRetryButtons(runId);
-      alert("重试失败：" + err.message);
+      showToast("重试失败：" + err.message, "error");
       return false;
     }
   }
@@ -690,6 +690,7 @@
       pendingGroupId = null;
       $("composerInput").readOnly = false;
       focusGroupComposer();
+      loadPendingDispatch(groupId);
       return;
     }
     clearTimeout(state.memberUpdatedTimer);
@@ -744,6 +745,7 @@
     renderMessages(true);
     renderDrafts(true);
     updateTypingBar();
+    loadPendingDispatch(groupId);
     focusGroupComposer();
     if (hot) refreshSnapshot(entry).catch(err => {
       if (seq === groupSelectSeq) showToast("刷新失败：" + err.message, "error");
@@ -776,6 +778,24 @@
       renderRuns();
     } catch (err) {
       if (seq === runsSeq && state.currentGroupId === groupId) showToast(err.message, "error");
+    }
+  }
+
+  async function loadPendingDispatch(groupId) {
+    // Restore the "continuous speech" batch state after a reload or group switch.
+    try {
+      const res = await api(`/api/groups/${groupId}/pending-dispatch`);
+      if (state.currentGroupId !== groupId) return;
+      const ids = Array.isArray(res?.message_ids) ? res.message_ids : [];
+      const cur = batches.get(groupId);
+      if (ids.length) {
+        batches.set(groupId, { sent: ids.length, sending: cur?.sending || 0, restored: true });
+      } else if (cur?.restored && !cur.sending) {
+        batches.delete(groupId);
+      }
+      syncControls();
+    } catch {
+      // Older backend without the endpoint: keep whatever local batch state we have.
     }
   }
 
@@ -1979,20 +1999,33 @@
       });
       if (stop) {
         if (result.ok === false) throw new Error("打断请求未接受");
-        // Cancellation is asynchronous. Check only the original runs, never cancel new ones.
-        const rows = () => api(`/api/groups/${id}/runs`);
-        let live = (await rows()).filter(activeRun);
-        const ids = new Set(live.map(r => r.id));
-        for (let i = 0; live.length && i < 12; ++i) {
-          await new Promise(resolve => setTimeout(resolve, 500));
-          live = (await rows()).filter(r => ids.has(r.id) && activeRun(r));
+        // Cancellation is asynchronous. Track only the run ids this request targeted,
+        // so brand-new runs started meanwhile are never waited on or misreported.
+        const ids = new Set(result.requested_run_ids || []);
+        if (!ids.size) {
+          showToast("本轮没有运行或排队任务");
+        } else {
+          const rows = () => api(`/api/groups/${id}/runs`);
+          let live = (await rows()).filter(r => ids.has(r.id) && activeRun(r));
+          for (let i = 0; live.length && i < 12; ++i) {
+            await new Promise(resolve => setTimeout(resolve, 500));
+            live = (await rows()).filter(r => ids.has(r.id) && activeRun(r));
+          }
+          if (live.length) throw new Error("停止尚未确认，请查看工作栏");
+          showToast("本轮已停止");
         }
-        if (live.length) throw new Error("停止尚未确认，请查看工作栏");
-        showToast("本轮已无运行或排队任务");
+        loadRuns();
       } else if (path === "/dispatch-pending") {
         if (result.dispatch_error) throw new Error(result.dispatch_error);
-        batches.delete(id);
-        showToast("连续发言已提交");
+        if (result.blocked_reason === "paused") {
+          const pending = (result.message_ids || []).length;
+          const cur = batches.get(id) || { sent: 0, sending: 0 };
+          batches.set(id, { ...cur, sent: Math.max(cur.sent || 0, pending), restored: true });
+          showToast(`群已暂停，${pending} 句尚未派发；请先恢复接力`, "error", 5000);
+        } else {
+          batches.delete(id);
+          showToast("连续发言已提交");
+        }
       }
     } catch (err) {
       showToast("操作失败：" + err.message, "error");
@@ -4275,7 +4308,7 @@
       if (!confirm("调用默认可用 Worker 生成本群阶段性总结并置顶？")) return;
       $("summarizeBtn").disabled = true;
       try { await api(`/api/groups/${state.currentGroupId}/summarize`, { method: "POST", body: JSON.stringify({}) }); }
-      catch (err) { alert("总结失败：" + err.message); }
+      catch (err) { showToast("总结失败：" + err.message, "error"); }
       finally { $("summarizeBtn").disabled = false; }
     };
     $("exportBtn").onclick = (e) => { e.stopPropagation(); $("exportMenu").hidden = !$("exportMenu").hidden; };
@@ -4514,7 +4547,7 @@
         } else if (act === "rerun") await api(`/api/messages/${m.id}/rerun`, { method: "POST" });
         else if (act === "view_run") {
           if (m.metadata?.run_id) openRunModal(m.metadata.run_id);
-          else alert("这条消息没有关联的 Run 记录。");
+          else showToast("这条消息没有关联的 Run 记录。", "error");
         } else if (act === "delete") await api(`/api/messages/${m.id}`, { method: "DELETE" });
       };
     });
