@@ -783,20 +783,29 @@
 
   async function loadPendingDispatch(groupId) {
     // Restore the "continuous speech" batch state after a reload or group switch.
+    const seq = (pendingSeq.get(groupId) || 0) + 1;
+    pendingSeq.set(groupId, seq);
+    let res;
     try {
-      const res = await api(`/api/groups/${groupId}/pending-dispatch`);
-      if (state.currentGroupId !== groupId) return;
-      const ids = Array.isArray(res?.message_ids) ? res.message_ids : [];
-      const cur = batches.get(groupId);
-      if (ids.length) {
-        batches.set(groupId, { sent: ids.length, sending: cur?.sending || 0, restored: true });
-      } else if (cur?.restored && !cur.sending) {
-        batches.delete(groupId);
-      }
-      syncControls();
+      res = await api(`/api/groups/${groupId}/pending-dispatch`);
     } catch {
       // Older backend without the endpoint: keep whatever local batch state we have.
+      return;
     }
+    // A newer restore or a local send/dispatch happened meanwhile: this snapshot is stale.
+    if (pendingSeq.get(groupId) !== seq || state.currentGroupId !== groupId) return;
+    const ids = Array.isArray(res?.message_ids) ? res.message_ids : [];
+    const cur = batches.get(groupId);
+    if (ids.length) {
+      // Mutate the existing batch object IN PLACE: an in-flight send callback still
+      // holds that reference and decrements its own `sending` counter when it finishes.
+      const sent = Math.max(cur?.sent || 0, ids.length);
+      if (cur) { cur.sent = sent; cur.restored = true; }
+      else batches.set(groupId, { sent, sending: 0, restored: true });
+    } else if (cur?.restored && !cur.sending) {
+      batches.delete(groupId);
+    }
+    syncControls();
   }
 
   async function loadAllMembers() {
@@ -1972,6 +1981,9 @@
   }
 
   const batches = new Map(), locks = new Set(), stopping = new Set(), stoppingGroups = new Set();
+  // Per-group version for async pending-dispatch restores (stale snapshots are ignored).
+  const pendingSeq = new Map();
+  function bumpPendingSeq(groupId) { pendingSeq.set(groupId, (pendingSeq.get(groupId) || 0) + 1); }
   const activeRun = r => ["queued","running"].includes(r.status);
   function syncControls() {
     const id = state.currentGroupId, batch = batches.get(id);
@@ -1999,33 +2011,40 @@
       });
       if (stop) {
         if (result.ok === false) throw new Error("打断请求未接受");
-        // Cancellation is asynchronous. Track only the run ids this request targeted,
-        // so brand-new runs started meanwhile are never waited on or misreported.
-        const ids = new Set(result.requested_run_ids || []);
-        if (!ids.size) {
+        // Cancellation is asynchronous. Track only the run ids this request targeted and
+        // probe each run directly: the /runs list is capped, so a missing list entry is
+        // NOT proof the task stopped. "active"/"unknown" both mean unconfirmed.
+        const ids = [...new Set(result.requested_run_ids || [])];
+        if (!ids.length) {
           showToast("本轮没有运行或排队任务");
         } else {
-          const rows = () => api(`/api/groups/${id}/runs`);
-          let live = (await rows()).filter(r => ids.has(r.id) && activeRun(r));
-          for (let i = 0; live.length && i < 12; ++i) {
+          const probe = async rid => {
+            try { return activeRun(await api(`/api/runs/${rid}`)) ? "active" : "done"; }
+            catch { return "unknown"; }
+          };
+          const probeAll = () => Promise.all(ids.map(probe));
+          let states = await probeAll();
+          for (let i = 0; i < 12 && states.some(s => s !== "done"); ++i) {
             await new Promise(resolve => setTimeout(resolve, 500));
-            live = (await rows()).filter(r => ids.has(r.id) && activeRun(r));
+            states = await probeAll();
           }
-          if (live.length) throw new Error("停止尚未确认，请查看工作栏");
+          if (states.some(s => s !== "done")) throw new Error("部分任务未确认停止，请查看工作栏");
           showToast("本轮已停止");
         }
-        loadRuns();
+        if (state.currentGroupId === id) loadRuns();
       } else if (path === "/dispatch-pending") {
         if (result.dispatch_error) throw new Error(result.dispatch_error);
         if (result.blocked_reason === "paused") {
           const pending = (result.message_ids || []).length;
-          const cur = batches.get(id) || { sent: 0, sending: 0 };
-          batches.set(id, { ...cur, sent: Math.max(cur.sent || 0, pending), restored: true });
+          const cur = batches.get(id);
+          if (cur) { cur.sent = Math.max(cur.sent || 0, pending); cur.restored = true; }
+          else batches.set(id, { sent: pending, sending: 0, restored: true });
           showToast(`群已暂停，${pending} 句尚未派发；请先恢复接力`, "error", 5000);
         } else {
           batches.delete(id);
           showToast("连续发言已提交");
         }
+        bumpPendingSeq(id);
       }
     } catch (err) {
       showToast("操作失败：" + err.message, "error");
@@ -2094,7 +2113,7 @@
     renderReplyBar();
     closeComposerMenus();
     let res;
-    if (batch) { batch.sending++; syncControls(); }
+    if (batch) { batch.sending++; bumpPendingSeq(targetGroupId); syncControls(); }
     try {
       res = await api(`/api/groups/${targetGroupId}/messages`, {
         method: "POST",
@@ -2114,6 +2133,7 @@
       if (batch) {
         if (res) batch.sent++;
         batch.sending--;
+        bumpPendingSeq(targetGroupId);
         syncControls();
       }
     }
@@ -4255,6 +4275,7 @@
         hideUnmentionedHint();
         batches.set(state.currentGroupId, {sent:0, sending:0});
       } else batches.delete(state.currentGroupId);
+      bumpPendingSeq(state.currentGroupId);
       syncControls();
     };
     $("finishBatch").onclick = () => groupAction("/dispatch-pending");
