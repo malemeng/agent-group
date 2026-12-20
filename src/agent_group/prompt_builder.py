@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 from .models import Attachment, Group, MemberView, Message, WorkerSession
 from .workspace_index import (
@@ -283,6 +284,88 @@ def select_window_messages(messages: list[Message], trigger_msg: Message, limit:
     return window
 
 
+# Character budget enforced by the builder before the adapter-level argv safety net.
+# Trimming happens structurally: the header, trigger message, newest messages and
+# trailing instructions stay; oldest middle messages are replaced by an explicit
+# `[已省略 #a–#b 共 k 条消息]` marker instead of silently slicing the prompt tail.
+DEFAULT_PROMPT_MAX_CHARS = 24000
+_WORKSPACE_OMITTED_MARKER = "[工作区只读索引快照已省略：上下文预算不足]"
+_SUMMARY_OMITTED_MARKER = "[群聊历史摘要已省略：上下文预算不足]"
+
+
+def _prompt_seg(
+    text: str,
+    kind: str,
+    *,
+    pinned: bool = False,
+    msg_id: int | None = None,
+) -> dict[str, Any]:
+    return {"text": text, "kind": kind, "pinned": pinned, "msg_id": msg_id}
+
+
+def _assemble_prompt(header_block: str, segments: list[Any]) -> str:
+    if not segments:
+        return header_block
+    parts = [s["text"] if isinstance(s, dict) else str(s) for s in segments]
+    return header_block + "\n\n" + "\n\n".join(parts)
+
+
+def _render_budgeted_prompt(
+    header_block: str,
+    segments: list[dict[str, Any]],
+    max_chars: int | None,
+) -> str:
+    """Join prompt segments, dropping middle history first when over budget."""
+    full = _assemble_prompt(header_block, segments)
+    if max_chars is None or max_chars <= 0 or len(full) <= max_chars:
+        return full
+
+    keep = [True] * len(segments)
+
+    def render() -> str:
+        out: list[str] = []
+        i = 0
+        n = len(segments)
+        while i < n:
+            if keep[i]:
+                out.append(str(segments[i]["text"]))
+                i += 1
+                continue
+            seg = segments[i]
+            if seg["kind"] == "message":
+                start = i
+                while i < n and not keep[i] and segments[i]["kind"] == "message":
+                    i += 1
+                ids = [int(segments[j]["msg_id"]) for j in range(start, i) if segments[j].get("msg_id") is not None]
+                if ids:
+                    out.append(f"[已省略 #{min(ids)}–#{max(ids)} 共 {len(ids)} 条消息]")
+                continue
+            if seg["kind"] == "workspace":
+                out.append(_WORKSPACE_OMITTED_MARKER)
+            elif seg["kind"] == "summary":
+                out.append(_SUMMARY_OMITTED_MARKER)
+            i += 1
+        return _assemble_prompt(header_block, out)
+
+    def fits() -> bool:
+        return len(render()) <= max_chars
+
+    # 1) Drop oldest non-pinned history messages first (middle of the prompt).
+    for idx, seg in enumerate(segments):
+        if fits():
+            break
+        if seg["kind"] == "message" and not seg["pinned"]:
+            keep[idx] = False
+    # 2) Still too large: drop optional workspace snapshot, then group summary.
+    for kind in ("workspace", "summary"):
+        if fits():
+            break
+        for idx, seg in enumerate(segments):
+            if seg["kind"] == kind and keep[idx]:
+                keep[idx] = False
+    return render()
+
+
 def build_member_prompt(
     *,
     group: Group,
@@ -298,8 +381,13 @@ def build_member_prompt(
     admin_mode: str = "proactive",
     admin_review_hint: str | None = None,
     context_gap_note: str | None = None,
+    max_prompt_chars: int | None = DEFAULT_PROMPT_MAX_CHARS,
 ) -> str:
-    """Build either cache-friendly incremental delta prompt (resume) or rolling window prompt."""
+    """Build either cache-friendly incremental delta prompt (resume) or rolling window prompt.
+
+    Prompts longer than ``max_prompt_chars`` drop oldest middle history first and keep
+    the header, trigger message, newest messages and trailing instructions intact.
+    """
     resuming = bool(use_resume and session and session.native_session_id)
     if resuming and session is not None:
         prev_header_hash = getattr(session, "header_hash", None)
@@ -329,9 +417,9 @@ def build_member_prompt(
             admin_mode=admin_mode,
         )
 
-    body_parts: list[str] = []
+    segments: list[dict[str, Any]] = []
     if _has_active_goal(group):
-        body_parts.append(_build_goal_block(group))
+        segments.append(_prompt_seg(_build_goal_block(group), "goal", pinned=True))
     if group.workspace_path and Path(group.workspace_path).is_dir():
         if resuming and session is not None:
             prev_ws_hash = getattr(session, "ws_tree_hash", None)
@@ -339,7 +427,9 @@ def build_member_prompt(
             if prev_ws_hash and cur_ws_hash and prev_ws_hash == cur_ws_hash:
                 snip_only = _build_ws_snippets_only(group.workspace_path, trigger_msg.content)
                 if snip_only:
-                    body_parts.append(f"【工作区增量片段（目录树未变更）】\n{snip_only}")
+                    segments.append(
+                        _prompt_seg(f"【工作区增量片段（目录树未变更）】\n{snip_only}", "workspace")
+                    )
             else:
                 ws_context = build_workspace_context(
                     group.workspace_path,
@@ -347,7 +437,7 @@ def build_member_prompt(
                     max_chars=2500,
                 )
                 if ws_context:
-                    body_parts.append(f"【工作区只读索引快照】\n{ws_context}")
+                    segments.append(_prompt_seg(f"【工作区只读索引快照】\n{ws_context}", "workspace"))
         else:
             ws_context = build_workspace_context(
                 group.workspace_path,
@@ -355,40 +445,64 @@ def build_member_prompt(
                 max_chars=6000,
             )
             if ws_context:
-                body_parts.append(f"【工作区只读索引快照】\n{ws_context}")
+                segments.append(_prompt_seg(f"【工作区只读索引快照】\n{ws_context}", "workspace"))
 
     if resuming and session is not None:
         if context_gap_note and context_gap_note.strip():
-            body_parts.append(f"【消息缺口提示】\n{context_gap_note.strip()}")
+            segments.append(_prompt_seg(f"【消息缺口提示】\n{context_gap_note.strip()}", "gap", pinned=True))
         if group.summary.strip() and context_gap_note:
-            body_parts.append(f"【群聊历史摘要】\n{group.summary.strip()}")
-        body_parts.append("【以下是你上次发言后的群内新消息】")
+            segments.append(_prompt_seg(f"【群聊历史摘要】\n{group.summary.strip()}", "summary"))
+        segments.append(_prompt_seg("【以下是你上次发言后的群内新消息】", "label", pinned=True))
         unread = [m for m in messages if m.id > session.last_seen_msg_id and not m.deleted]
         if not unread:
             unread = [trigger_msg]
         for m in unread:
-            body_parts.append(_format_message_block(m, native_images=native_images))
+            segments.append(
+                _prompt_seg(
+                    _format_message_block(m, native_images=native_images),
+                    "message",
+                    pinned=m.id == trigger_msg.id,
+                    msg_id=m.id,
+                )
+            )
     else:
         window = select_window_messages(messages, trigger_msg)
         if context_gap_note and context_gap_note.strip():
-            body_parts.append(
-                f"【消息缺口提示】\n{context_gap_note.strip()}\n"
-                f"（当前为窗口模式，仅保留最近 {len(window)} 条消息的上下文）"
+            segments.append(
+                _prompt_seg(
+                    f"【消息缺口提示】\n{context_gap_note.strip()}\n"
+                    f"（当前为窗口模式，仅保留最近 {len(window)} 条消息的上下文）",
+                    "gap",
+                    pinned=True,
+                )
             )
         if group.summary.strip():
-            body_parts.append(f"【群聊历史摘要】\n{group.summary.strip()}")
-        body_parts.append("【最近群聊记录】")
+            segments.append(_prompt_seg(f"【群聊历史摘要】\n{group.summary.strip()}", "summary"))
+        segments.append(_prompt_seg("【最近群聊记录】", "label", pinned=True))
         for m in window:
-            body_parts.append(_format_message_block(m, native_images=native_images))
+            segments.append(
+                _prompt_seg(
+                    _format_message_block(m, native_images=native_images),
+                    "message",
+                    pinned=m.id == trigger_msg.id,
+                    msg_id=m.id,
+                )
+            )
 
     if roundtable_hint and roundtable_hint.strip():
-        body_parts.append(f"【圆桌互评】\n{roundtable_hint.strip()}")
+        segments.append(_prompt_seg(f"【圆桌互评】\n{roundtable_hint.strip()}", "hint", pinned=True))
 
     if admin_review_hint and admin_review_hint.strip():
-        body_parts.append(f"【群管理员主持】\n{admin_review_hint.strip()}")
+        segments.append(_prompt_seg(f"【群管理员主持】\n{admin_review_hint.strip()}", "hint", pinned=True))
 
-    body_parts.append(f"\n请针对 #{trigger_msg.id}（来自 {trigger_msg.sender_id}）作出你的群内回复：")
-    return header_block + "\n\n" + "\n\n".join(body_parts)
+    segments.append(
+        _prompt_seg(
+            f"\n请针对 #{trigger_msg.id}（来自 {trigger_msg.sender_id}）作出你的群内回复：",
+            "final",
+            pinned=True,
+        )
+    )
+    return _render_budgeted_prompt(header_block, segments, max_prompt_chars)
 
 
 def build_stateless_chat_payload(

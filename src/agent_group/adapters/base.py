@@ -133,10 +133,143 @@ class RunResult:
 
 _WIN_CMDLINE_UTF16_SAFE_LIMIT = 30000
 _TRUNCATION_SUFFIX = "\n\n[提示: 输入过长已截断]"
+_MIDDLE_OMISSION_MARKER = "\n\n[中间部分因命令行长度上限已省略]\n\n"
+# Anchors that begin the protected tail of a member prompt: roundtable/admin hints
+# and the final "请针对 #id 回复" instruction (see prompt_builder.build_member_prompt).
+_TAIL_ANCHORS: tuple[str, ...] = (
+    "\n请针对 #",
+    "\n【圆桌互评】",
+    "\n【群管理员主持】",
+)
+# Anchors that begin the trimmable history section (after the protected header,
+# goal/workspace/gap/summary blocks). The head keeps everything up to and including it.
+_HISTORY_HEAD_ANCHORS: tuple[str, ...] = (
+    "\n\n【以下是你上次发言后的群内新消息】",
+    "\n\n【最近群聊记录】",
+)
+
+
+class PromptBudgetError(ValueError):
+    """Raised when mandatory prompt sections cannot fit the Windows command line."""
 
 
 def _utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
+
+
+def _split_prompt_sections(prompt: str) -> tuple[str, str, str]:
+    """Split a rendered member prompt into (protected head, trimmable middle, protected tail).
+
+    For prompts produced by ``prompt_builder.build_member_prompt`` the head keeps the
+    system header and any goal/workspace/gap/summary blocks up to the history label, the
+    middle is the chat-history message blocks, and the tail keeps the leading
+    roundtable/admin hints plus the final trigger instruction. Unknown prompt shapes fall
+    back to protecting the first paragraph and the trailing instruction block.
+    """
+    head_end = -1
+    for anchor in _HISTORY_HEAD_ANCHORS:
+        pos = prompt.find(anchor)
+        if pos != -1 and (head_end == -1 or pos + len(anchor) < head_end):
+            head_end = pos + len(anchor)
+    if head_end == -1:
+        sep = prompt.find("\n\n")
+        head_end = sep if sep != -1 else prompt.find("\n")
+        if head_end == -1:
+            head_end = 0
+        elif head_end > 0 and prompt[head_end:head_end + 2] == "\n\n":
+            # keep the separator with the middle so head + middle + tail == prompt
+            pass
+
+    tail_start = len(prompt)
+    for anchor in _TAIL_ANCHORS:
+        pos = prompt.rfind(anchor)
+        if pos != -1 and pos >= head_end:
+            tail_start = min(tail_start, pos)
+    if tail_start >= len(prompt):
+        tail_start = len(prompt)
+    head = prompt[:head_end]
+    middle = prompt[head_end:tail_start]
+    tail = prompt[tail_start:]
+    return head, middle, tail
+
+
+def cap_prompt_for_windows_argv(
+    prompt: str,
+    build_argv: Callable[[str], list[str]],
+    *,
+    max_raw_chars: int | None = None,
+    max_cmdline_utf16: int = _WIN_CMDLINE_UTF16_SAFE_LIMIT,
+) -> str:
+    """Fit a prompt into the Windows command line by trimming only middle history.
+
+    The system header and trailing trigger/hint instructions are never cut. When the
+    whole prompt does not fit, a middle omission marker is inserted and the largest
+    suffix of the middle history that fits is kept. Raises ``PromptBudgetError`` if
+    the protected head + tail alone cannot fit (instead of silently dropping them).
+    """
+    def fits(text: str) -> bool:
+        # Every code point encodes to at least one UTF-16 unit, and argv adds overhead.
+        if len(text) > max_cmdline_utf16:
+            return False
+        return _utf16_len(subprocess.list2cmdline(build_argv(text))) <= max_cmdline_utf16
+
+    def ok(text: str) -> bool:
+        if max_raw_chars is not None and len(text) > max_raw_chars:
+            return False
+        return fits(text)
+
+    if ok(prompt):
+        return prompt
+
+    head, middle, tail = _split_prompt_sections(prompt)
+    marker = _MIDDLE_OMISSION_MARKER if middle else ""
+
+    def compose(keep_len: int) -> str:
+        if not middle:
+            return head + tail
+        if keep_len >= len(middle):
+            return prompt
+        if keep_len <= 0:
+            return head + marker + tail
+        return head + marker + middle[len(middle) - keep_len:] + tail
+
+    protected = compose(0)
+    if not ok(protected):
+        detail_utf16 = _utf16_len(subprocess.list2cmdline(build_argv(protected)))
+        raise PromptBudgetError(
+            "提示词必要部分（系统头+尾部指令）无法放入命令行："
+            f"{detail_utf16} UTF-16 单元 > 上限 {max_cmdline_utf16}"
+            + (f"（或超过字符预算 {max_raw_chars}）" if max_raw_chars is not None else "")
+        )
+
+    # Binary search the largest kept suffix of the middle. Upper bound is capped by the
+    # raw UTF-16 safety limit so giant prompts never build oversized candidate strings.
+    lo, hi = 0, min(len(middle), max_cmdline_utf16)
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if ok(compose(mid)):
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    result = compose(best)
+    if not ok(result):
+        # Escaping is not strictly monotonic for every quote/backslash boundary:
+        # step down defensively until the real full-argv check passes.
+        for cand in range(best - 1, -1, -1):
+            trial = compose(cand)
+            if ok(trial):
+                result = trial
+                break
+        else:
+            result = protected
+    if not ok(result) or (tail and not result.endswith(tail)):
+        raise PromptBudgetError(
+            "提示词必要部分（系统头+尾部指令）无法放入命令行上限 "
+            f"{max_cmdline_utf16} UTF-16 单元"
+        )
+    return result
 
 
 async def emit_stream(on_stream: StreamCallback | None, event: dict[str, Any]) -> None:
@@ -147,34 +280,6 @@ async def emit_stream(on_stream: StreamCallback | None, event: dict[str, Any]) -
         result = on_stream(event)
         if inspect.isawaitable(result):
             await result
-
-
-def cap_prompt_for_windows_argv(
-    prompt: str,
-    build_argv: Callable[[str], list[str]],
-    *,
-    max_raw_chars: int = 20000,
-    max_cmdline_utf16: int = _WIN_CMDLINE_UTF16_SAFE_LIMIT,
-) -> str:
-    """Truncate a prompt so the escaped Windows CreateProcess command line fits safely."""
-    truncated = len(prompt) > max_raw_chars
-    cur = prompt[:max_raw_chars] if truncated else prompt
-    candidate = cur + _TRUNCATION_SUFFIX if truncated else cur
-    if _utf16_len(subprocess.list2cmdline(build_argv(candidate))) <= max_cmdline_utf16:
-        return candidate
-
-    # Binary search the largest prefix whose escaped command line fits in UTF-16 code units.
-    lo, hi = 0, len(cur)
-    best = _TRUNCATION_SUFFIX
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        cand = cur[:mid] + _TRUNCATION_SUFFIX
-        if _utf16_len(subprocess.list2cmdline(build_argv(cand))) <= max_cmdline_utf16:
-            best = cand
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return best
 
 
 def summarize_cli_error(prefix: str, rc: int | None, stderr_s: str, stdout_s: str = "") -> str:
