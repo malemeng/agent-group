@@ -48,6 +48,8 @@ class QoderCliAdapter(HarnessAdapter):
 
         def _make(prompt_arg: str) -> list[str]:
             cmd = [exe, "-p", prompt_arg]
+            if req.access_mode == "full_access":
+                cmd.extend(["--permission-mode", "auto"])
             if req.model:
                 cmd.extend(["--model", req.model])
             return cmd
