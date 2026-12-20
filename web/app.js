@@ -824,7 +824,7 @@
     const statusEl = $("sseStatus");
     let connected = false;
     es.addEventListener("connected", () => {
-      if (connected) recoverMessages().catch(err => showToast("消息补拉失败：" + err.message, "error"));
+      if (connected || snapshots.get(loadedGroupId)?.gapCursor !== undefined) recoverMessages().catch(err => showToast("消息补拉失败：" + err.message, "error"));
       connected = true;
       statusEl.textContent = "● 已连接";
       statusEl.classList.remove("off");

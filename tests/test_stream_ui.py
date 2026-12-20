@@ -18,6 +18,7 @@ PROBE = r"""
   const tick = () => new Promise(resolve => setTimeout(resolve, 10));
   const events = {}, pages = [];
   window.EventSource = class {
+    close() {}
     addEventListener(name, cb) { events[name] = cb; }
   };
   const emit = (type, msg) => events[type]({data: JSON.stringify(msg)});
@@ -80,7 +81,10 @@ PROBE = r"""
     det.dispatchEvent(new Event("toggle"));
     assert(state.openMsgTraces.has(2),"capture toggle");
     checks.push("DOM");
+    connectSSE();
+    state.sse.onerror();
     events.connected();
+    assert(pages.length===1 && pages[0]===2,"first connection gap not replayed");
     emit("message",msg(205));
     const body=$("chatBody");
     body.scrollTop=0;
