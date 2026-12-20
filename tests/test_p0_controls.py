@@ -335,3 +335,41 @@ def test_p0_claim_competing_sqlite_connections(tmp_path):
     finally:
         for store in stores:
             store.close()
+
+
+def test_p0_cancel_queued_at_reply_commit(tmp_path):
+    async def late(req):
+        # Cancellation is ready on the event loop as the adapter returns success.
+        asyncio.get_running_loop().call_soon(req.cancel_event.set)
+        return RunResult(ok=True, text="@codex stale", session_id="obsolete", duration_ms=1)
+
+    app = _make_app(tmp_path, {"_default": late})
+    with TestClient(app) as client:
+        store = app.state.store
+        gid = client.post("/api/groups", json={"name": "commit"}).json()["id"]
+        url = "/api/groups/" + gid
+        out = client.post(url + "/messages", json={"content": "@agy test"}).json()
+        rid = out["dispatched_runs"][0]["id"]
+        assert _wait_until(lambda: store.get_run(rid).status in ("cancelled", "succeeded"))
+        assert store.get_run(rid).status == "cancelled"
+        assert not any(m.sender_type == "agent" for m in store.list_messages(gid))
+        assert len(store.list_runs(gid)) == 1
+
+
+def test_p0_preserve_relay_credit_while_paused(tmp_path):
+    app = _make_app(tmp_path, {})
+    with TestClient(app) as client:
+        store = app.state.store
+        gid = client.post("/api/groups", json={"name": "credit", "trigger_mode": "mention"}).json()["id"]
+        url = "/api/groups/" + gid
+        store.bump_relay_offset(gid, 6)
+        client.patch(url, json={"paused": True})
+        for reason in ("manual", "goal_paused"):
+            if reason == "goal_paused":
+                store.update_goal_state(gid, goal_status="paused", paused=True)
+            assert client.post(url + "/messages", json={"content": "note"}).status_code == 200
+            group = store.get_group(gid)
+            assert group.pause_reason == reason and group.relay_hop_offset == 6
+        store.update_goal_state(gid, goal_status="idle", paused=False)
+        assert client.post(url + "/messages", json={"content": "new chain"}).status_code == 200
+        assert store.get_group(gid).relay_hop_offset == 0

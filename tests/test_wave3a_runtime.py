@@ -24,6 +24,7 @@ async def _drain(scheduler):
     async def wait():
         while scheduler._bg_tasks:
             await asyncio.gather(*list(scheduler._bg_tasks), return_exceptions=True)
+            await asyncio.sleep(0)  # allow done callbacks even if gather returned synchronously
     await asyncio.wait_for(wait(), 10)
 
 

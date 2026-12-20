@@ -97,6 +97,7 @@ async def drain(r):
     async def join():
         while r.sch._bg_tasks:
             await asyncio.gather(*list(r.sch._bg_tasks))
+            await asyncio.sleep(0)  # allow done callbacks even if gather returned synchronously
     await asyncio.wait_for(join(), 5)
 
 

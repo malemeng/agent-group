@@ -34,6 +34,8 @@ async def drain(scheduler):
     async def wait():
         while scheduler._bg_tasks:
             await asyncio.gather(*list(scheduler._bg_tasks))
+            # gather(done_tasks) may return without yielding on Python 3.14.
+            await asyncio.sleep(0)  # let task completion callbacks discard finished tasks
     await asyncio.wait_for(wait(), 5)
 
 

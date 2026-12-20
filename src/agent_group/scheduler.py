@@ -1373,22 +1373,6 @@ class GroupScheduler:
                         await self._finish_member_run(group.id, member.id, run_id, "error")
                         return
 
-                    stream_closed = True
-                    await emit_forced("完成", draft_text="", done=True, trace=res.trace or None)
-                    updated = self._update_run_compat(
-                        run_id,
-                        status="succeeded",
-                        stdout_text=res.stdout_text[-16000:],
-                        stderr_text=res.stderr_text[-4000:],
-                        input_tokens=res.input_tokens,
-                        output_tokens=res.output_tokens,
-                        cache_read_tokens=res.cache_read_tokens,
-                        duration_ms=res.duration_ms,
-                        finished_at=utc_now(),
-                    )
-                    if updated:
-                        await self.bus.publish("run_updated", updated.model_dump(), group_id=group.id)
-
                     cur_group = self.store.get_group(group.id)
                     goal_epoch_stale = bool(
                         cur_group and int(getattr(cur_group, "goal_epoch", 0) or 0) != run_goal_epoch
@@ -1456,6 +1440,17 @@ class GroupScheduler:
                         reply_meta["session_rebuild_reason"] = session_rebuild_reason
                     if context_gap is not None:
                         reply_meta["context_gap"] = context_gap
+                    # Drain ready cancellation callbacks. No await from the final check
+                    # through reply insertion and the succeeded state transition.
+                    await asyncio.sleep(0)
+                    if handle.cancel_event.is_set():
+                        stream_closed = True
+                        await emit_forced("已取消", draft_text="", done=True, trace=res.trace or None)
+                        await self._finish_cancelled(
+                            run, stdout_text=res.stdout_text, stderr_text=res.stderr_text,
+                            duration_ms=res.duration_ms, trace=res.trace,
+                        )
+                        return
                     reply_msg = self.store.append_message(
                         group_id=group.id,
                         sender_id=member.id,
@@ -1468,6 +1463,22 @@ class GroupScheduler:
                         hop=run.hop,
                         metadata=reply_meta,
                     )
+                    stream_closed = True
+                    updated = self._update_run_compat(
+                        run_id,
+                        status="succeeded",
+                        stdout_text=res.stdout_text[-16000:],
+                        stderr_text=res.stderr_text[-4000:],
+                        input_tokens=res.input_tokens,
+                        output_tokens=res.output_tokens,
+                        cache_read_tokens=res.cache_read_tokens,
+                        duration_ms=res.duration_ms,
+                        finished_at=utc_now(),
+                    )
+                    await emit_forced("完成", draft_text="", done=True, trace=res.trace or None)
+                    if updated:
+                        await self.bus.publish("run_updated", updated.model_dump(), group_id=group.id)
+
                     can_save_resume = bool(res.session_id and adapter.supports_session_resume)
                     reset_reason_for_cursor = (
                         "session_invalid_fallback"

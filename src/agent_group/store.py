@@ -1028,7 +1028,13 @@ class GroupStore:
                  AND goal_status NOT IN ('waiting_user', 'paused')""",
             (utc_now(), group_id),
         )
-        conn.execute("UPDATE groups SET relay_hop_offset=0 WHERE id=?", (group_id,))
+        # Hop-limit pauses are already lifted above. A human reply to a
+        # waiting goal starts a chain; notes during other pauses do not.
+        conn.execute(
+            """UPDATE groups SET relay_hop_offset=0
+               WHERE id=? AND (paused=0 OR goal_status='waiting_user')""",
+            (group_id,),
+        )
 
     def begin_human_chain(self, group_id: str) -> None:
         with self._tx() as conn:
