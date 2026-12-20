@@ -15,7 +15,7 @@
     runs: [],
     modelCatalog: {},
     pendingAttachments: [], // {id, original_name, source_type}
-    composerDrafts: new Map(), // group_id -> unsent composer text (prevents cross-group draft leaks)
+    composerDrafts: new Map(), // group_id -> { text, pendingAttachments, replyTo }
     replyTo: null,
     pinnedList: [],
     pinnedIndex: 0,
@@ -103,6 +103,7 @@
 
   const $ = (id) => document.getElementById(id);
   let groupSelectSeq = 0;
+  let pendingGroupId = null;
   let loadedGroupId = null;
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 
@@ -179,6 +180,7 @@
   function scrollChatBottom() {
     const body = $("chatBody");
     if (body) body.scrollTop = body.scrollHeight;
+    $("newMessagesBtn").hidden = true;
   }
 
   function hasAnyMention(text) {
@@ -493,30 +495,105 @@
     renderOwnerRail();
   }
 
+  let groupsSeq = 0, filesSeq = 0, runsSeq = 0, groupRefreshTimer = null;
+  function scheduleGroupRefresh() {
+    if (groupRefreshTimer !== null) return;
+    groupRefreshTimer = setTimeout(() => {
+      loadGroups().catch(err => showToast(err.message, "error"));
+    }, 250);
+  }
+
   async function loadGroups() {
-    state.groups = await api("/api/groups");
+    clearTimeout(groupRefreshTimer);
+    groupRefreshTimer = null;
+    const seq = ++groupsSeq;
+    const groups = await api("/api/groups");
+    if (seq !== groupsSeq) return;
+    state.groups = groups;
     renderGroupList();
   }
 
+  let searchSeq = 0;
+  function resizeComposer() {
+    if (globalThis.CSS?.supports?.("field-sizing", "content")) return;
+    const input = $("composerInput");
+    input.style.height = "auto";
+    input.style.height = Math.max(76, Math.min(input.scrollHeight, 240, window.innerHeight * 0.3)) + "px";
+  }
+
+  function closeComposerMenus() {
+    for (const id of ["mentionPopover", "emojiPopover", "msgContextMenu"]) $(id).hidden = true;
+  }
+
+  function liveDraft() {
+    return { text: $("composerInput").value, pendingAttachments: [...state.pendingAttachments], replyTo: state.replyTo };
+  }
+
+  function savedDraft(id) {
+    return state.composerDrafts.get(id) || { text: "", pendingAttachments: [], replyTo: null };
+  }
+
+  function restoreDraft(draft) {
+    $("composerInput").value = draft.text;
+    resizeComposer();
+    state.pendingAttachments = [...draft.pendingAttachments];
+    state.replyTo = draft.replyTo;
+    renderPendingFiles();
+    renderReplyBar();
+  }
+
+  function addAttachment(id, att) {
+    if (id === loadedGroupId && id === state.currentGroupId) {
+      state.pendingAttachments.push(att);
+      renderPendingFiles();
+    } else {
+      const draft = savedDraft(id);
+      draft.pendingAttachments.push(att);
+      state.composerDrafts.set(id, draft);
+    }
+  }
+
+  function closeGroupSearch() {
+    ++searchSeq;
+    $("runInGroupSearchBtn").disabled = false;
+    $("inGroupSearchStrip").hidden = true;
+    $("searchResultsDrawer").hidden = true;
+  }
+
+  function focusGroupComposer() {
+    const input = $("composerInput");
+    if (!input || input.readOnly || !loadedGroupId || loadedGroupId !== state.currentGroupId ||
+        !$("view-chat").classList.contains("active") || !$("modalBackdrop").hidden ||
+        !$("lightbox").hidden || !$("msgContextMenu").hidden ||
+        !$("groupPickerModal").hidden || !$("inGroupSearchStrip").hidden) return;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(input.value.length, input.value.length);
+    input.scrollTop = input.scrollHeight;
+  }
+
   async function selectGroup(groupId) {
-    // Same-group reselect is a no-op only when that group actually finished loading;
-    // after a failed load the user can click the same target again to retry.
-    if (groupId === state.currentGroupId && groupId === loadedGroupId && state.currentGroup) return;
+    closeComposerMenus();
+    if (groupId !== state.currentGroupId || pendingGroupId) closeGroupSearch();
+    // Returning to the still-mounted group cancels an in-flight switch without
+    // discarding its live draft, attachments or reply.
+    if (groupId === loadedGroupId && state.currentGroup) {
+      ++groupSelectSeq;
+      pendingGroupId = null;
+      $("composerInput").readOnly = false;
+      focusGroupComposer();
+      return;
+    }
     clearTimeout(state.memberUpdatedTimer);
     state.memberUpdatedTimer = null;
     hideUnmentionedHint();
     const prevGroupId = state.currentGroupId;
     const composerEl = $("composerInput");
-    // Only persist the live composer text when the old group had actually finished loading,
-    // so a fast A→B→C switch never archives A's text under B.
-    if (prevGroupId && prevGroupId !== groupId && composerEl && loadedGroupId === prevGroupId) {
-      state.composerDrafts.set(prevGroupId, composerEl.value);
-    }
     const seq = ++groupSelectSeq;
     // Keep the current group's attachments/reply state intact while loading; only clear
     // them once the target group actually loads, so a failed A→B→C switch can restore A.
-    state.currentGroupId = groupId;
-    if (composerEl) composerEl.disabled = true; // lock composer while the switch is loading
+    // SSE and renderers keep targeting the mounted group until all three reads succeed.
+    pendingGroupId = groupId;
+    if (composerEl) composerEl.readOnly = true;
     let group, members, messages;
     try {
       [group, members, messages] = await Promise.all([
@@ -526,24 +603,35 @@
       ]);
     } catch (err) {
       if (seq === groupSelectSeq) {
-        if (composerEl) composerEl.disabled = false;
+        if (composerEl) composerEl.readOnly = false;
         // Restore the last successfully loaded group; its attachments/reply were never cleared.
-        state.currentGroupId = loadedGroupId || prevGroupId;
+        pendingGroupId = null;
+        focusGroupComposer();
       }
+      if (seq !== groupSelectSeq) return;
       throw err;
     }
-    if (seq !== groupSelectSeq || state.currentGroupId !== groupId) return;
-    if (composerEl) composerEl.disabled = false;
-    state.pendingAttachments = [];
-    state.replyTo = null;
-    renderPendingFiles();
-    renderReplyBar();
+    if (seq !== groupSelectSeq || pendingGroupId !== groupId) return;
+    // Snapshot at commit, including uploads or failed sends that completed during loading.
+    if (prevGroupId && loadedGroupId === prevGroupId) state.composerDrafts.set(prevGroupId, liveDraft());
+    pendingGroupId = null;
+    state.currentGroupId = groupId;
+    ++filesSeq;
+    ++runsSeq;
+    state.files = [];
+    state.runs = [];
+    renderCabinet();
+    renderRuns();
+    if ($("view-files").classList.contains("active")) loadFiles();
+    if ($("view-runs").classList.contains("active")) loadRuns();
+    $("newMessagesBtn").hidden = true;
+    closeComposerMenus();
+    if (composerEl) composerEl.readOnly = false;
     state.currentGroup = group;
     loadedGroupId = groupId;
     document.title = `Agent QQ 群 · ${group.name || groupId}`;
-    const composerInput = $("composerInput");
-    if (composerInput) composerInput.value = state.composerDrafts.get(groupId) || "";
     state.members = members;
+    restoreDraft(savedDraft(groupId));
     state.messages = messages;
     renderGroupList();
     renderGroupHeader();
@@ -551,18 +639,35 @@
     renderMessages(true);
     renderDrafts(true);
     updateTypingBar();
+    focusGroupComposer();
   }
 
   async function loadFiles() {
     if (!state.currentGroupId) return;
-    state.files = await api(`/api/groups/${state.currentGroupId}/files`);
-    renderCabinet();
+    const groupId = state.currentGroupId;
+    const seq = ++filesSeq;
+    try {
+      const rows = await api(`/api/groups/${groupId}/files`);
+      if (seq !== filesSeq || state.currentGroupId !== groupId) return;
+      state.files = rows;
+      renderCabinet();
+    } catch (err) {
+      if (seq === filesSeq && state.currentGroupId === groupId) showToast(err.message, "error");
+    }
   }
 
   async function loadRuns() {
     if (!state.currentGroupId) return;
-    state.runs = await api(`/api/groups/${state.currentGroupId}/runs`);
-    renderRuns();
+    const groupId = state.currentGroupId;
+    const seq = ++runsSeq;
+    try {
+      const rows = await api(`/api/groups/${groupId}/runs`);
+      if (seq !== runsSeq || state.currentGroupId !== groupId) return;
+      state.runs = rows;
+      renderRuns();
+    } catch (err) {
+      if (seq === runsSeq && state.currentGroupId === groupId) showToast(err.message, "error");
+    }
   }
 
   async function loadAllMembers() {
@@ -620,6 +725,9 @@
     };
     es.addEventListener("message", (e) => {
       const msg = JSON.parse(e.data);
+      const body = $("chatBody");
+      const previousTop = body.scrollTop;
+      const follow = (msg.sender_type === "human" && msg.sender_id === "user") || isChatNearBottom();
       if (msg.metadata?.run_id) {
         removeDraft(msg.metadata.run_id);
       } else if (msg.sender_type === "agent" || msg.sender_type === "error") {
@@ -628,11 +736,15 @@
       if (msg.group_id === state.currentGroupId) {
         if (!state.messages.some((m) => m.id === msg.id)) {
           state.messages.push(msg);
-          renderMessages(true);
+          renderMessages(follow);
+          if (!follow) {
+            body.scrollTop = previousTop;
+            $("newMessagesBtn").hidden = false;
+          }
           renderDecisionBanner();
         }
       }
-      loadGroups();
+      scheduleGroupRefresh();
     });
     es.addEventListener("message_updated", (e) => {
       const msg = JSON.parse(e.data);
@@ -657,7 +769,7 @@
           renderDrafts(false);
         }
       }
-      loadGroups();
+      scheduleGroupRefresh();
     });
     es.addEventListener("owner_updated", (e) => {
       try {
@@ -678,7 +790,7 @@
         loadOwner().then(() => renderMessages(false));
       }
     });
-    es.addEventListener("group_created", () => loadGroups());
+    es.addEventListener("group_created", scheduleGroupRefresh);
     es.addEventListener("run_stream", (e) => {
       try {
         const d = JSON.parse(e.data);
@@ -778,7 +890,7 @@
     $("groupList").querySelectorAll(".group-item").forEach((el) => {
       el.addEventListener("click", () => {
         switchView("chat");
-        selectGroup(el.dataset.gid);
+        selectGroup(el.dataset.gid).catch(reportSwitchFailure);
       });
     });
   }
@@ -1595,14 +1707,20 @@
   }
 
   async function uploadFiles(fileList) {
-    if (!state.currentGroupId || !fileList?.length) return;
-    for (const file of fileList) {
-      const fd = new FormData();
-      fd.append("file", file);
-      const att = await api(`/api/groups/${state.currentGroupId}/files`, { method: "POST", body: fd });
-      state.pendingAttachments.push(att);
+    const targetGroupId = state.currentGroupId;
+    if (!targetGroupId || !fileList?.length) return;
+    try {
+      for (const file of Array.from(fileList)) {
+        const fd = new FormData();
+        fd.append("file", file);
+        const att = await api(`/api/groups/${targetGroupId}/files`, { method: "POST", body: fd });
+        addAttachment(targetGroupId, att);
+      }
+    } catch (err) {
+      showToast("上传失败：" + err.message, "error");
+    } finally {
+      if (targetGroupId === state.currentGroupId) renderPendingFiles();
     }
-    renderPendingFiles();
   }
 
   function showUnmentionedHint(groupId, messageId, content) {
@@ -1664,7 +1782,7 @@
   async function sendMessage() {
     if (!state.currentGroupId) return;
     // Never send while a group switch is still loading (composer still belongs to the previous group).
-    if (loadedGroupId !== state.currentGroupId) return;
+    if (pendingGroupId || loadedGroupId !== state.currentGroupId) return;
     const targetGroupId = state.currentGroupId;
     const triggerMode = state.currentGroup?.trigger_mode || "smart";
     const input = $("composerInput");
@@ -1678,12 +1796,13 @@
     const hasMention = hasAnyMention(content);
     if (hasMention) hideUnmentionedHint();
     input.value = "";
+    resizeComposer();
     state.composerDrafts.delete(targetGroupId);
     state.pendingAttachments = [];
     state.replyTo = null;
     renderPendingFiles();
     renderReplyBar();
-    $("mentionPopover").hidden = true;
+    closeComposerMenus();
     try {
       const res = await api(`/api/groups/${targetGroupId}/messages`, {
         method: "POST",
@@ -1698,19 +1817,14 @@
         showUnmentionedHint(targetGroupId, res?.message?.id || null, res?.message?.content || content);
       }
     } catch (err) {
-      if (state.currentGroupId === targetGroupId && loadedGroupId === targetGroupId) {
-        input.value = input.value ? `${rawValue}\n${input.value}` : rawValue;
-        state.pendingAttachments = [...prevPending, ...state.pendingAttachments];
-        if (!state.replyTo) state.replyTo = prevReply;
-        renderPendingFiles();
-        renderReplyBar();
-      } else {
-        // Switched away (or still loading that group): restore only into the original
-        // group's draft slot, never overwrite the currently loaded group's composer.
-        const saved = state.composerDrafts.get(targetGroupId) || "";
-        state.composerDrafts.set(targetGroupId, saved ? `${rawValue}\n${saved}` : rawValue);
-      }
-      alert("发送失败：" + err.message);
+      const live = state.currentGroupId === targetGroupId && loadedGroupId === targetGroupId;
+      const draft = live ? liveDraft() : savedDraft(targetGroupId);
+      draft.text = rawValue && draft.text ? rawValue + "\n" + draft.text : rawValue || draft.text;
+      draft.pendingAttachments = [...prevPending, ...draft.pendingAttachments];
+      draft.replyTo ||= prevReply;
+      if (live) restoreDraft(draft);
+      if (!live || pendingGroupId) state.composerDrafts.set(targetGroupId, draft);
+      showToast("发送失败：" + err.message, "error");
     }
   }
 
@@ -2124,6 +2238,12 @@
   // ── Modals ─────────────────────────────────────────────────────────────────
 
   function openModal(title, bodyHtml, opts = {}) {
+    // A form opened while B loads still belongs to the visible group A.
+    if (pendingGroupId && loadedGroupId && loadedGroupId === state.currentGroupId) {
+      ++groupSelectSeq;
+      pendingGroupId = null;
+      $("composerInput").readOnly = false;
+    }
     cancelShortcutRecording(true);
     if (typeof state.modalCleanup === "function") {
       try { state.modalCleanup(); } catch {}
@@ -2193,11 +2313,10 @@
   }
 
   function openGroupPicker() {
-    if (!$("groupPickerModal")) return;
+    if (!$("groupPickerModal") || !$("modalBackdrop").hidden) return;
     cancelShortcutRecording(true);
-    if (!$("modalBackdrop").hidden) closeModal();
     pickerState.open = true;
-    pickerState.active = 0;
+    pickerState.active = Math.max(0, state.groups.findIndex(g => g.id === state.currentGroupId));
     pickerState.prevFocus = document.activeElement;
     $("groupPickerModal").hidden = false;
     $("groupPickerFilter").value = "";
@@ -2225,27 +2344,21 @@
     if (!groupId) return;
     closeGroupPicker(false);
     switchView("chat");
-    if (groupId === state.currentGroupId) {
-      const input = $("composerInput");
-      if (input) input.focus();
-      return;
-    }
-    selectGroup(groupId).then(() => {
-      if (state.currentGroupId !== groupId) return;
-      if (!$("modalBackdrop").hidden || !$("groupPickerModal").hidden) return;
-      const input = $("composerInput");
-      if (input) input.focus();
-    }).catch(() => {});
+    selectGroup(groupId).catch(reportSwitchFailure);
+  }
+
+  function reportSwitchFailure(err) {
+    showToast("切群失败：" + err.message, "error");
   }
 
   function cycleGroup(dir) {
+    if (!$("modalBackdrop").hidden) return;
     const list = state.groups || [];
     if (list.length <= 1) return;
-    const idx = list.findIndex((g) => g.id === state.currentGroupId);
+    const idx = list.findIndex((g) => g.id === (pendingGroupId || state.currentGroupId));
     const next = idx < 0 ? 0 : (idx + dir + list.length) % list.length;
-    if (list[next].id === state.currentGroupId) return;
     switchView("chat");
-    selectGroup(list[next].id).catch(() => {});
+    selectGroup(list[next].id).catch(reportSwitchFailure);
   }
 
   function buildGroupedModelSelectHtml(selectId, options, currentVal, placeholderText) {
@@ -3619,6 +3732,7 @@
         });
         if (fromComposer && topic && composerEl && composerEl.value.trim() === initialTopic) {
           composerEl.value = "";
+          resizeComposer();
         }
         closeModal();
         const orderText = Array.isArray(res?.order) && res.order.length ? res.order.join(" → ") : memberIds.join(" → ");
@@ -3712,6 +3826,7 @@
         });
         if (fromComposer && composerEl && composerEl.value.trim() === initialGoal) {
           composerEl.value = "";
+          resizeComposer();
         }
         if (updated && typeof updated === "object" && state.currentGroupId === targetGroupId) {
           state.currentGroup = updated;
@@ -3740,16 +3855,26 @@
       <div class="form-field"><label>文件绝对路径</label><input id="lpInput" placeholder='例如 F:\\docs\\方案.pdf 或 "F:\\dev\\app.py"' /></div>
       <div class="modal-actions"><button class="btn-primary" id="lpAttach">附加</button></div>
     `);
-    $("lpAttach").onclick = async () => {
+    const targetGroupId = state.currentGroupId;
+    const button = $("lpAttach");
+    button.onclick = async () => {
       const p = $("lpInput").value.trim();
-      if (!p) return;
-      const att = await api(`/api/groups/${state.currentGroupId}/files/local-ref`, {
-        method: "POST", body: JSON.stringify({ path: p }),
-      });
-      state.pendingAttachments.push(att);
-      renderPendingFiles();
-      closeModal();
-      switchView("chat");
+      if (!p || !targetGroupId || button.disabled) return;
+      button.disabled = true;
+      try {
+        const att = await api(`/api/groups/${targetGroupId}/files/local-ref`, {
+          method: "POST", body: JSON.stringify({ path: p }),
+        });
+        addAttachment(targetGroupId, att);
+        if (button === $("lpAttach") && !$("modalBackdrop").hidden && targetGroupId === state.currentGroupId) {
+          closeModal();
+          switchView("chat");
+        }
+      } catch (err) {
+        showToast("附加失败：" + err.message, "error");
+      } finally {
+        button.disabled = false;
+      }
     };
   }
 
@@ -3859,17 +3984,30 @@
       };
     });
     $("openSearchBtn").onclick = () => {
-      $("inGroupSearchStrip").hidden = !$("inGroupSearchStrip").hidden;
+      if (!$("inGroupSearchStrip").hidden) return closeGroupSearch();
+      if (pendingGroupId || state.currentGroupId !== loadedGroupId) return;
+      $("inGroupSearchStrip").hidden = false;
       if (!$("inGroupSearchStrip").hidden) $("inGroupSearchInput").focus();
     };
-    $("closeInGroupSearchBtn").onclick = () => { $("inGroupSearchStrip").hidden = true; $("searchResultsDrawer").hidden = true; };
+    $("closeInGroupSearchBtn").onclick = closeGroupSearch;
     $("runInGroupSearchBtn").onclick = async () => {
       const q = $("inGroupSearchInput").value.trim();
-      const hits = await api(`/api/groups/${state.currentGroupId}/search?q=${encodeURIComponent(q)}`);
-      const drawer = $("searchResultsDrawer");
-      drawer.hidden = false;
-      drawer.innerHTML = hits.length ? hits.map((h) => `<div class="search-hit" data-hit="${h.id}"><strong>${esc(h.sender_id)}</strong>: ${esc(h.content.slice(0, 120))}</div>`).join("") : `<div style="font-size:12px;color:var(--text-muted)">未找到匹配消息</div>`;
-      drawer.querySelectorAll("[data-hit]").forEach((el) => el.onclick = () => jumpToMessage(Number(el.dataset.hit)));
+      const button = $("runInGroupSearchBtn");
+      if (button.disabled) return;
+      const request = ++searchSeq;
+      button.disabled = true;
+      try {
+        const hits = await api(`/api/groups/${state.currentGroupId}/search?q=${encodeURIComponent(q)}`);
+        if (request !== searchSeq || $("inGroupSearchStrip").hidden) return;
+        const drawer = $("searchResultsDrawer");
+        drawer.hidden = false;
+        drawer.innerHTML = hits.length ? hits.map((h) => `<div class="search-hit" data-hit="${h.id}"><strong>${esc(h.sender_id)}</strong>: ${esc(h.content.slice(0, 120))}</div>`).join("") : `<div style="font-size:12px;color:var(--text-muted)">未找到匹配消息</div>`;
+        drawer.querySelectorAll("[data-hit]").forEach((el) => el.onclick = () => jumpToMessage(Number(el.dataset.hit)));
+      } catch (err) {
+        if (request === searchSeq) showToast("搜索失败：" + err.message, "error");
+      } finally {
+        if (request === searchSeq) button.disabled = false;
+      }
     };
     $("pinnedText").onclick = () => { const p = state.pinnedList[state.pinnedIndex]; if (p) jumpToMessage(p.id); };
     $("pinnedNextBtn").onclick = () => { state.pinnedIndex += 1; renderPinnedStrip(); };
@@ -3880,6 +4018,7 @@
       else if (e.key === "Escape") { $("mentionPopover").hidden = true; $("emojiPopover").hidden = true; }
     });
     $("composerInput").addEventListener("input", (e) => {
+      resizeComposer();
       if (e.target.value.endsWith("@")) showMentionPopover();
     });
     $("composerInput").addEventListener("paste", async (e) => {
@@ -3891,7 +4030,14 @@
     });
     $("uploadFileBtn").onclick = () => $("fileUploadInput").click();
     $("cabinetUploadBtn").onclick = () => $("fileUploadInput").click();
-    $("fileUploadInput").onchange = async (e) => { await uploadFiles(e.target.files); e.target.value = ""; if ($("view-files").classList.contains("active")) loadFiles(); };
+    $("fileUploadInput").onchange = async (e) => {
+      try {
+        await uploadFiles(e.target.files);
+      } finally {
+        e.target.value = "";
+        if ($("view-files").classList.contains("active")) loadFiles();
+      }
+    };
     $("localPathBtn").onclick = openLocalPathModal;
     $("cabinetLocalRefBtn").onclick = openLocalPathModal;
     $("emojiBtn").onclick = (e) => { e.stopPropagation(); $("emojiPopover").hidden = !$("emojiPopover").hidden; };
@@ -3910,6 +4056,10 @@
 
     // Drag & drop upload
     const chatBody = $("chatBody");
+    $("newMessagesBtn").onclick = scrollChatBottom;
+    chatBody.addEventListener("scroll", () => {
+      if (isChatNearBottom()) $("newMessagesBtn").hidden = true;
+    }, { passive: true });
     const overlay = $("dropOverlay");
     chatBody.addEventListener("dragover", (e) => { e.preventDefault(); overlay.hidden = false; });
     chatBody.addEventListener("dragleave", (e) => { if (e.target === chatBody) overlay.hidden = true; });
@@ -3929,7 +4079,7 @@
     $("groupPickerModal")?.addEventListener("click", (e) => {
       if (e.target === $("groupPickerModal")) closeGroupPicker(true);
     });
-    const hasActiveGroup = () => !!state.currentGroupId && loadedGroupId === state.currentGroupId && !!state.currentGroup;
+    const hasActiveGroup = () => !pendingGroupId && !!state.currentGroupId && loadedGroupId === state.currentGroupId && !!state.currentGroup;
     const isChatViewActive = () => !!$("view-chat")?.classList.contains("active");
     const isSearchOpen = () => !$("inGroupSearchStrip")?.hidden;
     const matchAction = (e) => {
@@ -3995,6 +4145,7 @@
         return;
       }
       const action = matchAction(e);
+      if (!$("modalBackdrop").hidden && ["openPicker", "prevGroup", "nextGroup"].includes(action)) return;
       if (action === "openPicker") { e.preventDefault(); e.stopPropagation(); openGroupPicker(); return; }
       if (action === "prevGroup") { e.preventDefault(); e.stopPropagation(); cycleGroup(-1); return; }
       if (action === "nextGroup") { e.preventDefault(); e.stopPropagation(); cycleGroup(1); return; }
@@ -4009,10 +4160,9 @@
         if (action === "focusComposer") {
           e.preventDefault(); e.stopPropagation();
           if (isSearchOpen()) {
-            $("inGroupSearchStrip").hidden = true;
-            $("searchResultsDrawer").hidden = true;
+            closeGroupSearch();
           }
-          $("composerInput")?.focus();
+          focusGroupComposer();
           return;
         }
         if (action === "sendMessage") {

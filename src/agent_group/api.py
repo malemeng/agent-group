@@ -1063,12 +1063,18 @@ def create_app(
         icon_path = cfg.web_dir / "avatars" / "app_icon.ico"
         if not icon_path.is_file():
             raise HTTPException(404, "图标不存在")
-        return FileResponse(str(icon_path), media_type="image/x-icon")
+        return FileResponse(str(icon_path), media_type="image/x-icon", headers={"Cache-Control": "no-cache"})
+
+    class WebStaticFiles(StaticFiles):
+        async def get_response(self, path, scope):
+            response = await super().get_response(path, scope)
+            response.headers["Cache-Control"] = "no-cache"
+            return response
 
     if cfg.web_dir.is_dir():
         avatars_dir = cfg.web_dir / "avatars"
         avatars_dir.mkdir(parents=True, exist_ok=True)
-        app.mount("/avatars", StaticFiles(directory=str(avatars_dir)), name="avatars")
-        app.mount("/", StaticFiles(directory=str(cfg.web_dir), html=True), name="web")
+        app.mount("/avatars", WebStaticFiles(directory=str(avatars_dir)), name="avatars")
+        app.mount("/", WebStaticFiles(directory=str(cfg.web_dir), html=True), name="web")
 
     return app
