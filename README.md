@@ -162,3 +162,10 @@ f:\dev\agent-group\.venv\Scripts\python.exe -m pytest f:\dev\agent-group\tests\t
 - **提示词与防环护栏**：系统提示词明确要求所有成员在绑定工作区时保持只读、严禁增删改文件；自动接力默认上限 `6` 跳（可在群设置中调整），超限自动暂停并等待人工点击继续。
 - **导入包路径隔离**：通过 `POST /api/groups/import` 导入的群聊 JSON 包，若附件 `storage_path` / `thumb_path` 不位于当前 `data/` 目录内，会被剥离并降级为 `metadata_only`，防止恶意导入包借 `/download` 或 `/thumb` 读取宿主机任意文件。
 - **说明**：`local_ref`（用户主动在群内发送或指定的本机文件路径引用）保留完整路径读取能力以便跨工具审阅本机资料；请仅在信任的本地环境中使用本服务（默认仅监听 `127.0.0.1`）。
+
+---
+
+## 开源协议（License）
+
+- **源代码与文档**：除另有声明外，本仓库源代码遵循 **[MIT License](LICENSE)**。
+- **第三方头像素材与图标（除外）**：`web/avatars/` 目录下的内置 AI 娘二创头像与 `web/avatars/app_icon.ico` **不在 MIT 授权范围内**，其著作权归各自原作者所有，仅限个人/非商业学习交流使用，遵循 **CC BY-NC-SA 4.0** 协议，详见 [web/avatars/ATTRIBUTION.md](web/avatars/ATTRIBUTION.md)。
