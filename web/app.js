@@ -356,7 +356,7 @@
       return `<a class="md-link" href="${esc(info.href)}">${esc(text)}</a>`;
     }
     const line = info.line ? ` <span class="md-file-line">#${esc(info.line)}</span>` : "";
-    return `<span class="md-file"><button type="button" class="md-file-main" data-reveal-path="${esc(info.path)}" title="${esc(info.path)}">📄 ${esc(text)}${line}</button><button type="button" class="md-file-btn" data-reveal-path="${esc(info.path)}" title="打开所在文件夹">📂 打开文件夹</button></span>`;
+    return `<span class="md-file"><button type="button" class="md-file-main" data-open-path="${esc(info.path)}" title="打开文件：${esc(info.path)}">📄 ${esc(text)}${line}</button><button type="button" class="md-file-btn" data-reveal-path="${esc(info.path)}" title="打开所在文件夹">📂 打开文件夹</button></span>`;
   }
 
   function mdImageHtml(alt, rawUrl) {
@@ -407,6 +407,15 @@
     try {
       await api("/api/local/reveal", { method: "POST", body: JSON.stringify(target) });
       showToast("已打开所在文件夹", "success");
+    } catch (err) {
+      showToast("打开失败：" + err.message, "error");
+    }
+  }
+
+  async function openLocal(target) {
+    try {
+      await api("/api/local/open", { method: "POST", body: JSON.stringify(target) });
+      showToast("已打开文件", "success");
     } catch (err) {
       showToast("打开失败：" + err.message, "error");
     }
@@ -1653,7 +1662,7 @@
       img.replaceWith(link);
     }, true);
     stream.addEventListener("click", async e => {
-      const el = e.target.closest("[data-owner-profile],[data-profile],[data-jump],[data-retry],[data-view-run],[data-reveal-path],[data-reveal-att],.att-card,.att-img-only,.md-img,.copy-code-btn");
+      const el = e.target.closest("[data-owner-profile],[data-profile],[data-jump],[data-retry],[data-view-run],[data-open-path],[data-reveal-path],[data-reveal-att],.att-card,.att-img-only,.md-img,.copy-code-btn");
       if (!el) return;
       const data = el.dataset;
       if (data.ownerProfile) openOwnerProfileModal();
@@ -1661,6 +1670,7 @@
       else if (data.jump) jumpToMessage(Number(data.jump));
       else if (data.retry) triggerRetry(data.retry);
       else if (data.viewRun) openRunModal(data.viewRun);
+      else if (data.openPath) openLocal({ path: data.openPath });
       else if (data.revealPath) revealLocal({ path: data.revealPath });
       else if (data.revealAtt) revealLocal({ att_id: data.revealAtt });
       else if (el.matches(".md-img")) {

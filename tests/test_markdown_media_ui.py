@@ -55,15 +55,16 @@ const showToast = (...a) => notices.push(a);
   // 3) file:/// links become capsules with line badge + reveal button; never an <a href="file:...">.
   html = renderMarkdown("[app.js](file:///F:/dev/agent-group/web/app.js#L314-L328)");
   assert.ok(html.includes('class="md-file-main"'), html);
-  assert.ok(html.includes('data-reveal-path="F:/dev/agent-group/web/app.js"'), html);
-  assert.ok(html.includes('data-reveal-path="F:/dev/agent-group/web/app.js"'), html);
-  assert.equal((html.match(/data-reveal-path=/g) || []).length, 2, html);
+  // Primary click opens the file via /api/local/open; the secondary button reveals it.
+  assert.equal((html.match(/data-open-path="F:\/dev\/agent-group\/web\/app\.js"/g) || []).length, 1, html);
+  assert.equal((html.match(/data-reveal-path="F:\/dev\/agent-group\/web\/app\.js"/g) || []).length, 1, html);
   assert.ok(html.includes("📂 打开文件夹"), html);
   assert.ok(html.includes("#L314-L328"), html);
   assert.ok(!/href="file:/i.test(html), html);
   assert.ok(!/href="file:/i.test(renderMarkdown("[a](file:///F:/x.png)")), html);
   // odd fragment is dropped from the badge
   html = renderMarkdown("[a](file:///F:/dev/x.js#evil)");
+  assert.ok(html.includes('data-open-path="F:/dev/x.js"'), html);
   assert.ok(html.includes('data-reveal-path="F:/dev/x.js"'), html);
   assert.ok(!html.includes("evil"), html);
 
@@ -136,6 +137,17 @@ const showToast = (...a) => notices.push(a);
   assert.ok(notices.at(-1)[0].includes("已打开所在文件夹"));
   await revealLocal({att_id: "att-9"});
   assert.deepEqual(JSON.parse(apiCalls.at(-1)[1].body), {att_id: "att-9"});
+  // openLocal targets /api/local/open for the primary file-capsule click.
+  notices.length = 0;
+  await openLocal({path: "F:/dev/agent-group/web/app.js"});
+  assert.equal(apiCalls.at(-1)[0], "/api/local/open");
+  assert.equal(apiCalls.at(-1)[1].method, "POST");
+  assert.deepEqual(JSON.parse(apiCalls.at(-1)[1].body), {path: "F:/dev/agent-group/web/app.js"});
+  assert.ok(notices.at(-1)[0].includes("已打开文件"));
+  apiImpl = async () => { throw new Error("该类型仅支持定位文件，不允许直接打开"); };
+  notices.length = 0;
+  await openLocal({path: "F:/dev/malware.exe"});
+  assert.ok(notices.at(-1)[0].includes("打开失败") && notices.at(-1)[0].includes("仅支持定位文件"));
   apiImpl = async () => { throw new Error("denied"); };
   notices.length = 0;
   await revealLocal({path: "F:/secret.txt"});
