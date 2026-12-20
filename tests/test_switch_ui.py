@@ -47,6 +47,8 @@ const input = $("composerInput");
 input.value = "draft";
 input.style={}; input.scrollHeight=110;
 const scrolls=[];
+const renderPinnedStrip=()=>{}, appendMessageRow=i=>scrolls.push(i), replaceMessageRow=()=>{};
+
 const renderMessages=follow=>{scrolls.push(follow);$("chatBody").scrollTop=0};
 const noop=()=>{}, hideUnmentionedHint=noop,renderPendingFiles=noop,renderReplyBar=noop,
  renderCabinet=noop,renderRuns=noop,renderGroupList=noop,renderGroupHeader=noop,renderMembers=noop,
@@ -54,7 +56,7 @@ const noop=()=>{}, hideUnmentionedHint=noop,renderPendingFiles=noop,renderReplyB
  renderGroupPicker=noop,pickerState={};
 const api = url => new Promise((resolve,reject)=>{waits[url]={resolve,reject}});
 function finish(id) {
-  for(const suffix of ["","/members","/messages?limit=200"]) waits["/api/groups/"+id+suffix].resolve({id});
+  for(const suffix of ["","/members","/messages?limit=200"]) waits["/api/groups/"+id+suffix].resolve(suffix ? [] : {id});
 }
 """ + section("  let searchSeq", "  async function loadFiles") + section(
         "  function openGroupPicker", "  function closeGroupPicker"
@@ -123,8 +125,9 @@ const timer=setTimeout(()=>process.exit(1),3000);
     const emit=(id,sender_type="agent")=>events.message({data:JSON.stringify({id,group_id:"A",sender_type,sender_id:"user"})});
     emit(1);emit(1);
     assert.equal(body.scrollTop,110);assert.equal($("newMessagesBtn").hidden,false);
-    body.scrollTop=560;emit(2);body.scrollTop=10;emit(3,"human");
-    assert.deepEqual(scrolls,[false,true,true]);
+    body.scrollTop=560;emit(2);assert.equal(body.scrollTop,1000);body.scrollTop=10;emit(3,"human");
+    assert.deepEqual(scrolls,[0,1,2]);
+    assert.equal(body.scrollTop,1000);assert.equal($("newMessagesBtn").hidden,true);
     return;
   }
   $("inGroupSearchInput").value="q";

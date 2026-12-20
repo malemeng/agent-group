@@ -509,6 +509,9 @@
     const seq = ++groupsSeq;
     const groups = await api("/api/groups");
     if (seq !== groupsSeq) return;
+    for (const id of snapshots.keys()) {
+      if (!groups.some(g => g.id === id)) snapshots.delete(id);
+    }
     state.groups = groups;
     renderGroupList();
   }
@@ -571,6 +574,112 @@
     input.scrollTop = input.scrollHeight;
   }
 
+  const snapshots = new Map();
+  function snapshotFor(id) {
+    const entry = snapshots.get(id) || {
+      id, messages: id === loadedGroupId ? state.messages : [],
+      requestSeq: 0, eventEpoch: 0, early: new Map(),
+    };
+    snapshots.delete(id);
+    snapshots.set(id, entry);
+    if (snapshots.size > 8) {
+      const oldest = [...snapshots.keys()].find(key => key !== loadedGroupId);
+      snapshots.delete(oldest);
+    }
+    return entry;
+  }
+
+  function setGroupTitle(group) {
+    const title = `Agent QQ 群 · ${group.name || group.id}`;
+    if (document.title !== title) document.title = title;
+  }
+
+  // A mounted entry shares its message array with the view. Only patch that exact view.
+  function mergeMessages(entry, rows, mode, epoch = entry.eventEpoch) {
+    const list = entry.messages;
+    const visible = entry.id === loadedGroupId && state.messages === list;
+    let added = false, changed = false;
+    for (let msg of rows) {
+      if (msg.group_id !== entry.id) continue;
+      let i = !list.length || list.at(-1).id < msg.id ? -1 : list.findIndex(m => m.id === msg.id);
+      if (i < 0 && mode === "edit") {
+        entry.early.set(msg.id, msg);
+        if (entry.early.size > 200) entry.early.delete(entry.early.keys().next().value);
+        continue;
+      }
+      if (i >= 0) {
+        if (mode === "add" || epoch !== entry.eventEpoch || JSON.stringify(list[i]) === JSON.stringify(msg)) continue;
+        list[i] = msg;
+        if (visible) replaceMessageRow(i);
+      } else {
+        msg = entry.early.get(msg.id) || msg;
+        entry.early.delete(msg.id);
+        i = list.length;
+        while (i && list[i - 1].id > msg.id) i--;
+        list.splice(i, 0, msg);
+        if (visible) appendMessageRow(i);
+        added = true;
+      }
+      changed = true;
+    }
+    if (visible && changed) {
+      renderPinnedStrip();
+      renderDecisionBanner();
+    }
+    return added;
+  }
+
+  async function refreshSnapshot(entry) {
+    const { id, eventEpoch } = entry;
+    const requestSeq = ++entry.requestSeq;
+    delete entry.latestGroup;
+    const [group, members, messages] = await Promise.all([
+      api(`/api/groups/${id}`),
+      api(`/api/groups/${id}/members`),
+      api(`/api/groups/${id}/messages?limit=200`),
+    ]);
+    if (snapshots.get(id) !== entry || entry.requestSeq !== requestSeq || group.id !== id) return false;
+    if (!entry.group && pendingGroupId !== id) return false;
+    // A group_updated event can arrive during the three reads (e.g. scheduler status).
+    entry.group = entry.latestGroup || group;
+    delete entry.latestGroup;
+    entry.members = members;
+    const visible = id === loadedGroupId && state.messages === entry.messages;
+    const follow = visible && isChatNearBottom();
+    mergeMessages(entry, messages, "refresh", eventEpoch);
+    if (visible) {
+      state.currentGroup = entry.group;
+      state.members = members;
+      setGroupTitle(entry.group);
+      renderGroupHeader();
+      renderMembers();
+      if (follow) scrollChatBottom();
+    }
+    return true;
+  }
+
+  async function recoverMessages() {
+    const id = loadedGroupId;
+    if (!id) return;
+    const entry = snapshotFor(id);
+    // Advance only from the HTTP page, never from a concurrent live event.
+    let cursor = entry.gapCursor ?? entry.messages.at(-1)?.id ?? 0;
+    entry.gapCursor = cursor;
+    const run = entry.recovery = (entry.recovery || 0) + 1;
+    for (;;) {
+      const page = await api(`/api/groups/${id}/messages?after_id=${cursor}&limit=200`);
+      if (snapshots.get(id) !== entry || run !== entry.recovery) return;
+      const follow = id === loadedGroupId && isChatNearBottom();
+      if (mergeMessages(entry, page, "add") && id === loadedGroupId) {
+        if (follow) scrollChatBottom();
+        else $("newMessagesBtn").hidden = false;
+      }
+      if (page.length < 200) { delete entry.gapCursor; return; }
+      if (!(page.at(-1).id > cursor)) throw new Error("补拉游标未推进");
+      entry.gapCursor = cursor = page.at(-1).id;
+    }
+  }
+
   async function selectGroup(groupId) {
     closeComposerMenus();
     if (groupId !== state.currentGroupId || pendingGroupId) closeGroupSearch();
@@ -589,29 +698,24 @@
     const prevGroupId = state.currentGroupId;
     const composerEl = $("composerInput");
     const seq = ++groupSelectSeq;
-    // Keep the current group's attachments/reply state intact while loading; only clear
-    // them once the target group actually loads, so a failed A→B→C switch can restore A.
-    // SSE and renderers keep targeting the mounted group until all three reads succeed.
-    pendingGroupId = groupId;
-    if (composerEl) composerEl.readOnly = true;
-    let group, members, messages;
-    try {
-      [group, members, messages] = await Promise.all([
-        api(`/api/groups/${groupId}`),
-        api(`/api/groups/${groupId}/members`),
-        api(`/api/groups/${groupId}/messages?limit=200`),
-      ]);
-    } catch (err) {
-      if (seq === groupSelectSeq) {
+    const entry = snapshotFor(groupId);
+    const hot = !!entry.group;
+    if (!hot) {
+      pendingGroupId = groupId;
+      if (composerEl) composerEl.readOnly = true;
+      try {
+        if (!await refreshSnapshot(entry)) throw new Error("群信息已变化，请重试");
+      } catch (err) {
+        if (seq !== groupSelectSeq) return;
         if (composerEl) composerEl.readOnly = false;
-        // Restore the last successfully loaded group; its attachments/reply were never cleared.
         pendingGroupId = null;
         focusGroupComposer();
+        throw err;
       }
-      if (seq !== groupSelectSeq) return;
-      throw err;
+      if (seq !== groupSelectSeq || pendingGroupId !== groupId) return;
     }
-    if (seq !== groupSelectSeq || pendingGroupId !== groupId) return;
+    const { group, members, messages } = entry;
+    if (loadedGroupId && !snapshots.get(loadedGroupId)?.group) snapshots.delete(loadedGroupId);
     // Snapshot at commit, including uploads or failed sends that completed during loading.
     if (prevGroupId && loadedGroupId === prevGroupId) state.composerDrafts.set(prevGroupId, liveDraft());
     pendingGroupId = null;
@@ -629,7 +733,7 @@
     if (composerEl) composerEl.readOnly = false;
     state.currentGroup = group;
     loadedGroupId = groupId;
-    document.title = `Agent QQ 群 · ${group.name || groupId}`;
+    setGroupTitle(group);
     state.members = members;
     restoreDraft(savedDraft(groupId));
     state.messages = messages;
@@ -640,6 +744,9 @@
     renderDrafts(true);
     updateTypingBar();
     focusGroupComposer();
+    if (hot) refreshSnapshot(entry).catch(err => {
+      if (seq === groupSelectSeq) showToast("刷新失败：" + err.message, "error");
+    });
   }
 
   async function loadFiles() {
@@ -715,11 +822,18 @@
     const es = new EventSource("/api/events");
     state.sse = es;
     const statusEl = $("sseStatus");
+    let connected = false;
     es.addEventListener("connected", () => {
+      if (connected) recoverMessages().catch(err => showToast("消息补拉失败：" + err.message, "error"));
+      connected = true;
       statusEl.textContent = "● 已连接";
       statusEl.classList.remove("off");
     });
     es.onerror = () => {
+      if (loadedGroupId) {
+        const entry = snapshotFor(loadedGroupId);
+        entry.gapCursor ??= entry.messages.at(-1)?.id ?? 0;
+      }
       statusEl.textContent = "● 重连中";
       statusEl.classList.add("off");
     };
@@ -733,30 +847,43 @@
       } else if (msg.sender_type === "agent" || msg.sender_type === "error") {
         removeDraftsForMember(msg.group_id, msg.sender_id);
       }
-      if (msg.group_id === state.currentGroupId) {
-        if (!state.messages.some((m) => m.id === msg.id)) {
-          state.messages.push(msg);
-          renderMessages(follow);
-          if (!follow) {
+      const entry = msg.group_id === loadedGroupId ? snapshotFor(msg.group_id) : snapshots.get(msg.group_id);
+      if (entry) {
+        entry.eventEpoch++;
+        if (mergeMessages(entry, [msg], "add") && msg.group_id === loadedGroupId) {
+          if (follow) scrollChatBottom();
+          else {
             body.scrollTop = previousTop;
             $("newMessagesBtn").hidden = false;
           }
-          renderDecisionBanner();
         }
       }
       scheduleGroupRefresh();
     });
-    es.addEventListener("message_updated", (e) => {
+    es.addEventListener("message_updated", e => {
       const msg = JSON.parse(e.data);
-      if (msg.group_id === state.currentGroupId) {
-        const idx = state.messages.findIndex((m) => m.id === msg.id);
-        if (idx >= 0) state.messages[idx] = msg;
-        renderMessages(false);
-      }
+      const entry = msg.group_id === loadedGroupId ? snapshotFor(msg.group_id) : snapshots.get(msg.group_id);
+      if (!entry) return;
+      entry.eventEpoch++;
+      mergeMessages(entry, [msg], "edit");
+    });
+    es.addEventListener("group_deleted", e => {
+      snapshots.delete(JSON.parse(e.data).id);
+      scheduleGroupRefresh();
     });
     es.addEventListener("group_updated", (e) => {
       const g = JSON.parse(e.data);
+      const entry = snapshots.get(g.id);
+      if (entry && (g.id === loadedGroupId || g.id === pendingGroupId)) {
+        // Evict the stale snapshot without orphaning an in-flight replay or cold load.
+        entry.group = null;
+        entry.latestGroup = g;
+        if (g.id === loadedGroupId) ++entry.requestSeq;
+      } else {
+        snapshots.delete(g.id);
+      }
       if (g.id === state.currentGroupId) {
+        setGroupTitle(g);
         const prevAdmin = state.currentGroup?.admin_member_id || null;
         const prevMode = state.currentGroup?.admin_mode || "proactive";
         state.currentGroup = g;
@@ -1272,132 +1399,145 @@
     return imgs.join("") + (cards.length ? `<div class="att-list">${cards.join("")}</div>` : "");
   }
 
+  function dividerHtml(msg, prev) {
+    const delta = Date.parse(msg.created_at) - (prev ? Date.parse(prev.created_at) : 0);
+    return delta > 300000 ? `<div class="time-divider" data-divider-for="${msg.id}">${fmtTime(msg.created_at)}</div>` : "";
+  }
+
+  function messageHtml(msg) {
+    if (msg.msg_type === "system") {
+      return `<div class="sys-pill" id="msg-${msg.id}" data-msg-id="${msg.id}">${renderMarkdown(msg.content)}</div>`;
+    }
+    if (msg.msg_type === "summary") {
+      return `<div class="sys-pill summary" id="msg-${msg.id}" data-msg-id="${msg.id}"><strong>📋 阶段性群总结（${esc(msg.sender_id)}）</strong><div style="margin-top:6px">${renderMarkdown(msg.content)}</div></div>`;
+    }
+    const isMe = msg.sender_type === "human";
+    const isErr = msg.sender_type === "error" || msg.msg_type === "error";
+    const member = isMe ? null : memberById(msg.sender_id);
+    const avatarHtml = isMe
+      ? `<div class="msg-avatar-wrap" data-owner-profile="1" title="点击编辑群主资料卡片">${renderOwnerAvatar()}</div>`
+      : `<div class="msg-avatar-wrap" data-profile="${esc(msg.sender_id)}">${renderAvatar(member)}</div>`;
+    const nick = isMe ? (state.owner?.display_name || "群主") : (member?.display_name || msg.sender_id);
+    const adminBadge = (!isMe) ? renderAdminBadge(msg.sender_id) : "";
+    const badge = (!isMe && member?.effective_group_title)
+      ? `<span class="qq-title-badge" style="background:${esc(member.color)}">${esc(member.effective_group_title)}</span>` : "";
+    const modelChip = (!isMe && msg.metadata?.model_used) ? `<span class="model-chip">${esc(msg.metadata.model_used)}</span>` : "";
+    const cacheStat = (!isMe && Number(msg.metadata?.cache_read_tokens) > 0)
+      ? computeCacheStats(msg.metadata?.input_tokens, msg.metadata?.cache_read_tokens, msg.metadata?.cache_hit_rate)
+      : null;
+    const cacheChip = (cacheStat && cacheStat.shortChip)
+      ? `<span class="cache-chip" title="${esc(cacheStat.title)}">${esc(cacheStat.shortChip)}</span>` : "";
+    const hopChip = msg.hop > 0 ? `<span class="hop-chip">hop ${msg.hop}</span>` : "";
+    const editedTag = msg.edited_at ? `<span class="hop-chip">(已编辑)</span>` : "";
+    const pinTag = msg.pinned ? `<span class="hop-chip">📌</span>` : "";
+    const quoteHtml = msg.reply_to_preview
+      ? `<div class="quote-box" data-jump="${msg.reply_to_preview.id}">${esc(msg.reply_to_preview.sender_id)}: ${esc(msg.reply_to_preview.preview)}</div>` : "";
+    const retrySt = msg.metadata?.run_id ? getRetryButtonState(msg.metadata.run_id, "重试") : null;
+    const errActions = isErr && msg.metadata?.run_id
+      ? `<div class="err-actions"><button data-retry="${esc(msg.metadata.run_id)}" ${retrySt.disabled ? "disabled" : ""}>${esc(retrySt.label)}</button><button data-view-run="${esc(msg.metadata.run_id)}">查看详情</button></div>` : "";
+    const goalSignal = !msg.deleted ? msg.metadata?.goal_signal : null;
+    const goalSignalHtml = goalSignal === "done"
+      ? `<div class="goal-signal-wrap"><span class="goal-signal-badge done">🎯 目标已达成</span></div>`
+      : goalSignal === "need_user"
+        ? `<div class="goal-signal-wrap"><span class="goal-signal-badge need_user">🙋 等待群主拍板</span></div>`
+        : "";
+    const rowCls = ["msg-row", isMe ? "me" : "", isErr ? "error" : "", msg.deleted ? "recalled" : ""].filter(Boolean).join(" ");
+    return `
+      <div class="${rowCls}" id="msg-${msg.id}" data-msg-id="${msg.id}">
+        ${avatarHtml}
+        <div class="msg-col">
+          <div class="msg-meta">
+            ${isMe ? `${pinTag}${editedTag}<span class="msg-nick">${esc(nick)}</span>` : `<span class="msg-nick">${esc(nick)}</span>${adminBadge}${badge}${modelChip}${cacheChip}${hopChip}${editedTag}${pinTag}`}
+          </div>
+          <div class="bubble" data-bubble-id="${msg.id}">
+            ${msg.deleted ? "" : renderHistoricalTraceBoxHtml(msg.metadata?.trace, msg.id)}
+            ${renderMarkdown(msg.content)}
+            ${msg.deleted ? "" : renderAttachmentsHtml(msg.attachments)}
+            ${goalSignalHtml}
+            ${errActions}
+          </div>
+          ${quoteHtml}
+        </div>
+      </div>`;
+  }
+
   function renderMessages(scrollBottom) {
     renderPinnedStrip();
+    $("messageStream").innerHTML = state.messages.map((msg, i) =>
+      dividerHtml(msg, state.messages[i - 1]) + messageHtml(msg)).join("");
+    if (scrollBottom) scrollChatBottom();
+  }
+
+  function syncDivider(index) {
+    const msg = state.messages[index];
+    if (!msg) return;
+    const row = $("msg-" + msg.id);
+    if (row.previousElementSibling?.dataset.dividerFor === String(msg.id)) row.previousElementSibling.remove();
+    row.insertAdjacentHTML("beforebegin", dividerHtml(msg, state.messages[index - 1]));
+  }
+
+  function appendMessageRow(index) {
+    const next = state.messages[index + 1];
+    const html = messageHtml(state.messages[index]);
+    if (next) {
+      const row = $("msg-" + next.id);
+      const before = row.previousElementSibling?.dataset.dividerFor ? row.previousElementSibling : row;
+      before.insertAdjacentHTML("beforebegin", html);
+    } else {
+      $("messageStream").insertAdjacentHTML("beforeend", html);
+    }
+    syncDivider(index);
+    syncDivider(index + 1);
+  }
+
+  function replaceMessageRow(index) {
+    const msg = state.messages[index];
+    $("msg-" + msg.id).outerHTML = messageHtml(msg);
+    syncDivider(index);
+    syncDivider(index + 1);
+  }
+
+  function bindMessageStream() {
     const stream = $("messageStream");
-    let lastTs = 0;
-    const html = [];
-    for (const msg of state.messages) {
-      const t = new Date(msg.created_at).getTime();
-      if (!isNaN(t) && t - lastTs > 5 * 60 * 1000) {
-        html.push(`<div class="time-divider">${fmtTime(msg.created_at)}</div>`);
-        lastTs = t;
-      }
-      if (msg.msg_type === "system") {
-        html.push(`<div class="sys-pill" data-mid="${msg.id}">${renderMarkdown(msg.content)}</div>`);
-        continue;
-      }
-      if (msg.msg_type === "summary") {
-        html.push(`<div class="sys-pill summary" data-mid="${msg.id}"><strong>📋 阶段性群总结（${esc(msg.sender_id)}）</strong><div style="margin-top:6px">${renderMarkdown(msg.content)}</div></div>`);
-        continue;
-      }
-      const isMe = msg.sender_type === "human";
-      const isErr = msg.sender_type === "error" || msg.msg_type === "error";
-      const member = isMe ? null : memberById(msg.sender_id);
-      const avatarHtml = isMe
-        ? `<div class="msg-avatar-wrap" data-owner-profile="1" title="点击编辑群主资料卡片">${renderOwnerAvatar()}</div>`
-        : `<div class="msg-avatar-wrap" data-profile="${esc(msg.sender_id)}">${renderAvatar(member)}</div>`;
-      const nick = isMe ? (state.owner?.display_name || "群主") : (member?.display_name || msg.sender_id);
-      const adminBadge = (!isMe) ? renderAdminBadge(msg.sender_id) : "";
-      const badge = (!isMe && member?.effective_group_title)
-        ? `<span class="qq-title-badge" style="background:${esc(member.color)}">${esc(member.effective_group_title)}</span>` : "";
-      const modelChip = (!isMe && msg.metadata?.model_used) ? `<span class="model-chip">${esc(msg.metadata.model_used)}</span>` : "";
-      const cacheStat = (!isMe && Number(msg.metadata?.cache_read_tokens) > 0)
-        ? computeCacheStats(msg.metadata?.input_tokens, msg.metadata?.cache_read_tokens, msg.metadata?.cache_hit_rate)
-        : null;
-      const cacheChip = (cacheStat && cacheStat.shortChip)
-        ? `<span class="cache-chip" title="${esc(cacheStat.title)}">${esc(cacheStat.shortChip)}</span>` : "";
-      const hopChip = msg.hop > 0 ? `<span class="hop-chip">hop ${msg.hop}</span>` : "";
-      const editedTag = msg.edited_at ? `<span class="hop-chip">(已编辑)</span>` : "";
-      const pinTag = msg.pinned ? `<span class="hop-chip">📌</span>` : "";
-      const quoteHtml = msg.reply_to_preview
-        ? `<div class="quote-box" data-jump="${msg.reply_to_preview.id}">${esc(msg.reply_to_preview.sender_id)}: ${esc(msg.reply_to_preview.preview)}</div>` : "";
-      const retrySt = msg.metadata?.run_id ? getRetryButtonState(msg.metadata.run_id, "重试") : null;
-      const errActions = isErr && msg.metadata?.run_id
-        ? `<div class="err-actions"><button data-retry="${esc(msg.metadata.run_id)}" ${retrySt.disabled ? "disabled" : ""}>${esc(retrySt.label)}</button><button data-view-run="${esc(msg.metadata.run_id)}">查看详情</button></div>` : "";
-      const goalSignal = !msg.deleted ? msg.metadata?.goal_signal : null;
-      const goalSignalHtml = goalSignal === "done"
-        ? `<div class="goal-signal-wrap"><span class="goal-signal-badge done">🎯 目标已达成</span></div>`
-        : goalSignal === "need_user"
-          ? `<div class="goal-signal-wrap"><span class="goal-signal-badge need_user">🙋 等待群主拍板</span></div>`
-          : "";
-      const rowCls = ["msg-row", isMe ? "me" : "", isErr ? "error" : "", msg.deleted ? "recalled" : ""].filter(Boolean).join(" ");
-      html.push(`
-        <div class="${rowCls}" id="msg-${msg.id}" data-msg-id="${msg.id}">
-          ${avatarHtml}
-          <div class="msg-col">
-            <div class="msg-meta">
-              ${isMe ? `${pinTag}${editedTag}<span class="msg-nick">${esc(nick)}</span>` : `<span class="msg-nick">${esc(nick)}</span>${adminBadge}${badge}${modelChip}${cacheChip}${hopChip}${editedTag}${pinTag}`}
-            </div>
-            <div class="bubble" data-bubble-id="${msg.id}">
-              ${msg.deleted ? "" : renderHistoricalTraceBoxHtml(msg.metadata?.trace, msg.id)}
-              ${renderMarkdown(msg.content)}
-              ${msg.deleted ? "" : renderAttachmentsHtml(msg.attachments)}
-              ${goalSignalHtml}
-              ${errActions}
-            </div>
-            ${quoteHtml}
-          </div>
-        </div>`);
-    }
-    stream.innerHTML = html.join("");
-
-    // Bind bubble events
-    stream.querySelectorAll("[data-owner-profile]").forEach((el) => {
-      el.addEventListener("click", () => openOwnerProfileModal());
+    stream.addEventListener("contextmenu", e => {
+      const el = e.target.closest("[data-bubble-id]");
+      if (!el) return;
+      e.preventDefault();
+      state.contextMsg = state.messages.find(m => m.id === Number(el.dataset.bubbleId)) || null;
+      if (!state.contextMsg) return;
+      const menu = $("msgContextMenu");
+      menu.hidden = false;
+      menu.style.left = `${Math.min(e.clientX, window.innerWidth - 170)}px`;
+      menu.style.top = `${Math.min(e.clientY, window.innerHeight - 250)}px`;
     });
-    stream.querySelectorAll("[data-profile]").forEach((el) => {
-      el.addEventListener("click", () => openMemberProfile(el.dataset.profile));
-    });
-    stream.querySelectorAll("[data-bubble-id]").forEach((el) => {
-      el.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        const mid = Number(el.dataset.bubbleId);
-        state.contextMsg = state.messages.find((m) => m.id === mid) || null;
-        if (!state.contextMsg) return;
-        const menu = $("msgContextMenu");
-        menu.hidden = false;
-        menu.style.left = `${Math.min(e.clientX, window.innerWidth - 170)}px`;
-        menu.style.top = `${Math.min(e.clientY, window.innerHeight - 250)}px`;
-      });
-    });
-    stream.querySelectorAll("[data-jump]").forEach((el) => {
-      el.addEventListener("click", () => jumpToMessage(Number(el.dataset.jump)));
-    });
-    stream.querySelectorAll("[data-retry]").forEach((el) => {
-      el.addEventListener("click", () => triggerRetry(el.dataset.retry));
-    });
-    stream.querySelectorAll("[data-view-run]").forEach((el) => {
-      el.addEventListener("click", () => openRunModal(el.dataset.viewRun));
-    });
-    stream.querySelectorAll(".att-card").forEach((el) => {
-      el.addEventListener("click", () => openFilePreview(el.dataset.attId));
-    });
-    stream.querySelectorAll(".att-img-only").forEach((el) => {
-      el.addEventListener("click", () => {
-        $("lightboxImg").src = el.dataset.full;
+    stream.addEventListener("toggle", e => {
+      const det = e.target.closest("details[data-trace-msg-id]");
+      if (!det) return;
+      const mid = Number(det.dataset.traceMsgId);
+      if (det.open) state.openMsgTraces.add(mid);
+      else state.openMsgTraces.delete(mid);
+    }, true);
+    stream.addEventListener("click", async e => {
+      const el = e.target.closest("[data-owner-profile],[data-profile],[data-jump],[data-retry],[data-view-run],.att-card,.att-img-only,.copy-code-btn");
+      if (!el) return;
+      const data = el.dataset;
+      if (data.ownerProfile) openOwnerProfileModal();
+      else if (data.profile) openMemberProfile(data.profile);
+      else if (data.jump) jumpToMessage(Number(data.jump));
+      else if (data.retry) triggerRetry(data.retry);
+      else if (data.viewRun) openRunModal(data.viewRun);
+      else if (el.matches(".att-card")) openFilePreview(data.attId);
+      else if (el.matches(".att-img-only")) {
+        $("lightboxImg").src = data.full;
         $("lightbox").hidden = false;
-      });
+      } else {
+        try {
+          await navigator.clipboard.writeText(el.nextElementSibling?.textContent || "");
+          el.textContent = "已复制";
+          setTimeout(() => (el.textContent = "复制"), 1200);
+        } catch (err) { showToast(err.message, "error"); }
+      }
     });
-    stream.querySelectorAll("[data-trace-msg-id]").forEach((det) => {
-      det.addEventListener("toggle", () => {
-        const mid = Number(det.dataset.traceMsgId);
-        if (det.open) state.openMsgTraces.add(mid);
-        else state.openMsgTraces.delete(mid);
-      });
-    });
-    stream.querySelectorAll(".copy-code-btn").forEach((el) => {
-      el.addEventListener("click", async () => {
-        const code = el.nextElementSibling?.textContent || "";
-        await navigator.clipboard.writeText(code);
-        el.textContent = "已复制";
-        setTimeout(() => (el.textContent = "复制"), 1200);
-      });
-    });
-
-    if (scrollBottom) {
-      scrollChatBottom();
-    }
   }
 
   // ── Live Streaming Draft Bubbles ───────────────────────────────────────────
@@ -3552,6 +3692,7 @@
     $("gsDel").onclick = async () => {
       if (!confirm("确定删除该群聊及全部历史记录？")) return;
       await api(`/api/groups/${g.id}`, { method: "DELETE" });
+      snapshots.delete(g.id);
       state.currentGroupId = null;
       await loadGroups();
       if (state.groups.length) await selectGroup(state.groups[0].id);
@@ -3917,6 +4058,7 @@
   // ── Event Bindings ─────────────────────────────────────────────────────────
 
   function bindUI() {
+    bindMessageStream();
     document.querySelectorAll(".rail-btn[data-view]").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
     $("railOwnerBtn").onclick = () => openOwnerProfileModal();
     $("themeToggle").onclick = () => {
