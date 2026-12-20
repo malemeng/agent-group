@@ -480,6 +480,7 @@ def kill_process_tree(pid: int) -> None:
             capture_output=True,
             timeout=5,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
         with contextlib.suppress(Exception):

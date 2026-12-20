@@ -784,6 +784,12 @@ class GroupStore:
             max_relay_hops=int(row["max_relay_hops"]),
             relay_hop_offset=int(row["relay_hop_offset"]),
             paused=bool(row["paused"]),
+            paused_trigger_msg_id=(
+                int(row["paused_trigger_msg_id"])
+                if "paused_trigger_msg_id" in row.keys() and row["paused_trigger_msg_id"] is not None
+                else None
+            ),
+            relay_hop=self._compute_relay_hop(row["id"]),
             rp_mode=row["rp_mode"] or "light",
             summary_upto_msg_id=int(row["summary_upto_msg_id"]),
             summary=row["summary"] or "",
@@ -862,6 +868,27 @@ class GroupStore:
             group_id="grp-default",
         )
 
+    def _compute_relay_hop(self, group_id: str) -> int:
+        """Max hop reached in the current relay chain (after the last dispatched human message)."""
+        row = self._conn.execute(
+            """
+            SELECT COALESCE(MAX(hop), 0) AS h FROM messages
+            WHERE group_id = ? AND deleted = 0 AND msg_type = 'chat'
+              AND id > COALESCE((
+                SELECT MAX(id) FROM messages
+                WHERE group_id = ? AND deleted = 0 AND msg_type = 'chat' AND sender_type = 'human'
+                  AND NOT (
+                    CASE WHEN json_valid(metadata_json)
+                         THEN COALESCE(json_extract(metadata_json, '$.deferred_dispatch'), 0) ELSE 0 END = 1
+                    AND CASE WHEN json_valid(metadata_json)
+                         THEN json_extract(metadata_json, '$.dispatched_at') ELSE NULL END IS NULL
+                  )
+              ), 0)
+            """,
+            (group_id, group_id),
+        ).fetchone()
+        return int(row["h"] or 0) if row else 0
+
     def list_groups(self) -> list[Group]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM groups ORDER BY updated_at DESC, created_at DESC").fetchall()
@@ -901,12 +928,16 @@ class GroupStore:
         if "admin_mode" in fields and fields["admin_mode"] in ("proactive", "light"):
             admin_mode = fields["admin_mode"]
         now = utc_now()
+        # An explicit pause/resume via GroupUpdate is a manual action: drop any hop-limit
+        # trigger marker in the same statement so pause_reason never reports a stale hop_limit.
+        clear_paused_trigger = 1 if fields.get("paused") is not None else 0
         with self._tx() as conn:
             conn.execute(
                 """
                 UPDATE groups
                 SET name=?, announcement=?, workspace_path=?, read_only=?, trigger_mode=?, access_mode=?,
                     max_relay_hops=?, paused=?, rp_mode=?,
+                    paused_trigger_msg_id=CASE WHEN ? THEN NULL ELSE paused_trigger_msg_id END,
                     summary_upto_msg_id=CASE WHEN ? IS NULL OR summary=? THEN summary_upto_msg_id ELSE 0 END,
                     summary=COALESCE(?, summary),
                     avatar_url=?, admin_member_id=?, admin_mode=?, updated_at=?
@@ -922,6 +953,7 @@ class GroupStore:
                     max_relay_hops,
                     1 if paused else 0,
                     rp_mode,
+                    clear_paused_trigger,
                     fields.get("summary"), summary, fields.get("summary"),
                     avatar_url,
                     admin_member_id,
@@ -986,6 +1018,21 @@ class GroupStore:
                 "UPDATE groups SET relay_hop_offset = 0, paused_trigger_msg_id = NULL WHERE id = ?",
                 (group_id,),
             )
+
+    @staticmethod
+    def _begin_human_chain(conn: sqlite3.Connection, group_id: str) -> None:
+        # Never release a concurrent manual pause or erase its meaning.
+        conn.execute(
+            """UPDATE groups SET paused=0, paused_trigger_msg_id=NULL, updated_at=?
+               WHERE id=? AND paused=1 AND paused_trigger_msg_id IS NOT NULL
+                 AND goal_status NOT IN ('waiting_user', 'paused')""",
+            (utc_now(), group_id),
+        )
+        conn.execute("UPDATE groups SET relay_hop_offset=0 WHERE id=?", (group_id,))
+
+    def begin_human_chain(self, group_id: str) -> None:
+        with self._tx() as conn:
+            self._begin_human_chain(conn, group_id)
 
     def set_group_goal(
         self,
@@ -1553,6 +1600,46 @@ class GroupStore:
             conn.execute("UPDATE groups SET updated_at = ? WHERE id = ?", (now, group_id))
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
             return self._hydrate_messages(conn, [row])[0]
+
+    # ── Deferred ("continuous speech") dispatch ──────────────────────────────
+    _DEFERRED_WHERE = (
+        "group_id = ? AND deleted = 0 AND sender_type = 'human' AND msg_type = 'chat' "
+        "AND CASE WHEN json_valid(metadata_json) AND "
+        "COALESCE(json_extract(metadata_json, '$.deferred_dispatch'), 0) = 1 AND "
+        "json_extract(metadata_json, '$.dispatched_at') IS NULL THEN 1 ELSE 0 END = 1"
+    )
+
+    def list_pending_deferred(self, group_id: str) -> list[Message]:
+        """Human messages saved with defer_dispatch=true and not yet claimed by a dispatch."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM messages WHERE {self._DEFERRED_WHERE} ORDER BY id ASC",
+                (group_id,),
+            ).fetchall()
+            return self._hydrate_messages(self._conn, rows)
+
+    def claim_deferred(self, group_id: str) -> tuple[list[Message], bool]:
+        """Serialize pause check and claim across SQLite connections; empty calls are inert."""
+        with self._tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            group = conn.execute("SELECT * FROM groups WHERE id=?", (group_id,)).fetchone()
+            if not group:
+                return [], False
+            rows = conn.execute(
+                f"SELECT * FROM messages WHERE {self._DEFERRED_WHERE} ORDER BY id",
+                (group_id,),
+            ).fetchall()
+            blocked = self._row_to_group(group).pause_reason in ("manual", "goal_paused")
+            if not rows or blocked:
+                return self._hydrate_messages(conn, rows), blocked
+            self._begin_human_chain(conn, group_id)
+            now = utc_now()
+            conn.execute(
+                "UPDATE messages SET metadata_json=json_set(metadata_json, "
+                "'$.dispatched_at', ?) WHERE " + self._DEFERRED_WHERE,
+                (now, group_id),
+            )
+            return self._hydrate_messages(conn, rows), False
 
     def get_message(self, message_id: int) -> Message | None:
         with self._lock:

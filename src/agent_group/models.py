@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 SenderType = Literal["human", "agent", "system", "error"]
 MsgType = Literal["chat", "system", "error", "dispatch", "summary"]
@@ -60,6 +60,8 @@ class Group(BaseModel):
     max_relay_hops: int = 6
     relay_hop_offset: int = 0  # increased by "+6" continue action
     paused: bool = False
+    paused_trigger_msg_id: int | None = None
+    relay_hop: int = 0  # derived: max hop reached in the current relay chain
     rp_mode: RpMode = "light"
     summary: str = ""
     summary_upto_msg_id: int = 0
@@ -77,6 +79,20 @@ class Group(BaseModel):
     admin_converged: bool = False
     created_at: str
     updated_at: str
+
+    @computed_field
+    @property
+    def pause_reason(self) -> Literal["none", "manual", "hop_limit", "waiting_user", "goal_paused"]:
+        """Why relay is paused; derived so every group payload/SSE carries it without a schema change."""
+        if not self.paused:
+            return "none"
+        if self.goal_status == "waiting_user":
+            return "waiting_user"
+        if self.goal_status == "paused":
+            return "goal_paused"
+        if self.paused_trigger_msg_id is not None:
+            return "hop_limit"
+        return "manual"
 
 
 class GroupCreate(BaseModel):
@@ -249,6 +265,7 @@ class MessageCreate(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list)
     local_file_paths: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    defer_dispatch: bool = False  # "continuous speech": persist + show, dispatch later as one batch
 
 
 class MessageUpdate(BaseModel):

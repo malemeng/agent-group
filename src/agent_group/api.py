@@ -75,7 +75,7 @@ def _process_avatar_png(raw: bytes, dest_path: Path) -> None:
 def _run_summary(run, *, stats=False):
     fields = {"id", "group_id", "member_id", "trigger_msg_id", "chain_id", "hop", "status", "prompt_meta"}
     if stats:
-        fields.update({"model_used", "duration_ms", "input_tokens", "output_tokens", "cache_read_tokens", "created_at"})
+        fields.update({"model_used", "duration_ms", "input_tokens", "output_tokens", "cache_read_tokens", "created_at", "started_at"})
     return run.model_dump(include=fields)
 
 
@@ -426,6 +426,67 @@ def create_app(
             "message": sys_msg.model_dump(),
             "dispatched_runs": [_run_summary(r) for r in dispatched_runs],
         }
+
+    @app.post("/api/groups/{group_id}/cancel-active")
+    async def cancel_active(group_id: str):
+        """Request cancellation of every queued/running run in this group (no auto-pause)."""
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        requested = await scheduler.cancel_active_runs(group_id)
+        return {"ok": True, "requested_run_ids": requested, "count": len(requested)}
+
+    @app.get("/api/groups/{group_id}/pending-dispatch")
+    async def pending_dispatch(group_id: str):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        pending = store.list_pending_deferred(group_id)
+        return {"message_ids": [m.id for m in pending], "count": len(pending)}
+
+    @app.post("/api/groups/{group_id}/dispatch-pending")
+    async def dispatch_pending(group_id: str):
+        """Claim deferred ("continuous speech") human messages and wake agents once for the batch."""
+        group = store.get_group(group_id)
+        if not group:
+            raise HTTPException(404, "群聊不存在")
+        claimed, blocked = store.claim_deferred(group_id)
+        if blocked or not claimed:
+            return {
+                "ok": True, "message_ids": [m.id for m in claimed],
+                "trigger_msg_id": None, "dispatched_runs": [],
+                "blocked_reason": "paused" if blocked else None,
+            }
+        trigger = claimed[-1]
+        union: list[str] = []
+        for item in claimed:
+            for mention in item.mentions:
+                if mention not in union:
+                    union.append(mention)
+        extra = [m for m in union if m not in trigger.mentions]
+        result: dict[str, Any] = {
+            "ok": True,
+            "message_ids": [m.id for m in claimed],
+            "trigger_msg_id": trigger.id,
+            "dispatched_runs": [],
+            "blocked_reason": None,
+        }
+        try:
+            runs = await scheduler.handle_new_message(trigger, extra_mentions=extra)
+            fresh = store.get_group(group_id)
+            if fresh:
+                await bus.publish("group_updated", fresh.model_dump(), group_id=group_id)
+        except Exception as exc:
+            result["blocked_reason"] = "dispatch_error"
+            logger.warning("Message %s: deferred dispatch incomplete err_type=%s", trigger.id, type(exc).__name__)
+            result["dispatch_error"] = "dispatch_incomplete"
+            try:
+                runs = store.runs_for_dispatch(group_id, trigger.id, trigger.chain_id)
+                result["dispatched_runs"] = [_run_summary(r) for r in runs]
+            except Exception as exc:
+                logger.warning("Message %s: cannot verify created runs err_type=%s", trigger.id, type(exc).__name__)
+                result["dispatch_error"] = "dispatch_status_unknown"
+            return result
+        result["dispatched_runs"] = [_run_summary(r) for r in runs]
+        return result
 
     # ── Members & Models ─────────────────────────────────────────────────────
 
@@ -869,13 +930,12 @@ def create_app(
 
         mentions = parse_mentions(content)
         chain_id = f"ch-{uuid.uuid4().hex[:8]}"
-        if payload.sender_type == "human":
-            store.reset_relay_offset(group_id)
-            if group.paused and group.goal_status != "waiting_user":
-                store.update_group(group_id, GroupUpdate(paused=False))
-                updated_g = store.get_group(group_id)
-                if updated_g:
-                    await bus.publish("group_updated", updated_g.model_dump(), group_id=group_id)
+        defer = payload.defer_dispatch
+        if defer and (payload.sender_type != "human" or payload.msg_type != "chat"):
+            raise HTTPException(400, "Only human chat messages can be deferred")
+        meta = {k: v for k, v in payload.metadata.items() if k not in ("deferred_dispatch", "dispatched_at")}
+        if defer:
+            meta["deferred_dispatch"] = True
 
         msg = store.append_message(
             group_id=group_id,
@@ -888,16 +948,26 @@ def create_app(
             attachment_ids=att_ids,
             chain_id=chain_id,
             hop=0,
-            metadata=payload.metadata,
+            metadata=meta,
         )
         # The insert is committed. Neither side effect should invite a duplicate POST.
+        if payload.sender_type == "human" and not defer:
+            store.begin_human_chain(group_id)
         saved = msg.model_dump()
         result: dict[str, Any] = {"message": saved, "dispatched_runs": []}
         try:
             await bus.publish("message", saved, group_id=group_id)
+            if payload.sender_type == "human" and not defer:
+                fresh = store.get_group(group_id)
+                if fresh:
+                    await bus.publish("group_updated", fresh.model_dump(), group_id=group_id)
         except Exception as exc:
             logger.warning("Message %s: live publication failed err_type=%s", msg.id, type(exc).__name__)
             result["publish_error"] = "message_publish_failed"
+        if defer:
+            # "Continuous speech": visible in chat, but agents are woken by dispatch-pending.
+            result["deferred"] = True
+            return result
 
         try:
             runs = await scheduler.handle_new_message(msg)

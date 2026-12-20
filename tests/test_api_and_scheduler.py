@@ -208,7 +208,7 @@ def test_prompt_meta_contract(tmp_path):
             assert not store.record_prompt_meta(run.id, meta, 99)
             assert store.get_run(run.id).pid == 20
         rows = client.get(f"/api/groups/{gid}/runs").json()
-        assert set(rows[0]) == SUMMARY | {"duration_ms", "created_at", "input_tokens", "output_tokens",
+        assert set(rows[0]) == SUMMARY | {"duration_ms", "created_at", "started_at", "input_tokens", "output_tokens",
                                          "cache_read_tokens", "model_used"}
         for key in ("secret-body", "budget_met", "prompt_len", "head_end", "tail_start", "message_spans"):
             assert key not in str(rows)

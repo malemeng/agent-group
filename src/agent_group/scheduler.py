@@ -518,17 +518,33 @@ class GroupScheduler:
 
         return _on_stream, _emit_forced
 
-    async def handle_new_message(self, msg: Message, *, force_relay: bool = False) -> list[RunRecord]:
-        """Route a newly posted message to mentioned/smart cli_workers / notify mcp_live."""
+    async def handle_new_message(
+        self,
+        msg: Message,
+        *,
+        force_relay: bool = False,
+        extra_mentions: list[str] | None = None,
+    ) -> list[RunRecord]:
+        """Route a newly posted message to mentioned/smart cli_workers / notify mcp_live.
+
+        ``extra_mentions`` lets a deferred batch ("continuous speech") route by the union of
+        mentions from earlier messages without mutating the stored trigger message.
+        """
         group = self.store.get_group(msg.group_id)
         if not group or msg.deleted or msg.msg_type in ("system", "error", "summary"):
             return []
+        if group.pause_reason in ("manual", "goal_paused") and not force_relay:
+            return []
+        mentions = list(msg.mentions)
+        for mention in extra_mentions or []:
+            if mention not in mentions:
+                mentions.append(mention)
 
         if getattr(group, "admin_converged", False) and (
             msg.sender_type == "human"
             or (
                 getattr(group, "admin_member_id", None)
-                and any(str(m).lower() == str(group.admin_member_id).lower() for m in msg.mentions)
+                and any(str(m).lower() == str(group.admin_member_id).lower() for m in mentions)
             )
         ):
             updated_conv = self.store.set_admin_converged(group.id, False)
@@ -616,7 +632,7 @@ class GroupScheduler:
                             )
                             await self.bus.publish("group_updated", group.model_dump(), group_id=group.id)
                             await self.bus.publish("message", sys_msg.model_dump(), group_id=group.id)
-                            if not msg.mentions:
+                            if not mentions:
                                 hint = (
                                     f"群主已通过快捷前缀开启长程目标托管（上限 120 轮）：{goal_title}\n"
                                     f"请立即针对 #{msg.id} 拆解并推进，本轮严格三选一：\n"
@@ -633,7 +649,7 @@ class GroupScheduler:
                                 )
                                 return [run] if run else []
 
-        if resumed_from_waiting and not msg.mentions and group.admin_member_id:
+        if resumed_from_waiting and not mentions and group.admin_member_id:
             admin_view = next(
                 (
                     m
@@ -661,11 +677,11 @@ class GroupScheduler:
         trigger_mode = getattr(group, "trigger_mode", None) or "mention"
         last_agent_id = (
             self.store.get_last_agent_sender(group.id)
-            if msg.sender_type == "human" and not msg.mentions and hasattr(self.store, "get_last_agent_sender")
+            if msg.sender_type == "human" and not mentions and hasattr(self.store, "get_last_agent_sender")
             else None
         )
         cli_targets, mcp_notified = resolve_smart_targets(
-            msg.mentions,
+            mentions,
             msg.sender_id,
             msg.sender_type,
             trigger_mode,
@@ -784,6 +800,19 @@ class GroupScheduler:
             return False
         handle.cancel_event.set()
         return True
+
+    async def cancel_active_runs(self, group_id: str) -> list[str]:
+        """Request cancellation of every active (queued/running) run in a group.
+
+        Request semantics only: queued runs are marked cancelled when they reach the
+        queue head before spawning; running runs are killed by their adapters.
+        """
+        requested: list[str] = []
+        for run_id, handle in list(self._active_runs.items()):
+            if handle.group_id == group_id:
+                handle.cancel_event.set()
+                requested.append(run_id)
+        return requested
 
     async def trigger_admin_nudge(self, group_id: str) -> RunRecord | None:
         """Manually nudge the group admin to review the latest discussion and advance or conclude."""
@@ -1286,7 +1315,7 @@ class GroupScheduler:
                             if res.ok or res.cancelled or res.timed_out or res.session_invalid:
                                 break
 
-                    if res.cancelled:
+                    if res.cancelled or handle.cancel_event.is_set():
                         stream_closed = True
                         await emit_forced("已取消", draft_text="", done=True, trace=res.trace or None)
                         await self._finish_cancelled(
@@ -1482,9 +1511,15 @@ class GroupScheduler:
                             cur_group = inc_group
                             goal_still_running = bool(self._is_goal_active(inc_group))
                             await self.bus.publish("group_updated", inc_group.model_dump(), group_id=group.id)
+                    if not goal_active_for_run:
+                        fresh = self.store.get_group(group.id)
+                        if fresh:
+                            await self.bus.publish("group_updated", fresh.model_dump(), group_id=group.id)
                     await self.bus.publish("message", reply_msg.model_dump(), group_id=group.id)
                     await self._finish_member_run(group.id, member.id, run_id, "idle")
 
+                    if handle.cancel_event.is_set():
+                        return
                     action_outcomes: list[dict[str, Any]] = []
                     deleted_current_group = False
                     goal_started_by_action = False
@@ -2117,6 +2152,8 @@ class GroupScheduler:
                     skip_relay=True,
                     roundtable_hint=hint,
                 )
+                if handle.cancel_event.is_set():
+                    return
                 if reply_msg is not None:
                     completed_steps += 1
                     current_trigger_id = reply_msg.id
