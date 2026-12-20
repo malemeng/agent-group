@@ -1775,7 +1775,7 @@
         btn.disabled = false;
         btn.textContent = "发给 @all";
       }
-      alert("发送失败：" + err.message);
+      showToast("发送失败：" + err.message, "error");
     }
   }
 

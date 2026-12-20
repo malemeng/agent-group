@@ -23,7 +23,7 @@ def test_web_revalidation(tmp_path):
         assert cached.headers["cache-control"] == "no-cache"
 
 
-@pytest.mark.parametrize("scenario", ["switch", "upload", "modal", "rollback", "history", "pending"])
+@pytest.mark.parametrize("scenario", ["switch", "upload", "modal", "rollback", "history", "pending", "hint"])
 def test_switch_runtime(scenario):
     src = (Path(__file__).parents[1] / "web/app.js").read_text("utf8")
     def section(start, end):
@@ -34,7 +34,7 @@ def test_switch_runtime(scenario):
 const assert = require("node:assert/strict");
 const document = {}, nodes = {}, waits = {}, events = {};
 const window = {innerHeight:900};
-const showToast=()=>{}, hasAnyMention=()=>false, renderDecisionBanner=()=>{},
+const notices=[], showToast=(...args)=>notices.push(args), hasAnyMention=()=>false, renderDecisionBanner=()=>{},
  removeDraftsForMember=()=>{},scheduleGroupRefresh=()=>{};
 let filesSeq=0,runsSeq=0;
 const es={addEventListener:(name,cb)=>events[name]=cb};
@@ -61,7 +61,7 @@ function finish(id) {
     ) + section("  function reportSwitchFailure", "  function buildGroupedModel") + section(
         '    $("runInGroupSearchBtn").onclick', '    $("pinnedText").onclick'
     ) + section("  async function uploadFiles", "  function showUnmentionedHint") + section(
-        "  async function sendMessage", "  // ── Secondary Views"
+        "  async function sendToAllFromHint", "  // ── Secondary Views"
     ) + section("  function isChatNearBottom", "  function hasAnyMention") + section(
         '    es.addEventListener("message",', '    es.addEventListener("message_updated",'
     ) + "const scenario='" + scenario + "';" + r"""
@@ -69,6 +69,16 @@ const timer=setTimeout(()=>process.exit(1),3000);
 (async()=>{
   $("inGroupSearchStrip").hidden=false;
   async function go(id){const job=selectGroup(id);finish(id);await job}
+  if(scenario==="hint"){
+    state.unmentionedHintData={groupId:"A",messageId:7,content:"test"};
+    const sending=sendToAllFromHint();
+    assert.equal($("sendToAllBtn").disabled,true);
+    waits["/api/groups/A/messages"].reject(Error("offline"));
+    await sending;
+    assert.equal($("sendToAllBtn").disabled,false);
+    assert.deepEqual(notices,[["发送失败：offline","error"]]);
+    return;
+  }
   if(scenario==="modal"){
     $("modalBackdrop").hidden=false;
     openGroupPicker(); cycleGroup(1); cycleGroup(-1);
