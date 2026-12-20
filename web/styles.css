@@ -667,6 +667,30 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 .att-info { min-width: 0; }
 .att-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .att-sub { font-size: 11px; color: var(--text-muted); }
+.att-folder-btn {
+  margin-left: auto; border: none; background: transparent; color: var(--text-sub);
+  cursor: pointer; font-size: 15px; padding: 3px 5px; border-radius: 6px; flex-shrink: 0;
+}
+.att-folder-btn:hover { background: var(--bg-hover); color: var(--qq-blue); }
+
+/* Markdown inline images, links and local-file capsules */
+.md-img {
+  display: block; max-width: min(420px, 100%); max-height: 360px; width: auto; height: auto;
+  margin: 6px 0; border: 1px solid var(--border); border-radius: 10px;
+  object-fit: contain; background: var(--bg-hover); cursor: zoom-in;
+}
+.md-link { color: var(--qq-blue); text-decoration: underline; word-break: break-all; }
+.md-img-failed { display: inline-block; padding: 2px 8px; border: 1px dashed var(--border); border-radius: 7px; text-decoration: none; }
+.md-file { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; vertical-align: middle; max-width: 100%; margin: 2px 0; }
+.md-file-main, .md-file-btn {
+  border: 1px solid var(--border); background: var(--bg-hover); color: var(--text);
+  border-radius: 7px; padding: 2px 8px; font-size: 12px; line-height: 1.6;
+  max-width: 100%; overflow-wrap: anywhere; cursor: pointer;
+}
+.md-file-btn { white-space: nowrap; }
+.md-file-main:hover, .md-file-btn:hover { border-color: var(--qq-blue); color: var(--qq-blue); }
+.md-file-line { font-size: 10.5px; color: var(--text-muted); }
+[data-theme="dark"] .md-file-main, [data-theme="dark"] .md-file-btn { background: rgba(255,255,255,0.06); }
 
 /* Live streaming draft bubbles */
 .draft-stream {

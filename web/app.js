@@ -311,20 +311,105 @@
     return isGroupAdmin(memberId) ? `<span class="qq-admin-badge" title="群管理员">管理</span>` : "";
   }
 
+  // Convert a file:/// URI to a Windows absolute path plus optional #L10-L20 fragment.
+  function parseFileUri(rawUrl) {
+    const u = String(rawUrl || "").trim();
+    if (!/^file:\/\/\//i.test(u)) return null;
+    let rest = u.slice("file://".length); // "/F:/dev/..."
+    let fragment = "";
+    const hash = rest.indexOf("#");
+    if (hash >= 0) { fragment = rest.slice(hash + 1); rest = rest.slice(0, hash); }
+    if (/[\u0000-\u001f\u007f]/.test(rest)) return null;
+    let p;
+    try { p = decodeURIComponent(rest); } catch { return null; }
+    if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
+    if (!/^[A-Za-z]:[\\/]/.test(p)) return null;
+    if (/[\u0000-\u001f\u007f"<>|?*]/.test(p)) return null;
+    return { path: p, line: /^L\d+(?:-L?\d+)?$/.test(fragment) ? fragment : "" };
+  }
+
+  // Strict allow-list for markdown targets: http/https, same-origin /api|/avatars, file:///.
+  function mdClassifyUrl(rawUrl) {
+    const u = String(rawUrl || "").trim().replace(/^<|>$/g, "");
+    if (!u || /[\u0000-\u001f\u007f]/.test(u)) return null;
+    if (/^https?:\/\//i.test(u)) {
+      if (/\s/.test(u)) return null;
+      return { kind: "http", href: u };
+    }
+    if (/^\/(?:api|avatars)\//.test(u)) {
+      if (/[\s\\]/.test(u)) return null;
+      return { kind: "same", href: u };
+    }
+    const file = parseFileUri(u);
+    if (file) return { kind: "file", ...file };
+    return null;
+  }
+
+  function mdLinkHtml(label, rawUrl) {
+    const info = mdClassifyUrl(rawUrl);
+    if (!info) return null;
+    const text = label || (info.kind === "file" ? info.path.split(/[\\/]/).pop() : info.href);
+    if (info.kind === "http") {
+      return `<a class="md-link" href="${esc(info.href)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>`;
+    }
+    if (info.kind === "same") {
+      return `<a class="md-link" href="${esc(info.href)}">${esc(text)}</a>`;
+    }
+    const line = info.line ? ` <span class="md-file-line">#${esc(info.line)}</span>` : "";
+    return `<span class="md-file"><button type="button" class="md-file-main" data-reveal-path="${esc(info.path)}" title="${esc(info.path)}">📄 ${esc(text)}${line}</button><button type="button" class="md-file-btn" data-reveal-path="${esc(info.path)}" title="打开所在文件夹">📂 打开文件夹</button></span>`;
+  }
+
+  function mdImageHtml(alt, rawUrl) {
+    const info = mdClassifyUrl(rawUrl);
+    if (!info) return null;
+    let src = null;
+    if (info.kind === "http" || info.kind === "same") src = info.href;
+    else if (/\.(?:png|jpe?g|gif|webp)$/i.test(info.path)) {
+      src = `/api/local/media?path=${encodeURIComponent(info.path)}`;
+    }
+    if (!src) return null;
+    return `<img class="md-img" src="${esc(src)}" alt="${esc(alt || "图片")}" data-md-img="${esc(src)}" loading="lazy" referrerpolicy="no-referrer" />`;
+  }
+
   function renderMarkdown(raw) {
-    let text = esc(raw || "");
-    const codeBlocks = [];
-    text = text.replace(/```([\w-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-      const idx = codeBlocks.length;
-      codeBlocks.push(`<pre><button class="copy-code-btn" data-copy-idx="${idx}">复制</button><code>${code}</code></pre>`);
-      return `\u0000CODE${idx}\u0000`;
+    const blocks = [];
+    const token = (kind, html) => {
+      const idx = blocks.length;
+      blocks.push(html);
+      return `\u0000${kind}${idx}\u0000`;
+    };
+    // NUL is our placeholder sentinel: strip any client-supplied NUL first.
+    let text = String(raw || "").replace(/\u0000/g, "");
+    text = text.replace(/```([\w-]*)\n?([\s\S]*?)```/g, (_, lang, code) =>
+      token("CODE", `<pre><button class="copy-code-btn" data-copy-idx="0">复制</button><code>${esc(code)}</code></pre>`));
+    text = text.replace(/`([^`\n]+)`/g, (_, code) => token("INLINE", `<code>${esc(code)}</code>`));
+    // Markdown images/links are parsed BEFORE escaping the surrounding text and protected
+    // as tokens, so bold/@/newline transforms never touch URLs and code never gets parsed.
+    text = text.replace(/!\[([^\]\n]*)\]\(([^()\n]+)\)/g, (m, alt, url) => {
+      const img = mdImageHtml(alt, url);
+      if (img) return token("MD", img);
+      const link = mdLinkHtml(alt, url);
+      return token("MD", link || esc(m));
     });
-    text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    text = text.replace(/\[([^\]\n]+)\]\(([^()\n]+)\)/g, (m, label, url) => {
+      const link = mdLinkHtml(label, url);
+      return token("MD", link || esc(m));
+    });
+    text = esc(text);
     text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     text = text.replace(/(^|[\s(（])@([A-Za-z0-9_-]+)/g, `$1<span class="mention-hl">@$2</span>`);
     text = text.replace(/\n/g, "<br>");
-    text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeBlocks[Number(i)]);
+    text = text.replace(/\u0000(CODE|INLINE|MD)(\d+)\u0000/g, (_, _kind, i) => blocks[Number(i)]);
     return text;
+  }
+
+  async function revealLocal(target) {
+    try {
+      await api("/api/local/reveal", { method: "POST", body: JSON.stringify(target) });
+      showToast("已打开所在文件夹", "success");
+    } catch (err) {
+      showToast("打开失败：" + err.message, "error");
+    }
   }
 
   function normalizeTrace(raw) {
@@ -1430,6 +1515,7 @@
               <div class="att-name">${esc(a.original_name)}</div>
               <div class="att-sub">${srcTag} · ${fmtSize(a.size_bytes)} · ${esc(a.parse_status)}</div>
             </div>
+            <button type="button" class="att-folder-btn" data-reveal-att="${esc(a.id)}" title="打开所在文件夹">📂</button>
           </div>`);
       }
     }
@@ -1554,8 +1640,20 @@
       if (det.open) state.openMsgTraces.add(mid);
       else state.openMsgTraces.delete(mid);
     }, true);
+    stream.addEventListener("error", (e) => {
+      const img = e.target;
+      if (!img || !img.classList || !img.classList.contains("md-img")) return;
+      const src = img.dataset.mdImg || img.getAttribute("src") || "";
+      const link = document.createElement("a");
+      link.className = "md-link md-img-failed";
+      link.href = src;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "图片加载失败，点此打开";
+      img.replaceWith(link);
+    }, true);
     stream.addEventListener("click", async e => {
-      const el = e.target.closest("[data-owner-profile],[data-profile],[data-jump],[data-retry],[data-view-run],.att-card,.att-img-only,.copy-code-btn");
+      const el = e.target.closest("[data-owner-profile],[data-profile],[data-jump],[data-retry],[data-view-run],[data-reveal-path],[data-reveal-att],.att-card,.att-img-only,.md-img,.copy-code-btn");
       if (!el) return;
       const data = el.dataset;
       if (data.ownerProfile) openOwnerProfileModal();
@@ -1563,6 +1661,12 @@
       else if (data.jump) jumpToMessage(Number(data.jump));
       else if (data.retry) triggerRetry(data.retry);
       else if (data.viewRun) openRunModal(data.viewRun);
+      else if (data.revealPath) revealLocal({ path: data.revealPath });
+      else if (data.revealAtt) revealLocal({ att_id: data.revealAtt });
+      else if (el.matches(".md-img")) {
+        $("lightboxImg").src = data.mdImg;
+        $("lightbox").hidden = false;
+      }
       else if (el.matches(".att-card")) openFilePreview(data.attId);
       else if (el.matches(".att-img-only")) {
         $("lightboxImg").src = data.full;
@@ -2458,12 +2562,14 @@
           <button class="mini-btn" data-prev="${esc(a.id)}">预览解析</button>
           <a class="mini-btn" style="text-decoration:none" href="/api/files/${esc(a.id)}/download">下载</a>
           <button class="mini-btn" data-quote-att="${esc(a.id)}">引用到群</button>
+          <button class="mini-btn" data-reveal-att="${esc(a.id)}" title="打开所在文件夹">📂</button>
           <button class="mini-btn" data-reparse="${esc(a.id)}">重解析</button>
           <button class="mini-btn" style="color:var(--danger)" data-del-att="${esc(a.id)}">删除</button>
         </div>
       </div>`).join("")}</div>` : `<div style="color:var(--text-muted)">群文件柜为空，拖文件进聊天窗即可上传。</div>`;
 
     $("cabinetList").querySelectorAll("[data-prev]").forEach((b) => b.onclick = () => openFilePreview(b.dataset.prev));
+    $("cabinetList").querySelectorAll("[data-reveal-att]").forEach((b) => b.onclick = () => revealLocal({ att_id: b.dataset.revealAtt }));
     $("cabinetList").querySelectorAll("[data-reparse]").forEach((b) => b.onclick = async () => {
       await api(`/api/files/${b.dataset.reparse}/reparse`, { method: "POST" });
       loadFiles();
