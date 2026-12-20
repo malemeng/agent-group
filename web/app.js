@@ -338,6 +338,11 @@
     }
     if (/^\/(?:api|avatars)\//.test(u)) {
       if (/[\s\\]/.test(u)) return null;
+      // Defense in depth: never let a same-origin markdown target traverse with ".."
+      // (raw or percent-encoded) even though the backend also normalizes paths.
+      let pathPart;
+      try { pathPart = decodeURIComponent(u.split(/[?#]/)[0]); } catch { return null; }
+      if (pathPart.split(/[\\/]/).includes("..")) return null;
       return { kind: "same", href: u };
     }
     const file = parseFileUri(u);

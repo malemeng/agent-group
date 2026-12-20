@@ -32,6 +32,19 @@ const showToast = (...a) => notices.push(a);
   html = renderMarkdown("![头像](/avatars/deepseek-delighted.png) ![x](/api/avatars/a.png)");
   assert.equal((html.match(/<img class="md-img"/g) || []).length, 2, html);
 
+  // Same-origin traversal (raw or percent-encoded "..") is rejected, query strings are fine.
+  for (const bad of [
+    "![x](/api/../secret.png)",
+    "[x](/avatars/../../etc/passwd)",
+    "![x](/api/%2e%2e/secret.png)",
+    "[x](/api/files/%2E%2E/%2e%2e/x)",
+  ]) {
+    const out = renderMarkdown(bad);
+    assert.ok(!out.includes("<img") && !out.includes('class="md-link"'), bad + " => " + out);
+  }
+  html = renderMarkdown("[q](/api/groups?x=..&y=1)");
+  assert.ok(html.includes('href="/api/groups?x=..&amp;y=1"'), html);
+
   // file:/// image → /api/local/media?path=<encoded>; fragment ignored for media.
   const winPath = "C:/Users/Administrator/.gemini/antigravity-cli/brain/abc/codex_dragon.jpg";
   html = renderMarkdown("![白龙娘](file:///" + winPath + ")");
