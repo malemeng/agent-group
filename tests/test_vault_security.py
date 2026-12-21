@@ -494,9 +494,9 @@ async def test_stream_emitter_rolling_redaction_and_request_repr(tmp_path):
         vault=SimpleNamespace(redactor=red),
     )
     on_stream, emit_forced = sched._make_stream_emitter("run-stream", "g1", "agy")
-    await on_stream({"phase": "阶段1", "draft_text": "prefix sk-stream-"})
-    await on_stream({"phase": "阶段2", "draft_text": "prefix sk-stream-SECRET"})
-    await on_stream({"phase": "阶段3", "draft_text": "prefix sk-stream-SECRET-42 suffix"})
+    await on_stream({"phase": "思考中…", "draft_text": "prefix sk-stream-"})
+    await on_stream({"phase": "整理回复…", "draft_text": "prefix sk-stream-SECRET"})
+    await on_stream({"phase": "完成", "draft_text": "prefix sk-stream-SECRET-42 suffix"})
     await emit_forced("完成", draft_text="", done=True)
     for _event, data in bus.events:
         draft = data.get("draft_text") or ""
@@ -531,31 +531,81 @@ async def test_stream_emitter_rolling_redaction_and_request_repr(tmp_path):
         assert split_secret not in "".join(titles)
         assert split_secret not in json.dumps([d for _e, d in bus.events], ensure_ascii=False)
 
-        # Final persisted trace: split across entries/fields -> fail-closed all string fields,
-        # even when sibling detail text sits between the split title fragments.
+        # Live structural whitelist: adapter-controlled id/kind/status/phase/title/detail
+        # fragments must never be published, even split across multiple events/forced emits.
+        adv = "sk-live-ADV-777"
+        red.register(adv)
+        try:
+            bus.events.clear()
+            on3, forced3 = sched._make_stream_emitter("run-adv", "g1", "agy")
+            await on3({
+                "phase": "sk-live-",
+                "draft_text": "",
+                "trace": [{"id": "sk-live-", "kind": "sk-live-", "status": "sk-live-",
+                           "title": "sk-live-", "detail": "sk-live-"}],
+            })
+            await on3({
+                "phase": "ADV-777",
+                "draft_text": "",
+                "trace": [{"id": "ADV-777", "kind": "ADV-777", "status": "ADV-777",
+                           "title": "ADV-777", "detail": "ADV-777"}],
+            })
+            await forced3("ADV-777", draft_text="", done=True,
+                          trace=[{"id": "ADV-777", "kind": "ADV-777", "status": "ADV-777",
+                                  "title": "ADV-777"}])
+            serialized = json.dumps([d for _e, d in bus.events], ensure_ascii=False)
+            assert adv not in serialized
+            assert "sk-live-" not in serialized and "ADV-777" not in serialized
+            for _e, data in bus.events:
+                assert data["phase"] in {
+                    "启动中…", "启动中", "思考与生成中…", "回退终端模式生成中…", "生成中…",
+                    "整理回复…", "请求模型中…", "思考中…", "完成", "失败", "超时", "已取消",
+                    "会话已重置，跳过重试", "已初始化", "处理中…",
+                }
+                for entry in data.get("trace") or []:
+                    assert set(entry) <= {"id", "kind", "status", "duration_ms"}, entry
+                    assert str(entry["id"]).startswith("step-")
+                    assert entry["kind"] in {
+                        "status", "step", "tool", "thinking", "progress", "info", "run",
+                        "call", "result", "error", "warning", "done", "summary", "plan",
+                    }
+                    assert entry["status"] in {
+                        "pending", "running", "done", "error", "failed", "cancelled",
+                        "canceled", "skipped", "timeout", "warning", "success",
+                    }
+        finally:
+            red.unregister(adv)
+
+        # Final persisted trace with active credentials: conservative structural-only output,
+        # even when secret fragments live in title/detail of different entries with ordinary
+        # text interleaved (cannot reconstruct by any field combination).
         from agent_group.adapters.base import RunResult
         res = RunResult(
             ok=True, text="ok",
             trace=[
-                {"id": "t1", "kind": "status", "title": "sk-split-", "detail": "part1", "status": "done"},
-                {"id": "t2", "kind": "status", "title": "TRACE-999", "detail": "part2", "status": "done"},
+                {"id": "t1", "kind": "status", "title": "sk-split-", "detail": "ordinary-bridge", "status": "done"},
+                {"id": "t2", "kind": "status", "title": "more ordinary", "detail": "TRACE-999", "status": "done"},
             ],
         )
         clean = sched._redact_result(res)
         joined = "".join(
             v for entry in (clean.trace or []) for v in entry.values() if isinstance(v, str)
         )
-        assert split_secret not in joined and "[REDACTED]" in joined
+        assert split_secret not in joined
+        assert "ordinary-bridge" not in joined and "more ordinary" not in joined
+        assert len(clean.trace or []) == 2
+        for entry in clean.trace or []:
+            assert set(entry) <= {"id", "kind", "status", "duration_ms"}, entry
+            assert str(entry["id"]).startswith("step-")
 
-        # Also verify direct cross-field split within one trace entry fails closed.
+        # Same-entry cross-field split also disappears under structural-only policy.
         res2 = RunResult(
             ok=True, text="ok",
             trace=[{"id": "t1", "kind": "status", "title": "sk-split-", "detail": "TRACE-999", "status": "done"}],
         )
         clean2 = sched._redact_result(res2)
-        assert split_secret not in "".join(
-            v for entry in (clean2.trace or []) for v in entry.values() if isinstance(v, str)
-        )
+        assert split_secret not in json.dumps(clean2.trace or [], ensure_ascii=False)
+        assert "title" not in (clean2.trace or [{}])[0] and "detail" not in (clean2.trace or [{}])[0]
     finally:
         red.unregister(split_secret)
 

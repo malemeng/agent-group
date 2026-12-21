@@ -346,6 +346,78 @@ def extract_goal_start(text: str) -> tuple[str, str | None]:
     return cleaned, title
 
 
+_TRACE_KIND_ENUM = {
+    "status", "step", "tool", "thinking", "progress", "info", "run", "call",
+    "result", "error", "warning", "done", "summary", "plan",
+}
+_TRACE_STATUS_ENUM = {
+    "pending", "running", "done", "error", "failed", "cancelled", "canceled",
+    "skipped", "timeout", "warning", "success",
+}
+_SAFE_PHASE_LABELS = {
+    "启动中…", "启动中", "思考与生成中…", "回退终端模式生成中…", "生成中…",
+    "整理回复…", "请求模型中…", "思考中…", "完成", "失败", "超时", "已取消",
+    "会话已重置，跳过重试", "已初始化", "处理中…",
+}
+
+
+def _safe_phase_label(value: Any) -> str:
+    """Map any adapter-supplied phase to a fixed server-side safe label."""
+    raw = str(value or "").strip()
+    if raw in _SAFE_PHASE_LABELS:
+        return raw
+    low = raw.lower()
+    if "取消" in raw or "cancel" in low:
+        return "已取消"
+    if "超时" in raw or "timeout" in low:
+        return "超时"
+    if "失败" in raw or "错误" in raw or "error" in low or "fail" in low:
+        return "失败"
+    if "完成" in raw or "结束" in raw or "done" in low:
+        return "完成"
+    if "思考" in raw or "think" in low:
+        return "思考中…"
+    if "整理" in raw or "总结" in raw or "summary" in low:
+        return "整理回复…"
+    if "请求" in raw or "连接" in raw or "模型" in raw:
+        return "请求模型中…"
+    if "回退" in raw:
+        return "回退终端模式生成中…"
+    if "初始化" in raw:
+        return "已初始化"
+    return "生成中…"
+
+
+def _safe_trace_struct(trace: Any) -> list[dict[str, Any]]:
+    """Server-generated structural-only trace (no free text, no adapter-controlled ids)."""
+    out: list[dict[str, Any]] = []
+    if not isinstance(trace, list):
+        return out
+    for idx, item in enumerate(trace, start=1):
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind not in _TRACE_KIND_ENUM:
+            kind = "step"
+        status = str(item.get("status") or "").strip().lower()
+        if status not in _TRACE_STATUS_ENUM:
+            status = "running"
+        entry: dict[str, Any] = {
+            "id": f"step-{idx}",
+            "kind": kind,
+            "status": status,
+        }
+        dur = item.get("duration_ms")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+            try:
+                if dur == dur and abs(float(dur)) < 1e12:
+                    entry["duration_ms"] = int(max(0.0, float(dur)))
+            except Exception:
+                pass
+        out.append(entry)
+    return out
+
+
 @dataclass(slots=True)
 class ActiveRunHandle:
     run_id: str
@@ -812,10 +884,18 @@ class GroupScheduler:
         return task
 
     def _sanitize_trace(self, trace: Any) -> Any:
-        """Redact trace fields and fail closed if a secret was split across fields/entries."""
+        """Sanitize final trace.
+
+        For any run with active credentials (always true during a capability-token run),
+        use conservative structural-only output: no adapter-controlled strings survive, so
+        cross-field/cross-entry split reconstruction is impossible by construction.
+        Without active credentials, redact per string and fail closed on joined matches.
+        """
         if not trace or self.vault is None:
             return trace
         red = self.vault.redactor
+        if red.has_active_secrets():
+            return _safe_trace_struct(trace)
         cleaned = red.redact_obj(trace)
         free_parts: list[str] = []
         by_key: dict[str, list[str]] = {}
@@ -859,36 +939,10 @@ class GroupScheduler:
         return cleaned
 
     def _stream_trace_safe(self, trace: Any) -> list[dict[str, Any]]:
-        """Live SSE trace carries only structural fields; free text (title/detail) is deferred."""
-        out: list[dict[str, Any]] = []
-        if not isinstance(trace, list):
-            return out
-        red = self.vault.redactor if self.vault is not None else None
-        for item in trace:
-            if not isinstance(item, dict):
-                continue
-            safe: dict[str, Any] = {}
-            for key in ("id", "kind", "status"):
-                val = item.get(key)
-                if isinstance(val, str):
-                    if red is not None:
-                        val = red.redact_text(val)
-                    safe[key] = val[:120]
-                elif isinstance(val, (int, float, bool)):
-                    safe[key] = val
-            if isinstance(item.get("duration_ms"), (int, float)):
-                safe["duration_ms"] = item["duration_ms"]
-            out.append(safe)
-        if red is not None:
-            parts: list[str] = []
-            for entry in out:
-                for val in entry.values():
-                    if isinstance(val, str):
-                        parts.append(val)
-            if red.contains_joined_secret(parts):
-                from .vault import fail_closed_redact
-                return fail_closed_redact(out)
-        return out
+        """Live SSE trace: server ids + enum kind/status + numeric duration only."""
+        if self.vault is None:
+            return [dict(s) for s in trace if isinstance(s, dict)] if isinstance(trace, list) else []
+        return _safe_trace_struct(trace)
 
     def _redact_result(self, res: RunResult) -> RunResult:
         if self.vault is None:
@@ -933,8 +987,8 @@ class GroupScheduler:
             nonlocal raw_stream, safe_stream
             now = time.monotonic()
             phase = str(payload.get("phase") or last_phase or "")
-            if self.vault is not None and phase:
-                phase = self.vault.redactor.redact_text(phase)
+            if self.vault is not None:
+                phase = _safe_phase_label(phase)
             if "draft_text" in payload and payload.get("draft_text") is not None:
                 new_draft = str(payload["draft_text"])
                 if stream_red is not None:
@@ -956,12 +1010,8 @@ class GroupScheduler:
                 draft_text = last_draft
             incoming_trace = payload.get("trace")
             if isinstance(incoming_trace, list):
-                if self.vault is not None:
-                    # Live trace: structural fields only (free-text title/detail deferred to final
-                    # persisted trace, where cross-field/entry split checks run before storage).
-                    cur_trace = self._stream_trace_safe(incoming_trace)
-                else:
-                    cur_trace = [dict(s) for s in incoming_trace if isinstance(s, dict)]
+                # Live trace: server-generated structural fields only (no adapter-controlled).
+                cur_trace = self._stream_trace_safe(incoming_trace)
                 cur_trace_sig = tuple((str(s.get("id") or ""), str(s.get("status") or "")) for s in cur_trace)
             else:
                 cur_trace = last_trace

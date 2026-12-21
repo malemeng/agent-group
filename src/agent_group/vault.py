@@ -220,6 +220,10 @@ class SecretRedactor:
         with self._lock:
             return max((len(v) for v in self._secrets), default=0)
 
+    def has_active_secrets(self) -> bool:
+        with self._lock:
+            return bool(self._secrets)
+
     def contains_joined_secret(self, parts: list[str]) -> bool:
         """Detect secrets split across multiple strings/fields (cross-event reconstruction)."""
         joined = "".join(p for p in parts if isinstance(p, str))
