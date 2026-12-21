@@ -616,6 +616,7 @@
   }
 
   let searchSeq = 0;
+  const runsStatus = new Map(); // groupId -> "loading" | "ready" | "error" (task state readiness)
   function resizeComposer() {
     if (globalThis.CSS?.supports?.("field-sizing", "content")) return;
     const input = $("composerInput");
@@ -825,6 +826,7 @@
     state.currentGroupId = groupId;
     ++filesSeq;
     ++runsSeq;
+    runsStatus.set(groupId, "loading");
     state.files = [];
     state.runs = [];
     renderCabinet();
@@ -872,14 +874,19 @@
     if (!state.currentGroupId) return;
     const groupId = state.currentGroupId;
     const seq = ++runsSeq;
+    runsStatus.set(groupId, "loading");
     try {
       const rows = await api(`/api/groups/${groupId}/runs`);
       if (seq !== runsSeq || state.currentGroupId !== groupId) return;
-      state.runs = rows;
+      state.runs = Array.isArray(rows) ? rows : [];
+      runsStatus.set(groupId, "ready");
       renderWork();
       renderRuns();
     } catch (err) {
-      if (seq === runsSeq && state.currentGroupId === groupId) showToast(err.message, "error");
+      if (seq === runsSeq && state.currentGroupId === groupId) {
+        runsStatus.set(groupId, "error");
+        showToast(err.message, "error");
+      }
     }
   }
 
@@ -2617,6 +2624,14 @@
     const id = state.currentGroupId;
     if (!id || pendingGroupId || loadedGroupId !== id) return;
     if (locks.has(id)) return;
+    const runState = runsStatus.get(id);
+    if (runState !== "ready") {
+      // Task list unknown (just switched / GET pending / previous GET failed): never
+      // guess between cancel/continue/pause. Query first and ask for another press.
+      if (runState !== "loading") loadRuns();
+      showToast("任务状态尚未同步完成，请稍后再按 K4");
+      return;
+    }
     const group = state.currentGroup || {};
     const reason = group.pause_reason;
     const activeRuns = (state.runs || []).some(r => r.status === "queued" || r.status === "running");

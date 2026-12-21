@@ -114,6 +114,9 @@ let actions = [], notices = [];
 let pendingGroupId = null, loadedGroupId = "A";
 const locks = new Set();
 const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
+const runsStatus = new Map();
+let loads = 0;
+const loadRuns = () => { loads++; };
 const groupAction = (path, body) => actions.push([path, body]);
 const showToast = (...a) => notices.push(a);
 """ + block + r"""
@@ -122,7 +125,29 @@ function reset() {
   state.currentGroupId = "A";
   state.currentGroup = {pause_reason:"none", paused:false};
   state.runs = [];
+  runsStatus.clear(); runsStatus.set("A", "ready");
+  loads = 0;
 }
+// 0) Readiness gate: unknown/loading/error run state must query/toast, never pause/continue
+//    or cancel based on a stale/cleared list.
+reset(); runsStatus.set("A", "loading"); state.currentGroup.pause_reason = "none";
+handleSmartStopOrRelay();
+assert.deepEqual(actions, [], "loading state must not trigger pause toggle");
+assert.equal(loads, 0, "already loading: do not duplicate GET");
+assert.ok(notices.at(-1)[0].includes("同步"), notices.at(-1)[0]);
+reset(); runsStatus.set("A", "error");
+handleSmartStopOrRelay();
+assert.deepEqual(actions, [], "error state must not pause/continue");
+assert.equal(loads, 1, "error state triggers a fresh query");
+assert.ok(notices.at(-1)[0].includes("同步"), notices.at(-1)[0]);
+reset(); runsStatus.delete("A");
+handleSmartStopOrRelay();
+assert.deepEqual(actions, []);
+assert.equal(loads, 1, "missing state triggers a query");
+reset(); runsStatus.set("A", "loading"); state.currentGroup.pause_reason = "hop_limit";
+handleSmartStopOrRelay();
+assert.deepEqual(actions, [], "unknown state must not continue relay either");
+
 // 1) Active/queued runs -> cancel this round (even when pause_reason is none).
 reset();
 state.runs = [{status:"running"}];
@@ -284,6 +309,7 @@ $("workList").hidden = true;            // right pane defaults to 成员 tab, no
 let callbacks = {};
 const es = {addEventListener:(name, cb) => { callbacks[name] = cb; }};
 const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
+const runsStatus = new Map([["A", "ready"]]);
 let pendingGroupId = null, loadedGroupId = "A";
 const locks = new Set();
 const actions = [], notices = [], loads = [], renders = [];
@@ -319,6 +345,68 @@ loads.length = 0;
 callbacks.run_updated({data: JSON.stringify({id:"r2", group_id:"B", status:"running"})});
 assert.equal(state.runs.length, 1);
 assert.equal(loads.length, 0);
+"""
+    subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
+
+
+def test_k4_waits_for_runs_after_group_switch_and_on_get_failure():
+    src = _app_js()
+    load_block = _section(src, "  async function loadRuns() {", "  // ── Natural conversation")
+    smart_handler = _section(src, "  const handleSmartStopOrRelay = () => {", "  const saveShortcuts = () => {")
+    program = r"""
+const assert = require("node:assert/strict");
+const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
+let pendingGroupId = null, loadedGroupId = "A";
+const locks = new Set();
+let runsSeq = 0;
+const runsStatus = new Map();
+const actions = [], notices = [], renders = [];
+const pendingRequests = [];
+const api = (url) => new Promise((resolve, reject) => pendingRequests.push({url, resolve, reject}));
+const groupAction = (path, body) => actions.push([path, body]);
+const showToast = (...a) => notices.push(a);
+const renderWork = () => renders.push("work");
+const renderRuns = () => renders.push("runs");
+""" + load_block + smart_handler + r"""
+(async () => {
+  // Right after switching group the list is cleared and GET /runs is still pending.
+  state.runs = [];
+  runsStatus.set("A", "loading");
+  handleSmartStopOrRelay();
+  assert.deepEqual(actions, [], "unknown run state must NOT toggle pause");
+
+  // loadRuns keeps status loading until the response lands.
+  const loading = loadRuns();
+  assert.equal(runsStatus.get("A"), "loading");
+  handleSmartStopOrRelay();
+  assert.deepEqual(actions, []);
+  assert.ok(notices.length >= 1 && notices.at(-1)[0].includes("同步"));
+  pendingRequests[0].resolve([{id:"r1", member_id:"agy", status:"running"}]);
+  await loading;
+  assert.equal(runsStatus.get("A"), "ready");
+  assert.equal(state.runs.length, 1);
+  handleSmartStopOrRelay();
+  assert.deepEqual(actions, [["/cancel-active", undefined]], "ready state with running task cancels");
+
+  // GET failure -> status error; K4 only surfaces a toast and retries the query, never pauses.
+  actions.length = 0; notices.length = 0; pendingRequests.length = 0;
+  state.currentGroup = {pause_reason:"none", paused:false};
+  const failing = loadRuns();
+  pendingRequests[0].reject(new Error("offline"));
+  await failing;
+  assert.equal(runsStatus.get("A"), "error");
+  assert.ok(notices.at(-1)[0].includes("offline"));
+  actions.length = 0; notices.length = 0; pendingRequests.length = 0;
+  handleSmartStopOrRelay();
+  assert.deepEqual(actions, [], "error state must never trigger pause/continue");
+  assert.equal(pendingRequests.length, 1, "error state must retry the runs query");
+  assert.ok(notices.at(-1)[0].includes("同步"));
+
+  // While that retry is loading, a second K4 press stays inert (no duplicate request).
+  handleSmartStopOrRelay();
+  assert.equal(pendingRequests.length, 1);
+  assert.deepEqual(actions, []);
+})().catch(e => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
 
