@@ -504,6 +504,61 @@ async def test_stream_emitter_rolling_redaction_and_request_repr(tmp_path):
         assert secret not in draft
     assert any("[REDACTED]" in (d.get("draft_text") or "") for _e, d in bus.events)
 
+    # Cross-event split trace: live SSE trace only carries structural fields, so two events
+    # whose free-text titles split the secret cannot be concatenated back into it.
+    bus.events.clear()
+    split_secret = "sk-split-TRACE-999"
+    red.register(split_secret)
+    try:
+        on_stream2, emit_forced2 = sched._make_stream_emitter("run-split-trace", "g1", "agy")
+        await on_stream2({
+            "phase": "追踪1", "draft_text": "",
+            "trace": [{"id": "step1", "kind": "tool", "title": "sk-split-", "detail": "part1", "status": "running"}],
+        })
+        await on_stream2({
+            "phase": "追踪2", "draft_text": "",
+            "trace": [
+                {"id": "step1", "kind": "tool", "title": "sk-split-", "detail": "part1", "status": "running"},
+                {"id": "step2", "kind": "tool", "title": "TRACE-999", "detail": "part2", "status": "done"},
+            ],
+        })
+        await emit_forced2("完成", draft_text="", done=True)
+        titles: list[str] = []
+        for _event, data in bus.events:
+            for entry in data.get("trace") or []:
+                assert "title" not in entry and "detail" not in entry, entry
+                titles.append(str(entry.get("title") or ""))
+        assert split_secret not in "".join(titles)
+        assert split_secret not in json.dumps([d for _e, d in bus.events], ensure_ascii=False)
+
+        # Final persisted trace: split across entries/fields -> fail-closed all string fields,
+        # even when sibling detail text sits between the split title fragments.
+        from agent_group.adapters.base import RunResult
+        res = RunResult(
+            ok=True, text="ok",
+            trace=[
+                {"id": "t1", "kind": "status", "title": "sk-split-", "detail": "part1", "status": "done"},
+                {"id": "t2", "kind": "status", "title": "TRACE-999", "detail": "part2", "status": "done"},
+            ],
+        )
+        clean = sched._redact_result(res)
+        joined = "".join(
+            v for entry in (clean.trace or []) for v in entry.values() if isinstance(v, str)
+        )
+        assert split_secret not in joined and "[REDACTED]" in joined
+
+        # Also verify direct cross-field split within one trace entry fails closed.
+        res2 = RunResult(
+            ok=True, text="ok",
+            trace=[{"id": "t1", "kind": "status", "title": "sk-split-", "detail": "TRACE-999", "status": "done"}],
+        )
+        clean2 = sched._redact_result(res2)
+        assert split_secret not in "".join(
+            v for entry in (clean2.trace or []) for v in entry.values() if isinstance(v, str)
+        )
+    finally:
+        red.unregister(split_secret)
+
     token = "vrt_" + "A" * 40
     req = RunRequest(
         run_id="r1", group_id="g1", member_id="agy", prompt="hi", cwd=tmp_path,

@@ -811,6 +811,85 @@ class GroupScheduler:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    def _sanitize_trace(self, trace: Any) -> Any:
+        """Redact trace fields and fail closed if a secret was split across fields/entries."""
+        if not trace or self.vault is None:
+            return trace
+        red = self.vault.redactor
+        cleaned = red.redact_obj(trace)
+        free_parts: list[str] = []
+        by_key: dict[str, list[str]] = {}
+        entry_parts: list[list[str]] = []
+        all_parts: list[str] = []
+        if isinstance(cleaned, list):
+            for entry in cleaned:
+                if isinstance(entry, dict):
+                    current: list[str] = []
+                    for key in ("title", "detail"):
+                        val = entry.get(key)
+                        if isinstance(val, str):
+                            free_parts.append(val)
+                            current.append(val)
+                    if current:
+                        entry_parts.append(current)
+                    for key, val in entry.items():
+                        if isinstance(val, str):
+                            by_key.setdefault(str(key), []).append(val)
+
+        def collect(obj: Any) -> None:
+            if isinstance(obj, str):
+                all_parts.append(obj)
+            elif isinstance(obj, dict):
+                for val in obj.values():
+                    collect(val)
+            elif isinstance(obj, (list, tuple)):
+                for val in obj:
+                    collect(val)
+
+        collect(cleaned)
+        suspicious = (
+            red.contains_joined_secret(free_parts)
+            or red.contains_joined_secret(all_parts)
+            or any(red.contains_joined_secret(parts) for parts in by_key.values())
+            or any(red.contains_joined_secret(parts) for parts in entry_parts)
+        )
+        if suspicious:
+            from .vault import fail_closed_redact
+            return fail_closed_redact(cleaned)
+        return cleaned
+
+    def _stream_trace_safe(self, trace: Any) -> list[dict[str, Any]]:
+        """Live SSE trace carries only structural fields; free text (title/detail) is deferred."""
+        out: list[dict[str, Any]] = []
+        if not isinstance(trace, list):
+            return out
+        red = self.vault.redactor if self.vault is not None else None
+        for item in trace:
+            if not isinstance(item, dict):
+                continue
+            safe: dict[str, Any] = {}
+            for key in ("id", "kind", "status"):
+                val = item.get(key)
+                if isinstance(val, str):
+                    if red is not None:
+                        val = red.redact_text(val)
+                    safe[key] = val[:120]
+                elif isinstance(val, (int, float, bool)):
+                    safe[key] = val
+            if isinstance(item.get("duration_ms"), (int, float)):
+                safe["duration_ms"] = item["duration_ms"]
+            out.append(safe)
+        if red is not None:
+            parts: list[str] = []
+            for entry in out:
+                for val in entry.values():
+                    if isinstance(val, str):
+                        parts.append(val)
+            if red.contains_joined_secret(parts):
+                from .vault import fail_closed_redact
+                return fail_closed_redact(out)
+        return out
+
     def _redact_result(self, res: RunResult) -> RunResult:
         if self.vault is None:
             return res
@@ -822,9 +901,15 @@ class GroupScheduler:
             if res.error_summary is not None:
                 res.error_summary = red.redact_text(res.error_summary)
             if res.trace:
-                res.trace = red.redact_obj(res.trace)
+                res.trace = self._sanitize_trace(res.trace)
         except Exception:
-            pass
+            from .vault import fail_closed_redact
+            res.text = fail_closed_redact(res.text)
+            res.stdout_text = fail_closed_redact(res.stdout_text)
+            res.stderr_text = fail_closed_redact(res.stderr_text)
+            if res.error_summary is not None:
+                res.error_summary = fail_closed_redact(res.error_summary)
+            res.trace = fail_closed_redact(res.trace)
         return res
 
     def _make_stream_emitter(self, run_id: str, group_id: str, member_id: str):
@@ -848,6 +933,8 @@ class GroupScheduler:
             nonlocal raw_stream, safe_stream
             now = time.monotonic()
             phase = str(payload.get("phase") or last_phase or "")
+            if self.vault is not None and phase:
+                phase = self.vault.redactor.redact_text(phase)
             if "draft_text" in payload and payload.get("draft_text") is not None:
                 new_draft = str(payload["draft_text"])
                 if stream_red is not None:
@@ -869,9 +956,12 @@ class GroupScheduler:
                 draft_text = last_draft
             incoming_trace = payload.get("trace")
             if isinstance(incoming_trace, list):
-                cur_trace = [dict(s) for s in incoming_trace if isinstance(s, dict)]
                 if self.vault is not None:
-                    cur_trace = self.vault.redactor.redact_obj(cur_trace)
+                    # Live trace: structural fields only (free-text title/detail deferred to final
+                    # persisted trace, where cross-field/entry split checks run before storage).
+                    cur_trace = self._stream_trace_safe(incoming_trace)
+                else:
+                    cur_trace = [dict(s) for s in incoming_trace if isinstance(s, dict)]
                 cur_trace_sig = tuple((str(s.get("id") or ""), str(s.get("status") or "")) for s in cur_trace)
             else:
                 cur_trace = last_trace
