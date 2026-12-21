@@ -2645,6 +2645,7 @@
   };
   const handleSmartStopOrRelay = async () => {
     const id = state.currentGroupId;
+    const switchSeq = groupSelectSeq;
     if (!id || pendingGroupId || loadedGroupId !== id) return;
     if (locks.has(id)) return;
     let group = state.currentGroup || {};
@@ -2652,10 +2653,14 @@
     let activeRuns = (state.runs || []).some(r => r.status === "queued" || r.status === "running");
     if (!(activeRuns && reason != null && reason !== "")) {
       // Unknown run list after a switch (or after a failed refresh): await/reuse the query
-      // instead of guessing. A group change during the wait abandons the old K4 press.
+      // instead of guessing. Any group switch while waiting (including A→B→A, where only the
+      // group id matches again) abandons this stale K4 press.
       if (runsStatus.get(id) !== "ready") {
         const ok = await loadRuns();
-        if (state.currentGroupId !== id || pendingGroupId || loadedGroupId !== id || locks.has(id)) return;
+        if (
+          state.currentGroupId !== id || groupSelectSeq !== switchSeq ||
+          pendingGroupId || loadedGroupId !== id || locks.has(id)
+        ) return;
         if (!ok || runsStatus.get(id) !== "ready") return; // loadRuns already toasted the failure
       }
       group = state.currentGroup || {};

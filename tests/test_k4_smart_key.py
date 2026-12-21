@@ -112,6 +112,7 @@ def test_k4_smart_dispatch_priority_and_guards():
 const assert = require("node:assert/strict");
 let actions = [], notices = [];
 let pendingGroupId = null, loadedGroupId = "A";
+let groupSelectSeq = 0;
 const locks = new Set();
 const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
 const runsStatus = new Map();
@@ -207,6 +208,7 @@ const $ = id => nodes[id] ??= {hidden: id !== "modalBackdrop" ? false : true, di
 $("modalBackdrop").hidden = true;
 $("inGroupSearchStrip").hidden = true;
 let pendingGroupId = null, loadedGroupId = "A";
+let groupSelectSeq = 0;
 const state = {currentGroupId:"A", currentGroup:{}};
 const locks = new Set();
 const pickerState = {open:false};
@@ -299,6 +301,7 @@ const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:fal
 const runsStatus = new Map([["A", "ready"]]);
 const runEventGen = new Map();
 let pendingGroupId = null, loadedGroupId = "A";
+let groupSelectSeq = 0;
 const locks = new Set();
 const actions = [], notices = [], loads = [], renders = [];
 const groupAction = (path, body) => actions.push([path, body]);
@@ -347,6 +350,7 @@ def test_k4_waits_for_runs_after_group_switch_and_on_get_failure():
 const assert = require("node:assert/strict");
 const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
 let pendingGroupId = null, loadedGroupId = "A";
+let groupSelectSeq = 0;
 const locks = new Set();
 let runsSeq = 0;
 const runsStatus = new Map();
@@ -456,6 +460,7 @@ let callbacks = {};
 const es = {addEventListener:(name, cb) => { callbacks[name] = cb; }};
 const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
 let pendingGroupId = null, loadedGroupId = "A";
+let groupSelectSeq = 0;
 const locks = new Set();
 let runsSeq = 0;
 const runsStatus = new Map();
@@ -512,12 +517,92 @@ registerHandlers();
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
 
 
+def test_k4_a_b_a_switch_discards_pending_press():
+    src = _app_js()
+    load_block = _section(src, "  function loadRuns() {", "  // ── Natural conversation")
+    smart_handler = _section(src, "  const handleSmartStopOrRelay = async () => {", "  const saveShortcuts = () => {")
+    program = r"""
+const assert = require("node:assert/strict");
+const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
+let pendingGroupId = null, loadedGroupId = "A";
+let groupSelectSeq = 0;
+const locks = new Set();
+let runsSeq = 0;
+const runsStatus = new Map();
+const runEventGen = new Map();
+let runsInFlight = null;
+const actions = [], notices = [], renders = [];
+const pendingRequests = [];
+const api = (url) => new Promise((resolve, reject) => pendingRequests.push({url, resolve, reject}));
+const groupAction = (path, body) => actions.push([path, body]);
+const showToast = (...a) => notices.push(a);
+const renderWork = () => renders.push("work");
+const renderRuns = () => renders.push("runs");
+""" + load_block + smart_handler + r"""
+function switchCommit(groupId) {
+  // Mirrors selectGroup commit for a hot switch: new switch generation + invalidated runs load.
+  groupSelectSeq++;
+  pendingGroupId = null;
+  runsSeq++;
+  runsInFlight = null;
+  state.currentGroupId = groupId;
+  loadedGroupId = groupId;
+  state.currentGroup = {pause_reason:"none", paused:false};
+  state.runs = [];
+  runsStatus.set(groupId, "loading");
+  return loadRuns();
+}
+(async () => {
+  for (const scenario of ["idle", "new-running"]) {
+    actions.length = 0; notices.length = 0; pendingRequests.length = 0;
+    runsSeq = 0; runsInFlight = null;
+    runsStatus.clear(); runEventGen.clear();
+    groupSelectSeq = 100;
+    state.currentGroupId = "A"; loadedGroupId = "A";
+    state.currentGroup = {pause_reason:"none", paused:false};
+    state.runs = [];
+    // First visit to A: runs unknown, GET pending, user presses K4.
+    runsStatus.set("A", "loading");
+    const oldA = loadRuns();                     // request[0]
+    const stalePress = handleSmartStopOrRelay(); // awaits old A's GET
+    assert.equal(pendingRequests.length, 1);
+    // Switch A -> B, then B -> A while the press is still waiting.
+    switchCommit("B");                           // request[1] (stays pending, discarded)
+    const pA2 = switchCommit("A");               // request[2]
+    // Old A request responds (payload irrelevant); must not silently transfer to new A.
+    pendingRequests[0].resolve([]);
+    // Resolve the NEW A snapshot: idle or with a fresh task.
+    pendingRequests[2].resolve(
+      scenario === "idle" ? [] : [{id:"rNew", member_id:"agy", status:"running"}]
+    );
+    await Promise.all([oldA, pA2]);
+    await stalePress;
+    assert.deepEqual(actions, [], scenario + ": old A press must not act after A→B→A");
+    if (scenario === "new-running") {
+      assert.equal(state.runs.length, 1);
+      assert.equal(state.runs[0].id, "rNew");
+      assert.equal(runsStatus.get("A"), "ready");
+      // A fresh press on the new A still works and cancels the new task.
+      await handleSmartStopOrRelay();
+      assert.deepEqual(actions, [["/cancel-active", undefined]], "fresh press on new A cancels its task");
+    } else {
+      assert.equal(runsStatus.get("A"), "ready");
+      assert.deepEqual(state.runs, []);
+    }
+  }
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+    subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
+
+
 def test_k4_static_contract():
     root = Path(__file__).parents[1] / "web"
     src = (root / "app.js").read_text("utf8")
     assert "smartStopOrRelay" in src and "智能打断 / 接力（K4）" in src
     assert "handleSmartStopOrRelay" in src
     assert "const handleSmartStopOrRelay = async () => {" in src
+    assert "const switchSeq = groupSelectSeq;" in src
+    assert "state.currentGroupId !== id || groupSelectSeq !== switchSeq" in src
     assert 'groupAction("/cancel-active")' in src
     assert '"/continue-relay?add_hops=6"' in src
     assert "切群弹窗（可选，默认未绑定）" in src
