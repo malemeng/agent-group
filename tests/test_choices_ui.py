@@ -448,6 +448,36 @@ choiceFocus = null;
   assert.equal(posts.length, 1);
   assert.equal(posts[0].body.reply_to_id, 13);
   assert.equal(posts[0].body.content, "就按这个来");
+
+  // 9) Completed goal keeps active_goal: clicking an option and custom input both work.
+  state.currentGroup = {goal_status:"done", pause_reason:"none", active_goal:"已完成但保留的目标"};
+  state.messages = [{id:16, sender_type:"agent", deleted:false, metadata:{choices:[
+    {label:"继续", reply:"继续做"}, {label:"归档", reply:"归档吧"}]}}];
+  choiceSelected.clear(); choiceSkipped.clear(); choiceFocus = null; posts.length = 0;
+  assert.ok(!renderChoiceCard(state.messages[0]).includes("disabled"));
+  const doneButtons = [makeBtn("继续"), makeBtn("归档"), makeBtn("✏️ 自定义输入…")];
+  const doneCls = new Set();
+  domCard = {dataset:{choiceCard:"16"}, classList:{add:c=>doneCls.add(c), remove:c=>doneCls.delete(c)},
+    querySelectorAll:()=>doneButtons};
+  await selectChoice(16, 1);
+  await new Promise(r => setImmediate(r));
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.reply_to_id, 16);
+  assert.equal(posts[0].body.content, "归档吧");
+  assert.ok(doneButtons.every(b => b.disabled === true));
+
+  // New card after completed goal: custom-input click exits takeover and focuses composer.
+  state.messages = [{id:17, sender_type:"agent", deleted:false, metadata:{choices:[
+    {label:"方案A", reply:"A"}, {label:"方案B", reply:"B"}]}}];
+  choiceSelected.clear(); choiceSkipped.clear(); choiceFocus = null; posts.length = 0;
+  const beforeDoneFocus = focusCalls.length;
+  chooseCustomInput(17);
+  assert.ok(choiceSkipped.has(17));
+  assert.equal(focusCalls.length, beforeDoneFocus + 1);
+  assert.equal(choiceTakeoverContext(), null, "custom input after done-goal card must not misfire");
+  activateChoiceFocus();
+  await new Promise(r => setImmediate(r));
+  assert.equal(posts.length, 0);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)

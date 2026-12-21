@@ -113,6 +113,8 @@ def create_app(
         # AGENT_GROUP_VAULT_ADMIN_TOKEN the generated process-only token is unknown to the
         # UI, so management stays effectively locked until the owner configures the env var.
         vault_admin_token = secrets.token_urlsafe(24)
+    # Treat the management token itself as a secret for logs/SSE/trace/message redaction.
+    vault_service.redactor.register(vault_admin_token)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):

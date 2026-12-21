@@ -201,6 +201,9 @@ def test_vault_admin_auth_crud_no_plaintext_ssh_and_export_exclusion(tmp_path):
         assert client.get("/api/vault/items", headers={"Authorization": f"Bearer {run_token}"}).status_code == 403
         assert client.get("/api/vault/audit", headers={"X-Agent-Group-Run-Token": run_token}).status_code == 403
         assert client.post("/api/vault/items", json={}, headers={"X-Agent-Group-Run-Token": run_token}).status_code == 403
+        # Management token itself is registered in the redactor (never echoed into logs/SSE/messages).
+        red = app.state.vault.redactor.redact_text(f"prefix {ADMIN_TOKEN} suffix")
+        assert ADMIN_TOKEN not in red and "[REDACTED]" in red
 
         secret = "sk-api-SECRET-abcdef123456"
         r = client.post("/api/vault/items", headers=_admin_headers(), json={
