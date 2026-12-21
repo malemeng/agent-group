@@ -38,6 +38,7 @@ from .models import (
     MessageCreate,
     MessageUpdate,
     OwnerProfileUpdate,
+    SettingsUpdate,
 )
 from .router import parse_mentions
 from .scheduler import GroupScheduler
@@ -208,6 +209,25 @@ def create_app(
         updated = store.update_owner_profile(patch)
         await bus.publish("owner_updated", updated.model_dump())
         return updated.model_dump()
+
+    # ── Global runtime settings ──────────────────────────────────────────────
+
+    def _settings_payload() -> dict[str, Any]:
+        return {
+            "global_concurrency": scheduler.get_global_concurrency(),
+            "active_slots": scheduler.get_active_slots(),
+            "min": 1,
+            "max": 32,
+        }
+
+    @app.get("/api/settings")
+    async def get_settings():
+        return _settings_payload()
+
+    @app.patch("/api/settings")
+    async def update_settings(patch: SettingsUpdate):
+        await scheduler.set_global_concurrency(patch.global_concurrency)
+        return _settings_payload()
 
     @app.post("/api/owner/avatar")
     async def upload_owner_avatar(file: UploadFile = File(...)):

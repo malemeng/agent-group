@@ -28,6 +28,26 @@ DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
 DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "group.db"
 DEFAULT_FILES_DIR = DEFAULT_DATA_DIR / "files"
 DEFAULT_THUMBS_DIR = DEFAULT_DATA_DIR / "thumbs"
+
+DEFAULT_GLOBAL_CONCURRENCY = 6
+MIN_GLOBAL_CONCURRENCY = 1
+MAX_GLOBAL_CONCURRENCY = 32
+
+
+def clamp_global_concurrency(value: object, default: int = DEFAULT_GLOBAL_CONCURRENCY) -> int:
+    """Clamp a global concurrency value into the supported 1..32 range."""
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        number = default
+    return max(MIN_GLOBAL_CONCURRENCY, min(MAX_GLOBAL_CONCURRENCY, number))
+
+
+def env_global_concurrency() -> int:
+    raw = os.environ.get("AGENT_GROUP_GLOBAL_CONCURRENCY")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_GLOBAL_CONCURRENCY
+    return clamp_global_concurrency(raw)
 DEFAULT_CONFIG_PATH = _resolve_resource_path("config/members.default.yaml")
 DEFAULT_WEB_DIR = _resolve_resource_path("web")
 
@@ -39,7 +59,7 @@ class AppSettings:
     data_dir: Path = field(default_factory=lambda: DEFAULT_DATA_DIR)
     config_path: Path = field(default_factory=lambda: DEFAULT_CONFIG_PATH)
     web_dir: Path = field(default_factory=lambda: DEFAULT_WEB_DIR)
-    global_concurrency: int = 3
+    global_concurrency: int = field(default_factory=env_global_concurrency)
     default_timeout_sec: int = 28800  # 8h: long-running tasks are the norm
     auto_summary_enabled: bool = True
     auto_compact_enabled: bool = True

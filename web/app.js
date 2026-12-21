@@ -2490,7 +2490,7 @@
     if (name === "contacts") loadAllMembers();
     if (name === "files") loadFiles();
     if (name === "runs") loadRuns();
-    if (name === "settings") { renderShortcutsPane(); loadAdaptersPane(); }
+    if (name === "settings") { renderShortcutsPane(); loadAdaptersPane(); loadGlobalSettingsPane(); }
   }
 
   function renderContacts() {
@@ -2695,6 +2695,48 @@
       finally { b.disabled = false; }
     });
     $("runsTableWrap").querySelectorAll("[data-retry-run]").forEach((b) => b.onclick = () => triggerRetry(b.dataset.retryRun));
+  }
+
+  async function loadGlobalSettingsPane() {
+    const pane = $("globalSettingsPane");
+    if (!pane) return;
+    pane.innerHTML = `<div class="adapter-card"><strong>全局设置</strong><div style="color:var(--text-muted);font-size:12px;margin-top:6px">正在读取…</div></div>`;
+    let s;
+    try {
+      s = await api("/api/settings");
+    } catch (err) {
+      pane.innerHTML = `<div class="adapter-card"><strong>全局设置</strong><div style="color:var(--danger);font-size:12px;margin-top:6px">读取失败：${esc(err.message)}</div></div>`;
+      return;
+    }
+    const current = Number(s?.global_concurrency) || 6;
+    pane.innerHTML = `<div class="adapter-card">
+        <strong>全局并发上限（所有群共享槽位）</strong>
+        <div style="font-size:12px;color:var(--text-sub);margin:6px 0">当前生效：<strong>${esc(current)}</strong> · 运行中：${esc(Number(s?.active_slots) || 0)} 个。允许 1–32；调大立即唤醒排队任务，调小不打断在途任务。</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <input type="number" id="globalConcurrencyInput" min="1" max="32" step="1" value="${esc(current)}" />
+          <button class="mini-btn" id="saveGlobalConcurrencyBtn" type="button">保存</button>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-top:6px">提示：调高并发后请留意上游 API 429 限流与跨群同员工改同一份工作区文件的写冲突。</div>
+      </div>`;
+    const btn = $("saveGlobalConcurrencyBtn");
+    if (!btn) return;
+    btn.onclick = async () => {
+      const raw = $("globalConcurrencyInput").value.trim();
+      const val = Number(raw);
+      if (!Number.isInteger(val) || val < 1 || val > 32) {
+        showToast("全局并发上限需为 1–32 的整数", "error");
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const updated = await api("/api/settings", { method: "PATCH", body: JSON.stringify({ global_concurrency: val }) });
+        showToast(`已更新全局并发上限为 ${updated.global_concurrency}`, "success");
+        await loadGlobalSettingsPane();
+      } catch (err) {
+        showToast("保存失败：" + err.message, "error");
+        btn.disabled = false;
+      }
+    };
   }
 
   async function loadAdaptersPane() {

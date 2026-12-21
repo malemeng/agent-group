@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -20,7 +21,7 @@ from .adapters.dsh import DshAdapter
 from .adapters.openai_compat import OpenAICompatAdapter
 from .adapters.qoder_cli import QoderCliAdapter
 from .bus import EventBus
-from .config import AppSettings
+from .config import AppSettings, DEFAULT_GLOBAL_CONCURRENCY, clamp_global_concurrency
 from .models import AdapterHealth, Group, MemberView, Message, RunRecord, WorkerSession
 from .prompt_builder import (
     build_member_prompt,
@@ -100,7 +101,16 @@ class GroupScheduler:
             "qoder_cli": QoderCliAdapter(),
             "openai_compat": OpenAICompatAdapter(),
         }
-        self._global_sem = asyncio.Semaphore(max(1, settings.global_concurrency))
+        # Dynamic global concurrency gate: DB runtime setting > env/config > default 6.
+        stored_concurrency = None
+        try:
+            stored_concurrency = store.get_setting("global_concurrency")
+        except Exception:
+            logger.exception("Failed to load persisted global concurrency")
+        initial_slots = stored_concurrency if stored_concurrency is not None else settings.global_concurrency
+        self._max_slots = clamp_global_concurrency(initial_slots)
+        self._active_slots = 0
+        self._slot_cond = asyncio.Condition()
         self._member_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_runs: dict[str, ActiveRunHandle] = {}
         self._member_runs: dict[tuple[str, str], dict[str, str]] = {}
@@ -193,12 +203,70 @@ class GroupScheduler:
             self._member_locks[key] = asyncio.Lock()
         return self._member_locks[key]
 
+    # ── Dynamic global concurrency gate ──────────────────────────────────────
+    def get_global_concurrency(self) -> int:
+        return self._max_slots
+
+    def get_active_slots(self) -> int:
+        return self._active_slots
+
+    async def set_global_concurrency(self, value: Any, *, persist: bool = True) -> int:
+        """Hot-update the global slot limit without replacing the gate object.
+
+        Raising the limit wakes queued runs immediately; lowering it never interrupts
+        in-flight runs and simply prevents new acquisitions until usage drops below it.
+        """
+        self._max_slots = clamp_global_concurrency(value, default=self._max_slots)
+        if persist:
+            self.store.set_setting("global_concurrency", self._max_slots)
+        await self._notify_slot_waiters()
+        return self._max_slots
+
+    async def _notify_slot_waiters(self) -> None:
+        async with self._slot_cond:
+            self._slot_cond.notify_all()
+
+    def _wake_slot_waiters(self) -> None:
+        """Sync-context best-effort wake-up (e.g. cleanup/cancel helpers)."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._spawn(self._notify_slot_waiters())
+
+    async def _acquire_slot(self, cancel_event: asyncio.Event | None = None) -> bool:
+        """Wait for a global slot; cancels promptly when cancel_event is set."""
+        async with self._slot_cond:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                if self._active_slots < self._max_slots:
+                    self._active_slots += 1
+                    return True
+                await self._slot_cond.wait()
+
+    async def _release_slot(self) -> None:
+        async with self._slot_cond:
+            if self._active_slots > 0:
+                self._active_slots -= 1
+            self._slot_cond.notify_all()
+
+    @asynccontextmanager
+    async def _slot_gate(self, cancel_event: asyncio.Event | None = None):
+        acquired = await self._acquire_slot(cancel_event)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                await self._release_slot()
+
     def cleanup_group(self, group_id: str) -> None:
         """Cancel active runs and evict per-group lock/status caches when a group is deleted."""
         self._summary_cooldown.pop(group_id, None)
         for handle in list(self._active_runs.values()):
             if handle.group_id == group_id:
                 handle.cancel_event.set()
+        self._wake_slot_waiters()
         for key in [k for k in self._member_locks if k[0] == group_id]:
             self._member_locks.pop(key, None)
         for key in [k for k in self._member_status if k[0] == group_id]:
@@ -809,6 +877,7 @@ class GroupScheduler:
         if not handle:
             return False
         handle.cancel_event.set()
+        await self._notify_slot_waiters()
         return True
 
     async def cancel_active_runs(self, group_id: str) -> list[str]:
@@ -822,6 +891,7 @@ class GroupScheduler:
             if handle.group_id == group_id:
                 handle.cancel_event.set()
                 requested.append(run_id)
+        await self._notify_slot_waiters()
         return requested
 
     # ── Auto-batching ("natural conversation") ───────────────────────────────
@@ -907,6 +977,8 @@ class GroupScheduler:
             handle.cancel_event.set()
             if handle.member_id not in carried:
                 carried.append(handle.member_id)
+        if carried:
+            self._wake_slot_waiters()
         return carried
 
     def _auto_group_lock(self, group_id: str) -> asyncio.Lock:
@@ -1159,7 +1231,10 @@ class GroupScheduler:
                     await self._finish_cancelled(run)
                     return
 
-                async with self._global_sem:
+                async with self._slot_gate(handle.cancel_event) as acquired:
+                    if not acquired:
+                        await self._finish_cancelled(run)
+                        return
                     if handle.cancel_event.is_set():
                         await self._finish_cancelled(run)
                         return
@@ -2603,7 +2678,10 @@ class GroupScheduler:
                     await self._finish_cancelled(run)
                     raise RuntimeError("总结任务已取消")
 
-                async with self._global_sem:
+                async with self._slot_gate(handle.cancel_event) as acquired:
+                    if not acquired:
+                        await self._finish_cancelled(run)
+                        raise RuntimeError("总结任务已取消")
                     if handle.cancel_event.is_set():
                         await self._finish_cancelled(run)
                         raise RuntimeError("总结任务已取消")

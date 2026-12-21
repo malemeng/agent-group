@@ -273,6 +273,10 @@ class MessageUpdate(BaseModel):
     content: str = Field(..., min_length=1)
 
 
+class SettingsUpdate(BaseModel):
+    global_concurrency: int = Field(..., ge=1, le=32)
+
+
 class RunRecord(BaseModel):
     id: str
     group_id: str

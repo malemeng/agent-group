@@ -430,6 +430,29 @@ class GroupStore:
                 self._conn.rollback()
                 raise
 
+    # ── Runtime settings (kv_settings) ───────────────────────────────────────
+
+    def get_setting(self, key: str) -> Any | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM kv_settings WHERE key = ?",
+                (f"setting:{key}",),
+            ).fetchone()
+        if not row:
+            return None
+        return _json_loads(row["value"], None)
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_settings (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (f"setting:{key}", _json_dumps(value)),
+            )
+
     # ── Owner Profile (kv_settings) ──────────────────────────────────────────
 
     def get_owner_profile(self) -> OwnerProfile:
