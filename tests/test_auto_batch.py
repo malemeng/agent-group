@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
 from agent_group.adapters.base import HarnessAdapter, RunRequest, RunResult
 from agent_group.api import create_app
 from agent_group.config import AppSettings
-from agent_group.models import AdapterHealth
-from agent_group.scheduler import GroupScheduler
+from agent_group.models import AdapterHealth, GroupUpdate
+from agent_group.scheduler import ActiveRunHandle, GroupScheduler
 
 
 class FakeAdapter(HarnessAdapter):
@@ -338,3 +339,168 @@ def test_reschedule_while_flushing_never_cancels_the_inflight_batch(tmp_path):
         await sched.shutdown_auto_flush()
 
     asyncio.run(scenario())
+
+
+def test_steady_message_trickle_still_honours_max_wait_cap(tmp_path):
+    async def ok(req: RunRequest) -> RunResult:
+        return RunResult(ok=True, text="收到", duration_ms=2)
+
+    # debounce 200ms / cap 600ms: 8 messages spaced 180ms apart (total ~1.26s) would otherwise
+    # keep pushing the quiet window forever (each reschedule must be clamped to the cap).
+    app = _app(_settings(tmp_path, auto_debounce_ms=200, auto_max_wait_ms=600), {"_default": ok})
+    with TestClient(app) as client:
+        store = app.state.store
+        gid = client.post("/api/groups", json={"name": "封顶连发"}).json()["id"]
+        t0 = time.time()
+        first_run_at = None
+        for i in range(8):
+            r = client.post(
+                f"/api/groups/{gid}/messages",
+                json={"content": f"@agy 第{i + 1}句", "auto_dispatch": True},
+            )
+            assert r.status_code == 200
+            if first_run_at is None and store.list_runs(gid):
+                first_run_at = time.time() - t0
+            time.sleep(0.18)
+            if first_run_at is None and store.list_runs(gid):
+                first_run_at = time.time() - t0
+        assert first_run_at is not None, "cap must flush the batch while the trickle is still ongoing"
+        # Unclamped debounce would first flush only at ~1.26s + 0.2s; the cap flushes near 0.6s.
+        assert first_run_at <= 1.0, f"flush postponed past the 0.6s cap: {first_run_at:.2f}s"
+        # The trailing messages (sent after that first flush) still get their own batch.
+        assert _wait_until(
+            lambda: client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0,
+            timeout=2.5,
+        )
+        assert len(store.list_runs(gid)) >= 2
+        assert _wait_until(
+            lambda: any(m.sender_id == "agy" for m in store.list_messages(gid)),
+            timeout=2.0,
+        )
+
+
+def test_goal_resume_flushes_pending_auto_once_without_duplicate_admin_nudge(tmp_path):
+    async def ok(req: RunRequest) -> RunResult:
+        return RunResult(ok=True, text="收到", duration_ms=2)
+
+    app = _app(_settings(tmp_path, auto_debounce_ms=100, auto_max_wait_ms=400), {"_default": ok})
+    with TestClient(app) as client:
+        store = app.state.store
+
+        # Case A: pending auto message + admin target already in the batch -> one run only.
+        gid = client.post("/api/groups", json={"name": "目标恢复续派"}).json()["id"]
+        store.set_group_goal(gid, "测试目标")
+        store.update_group(gid, GroupUpdate(admin_member_id="agy"))
+        store.update_goal_state(gid, goal_status="paused", paused=True)
+        msg = client.post(
+            f"/api/groups/{gid}/messages",
+            json={"content": "@agy 暂停里补的一句", "auto_dispatch": True},
+        ).json()["message"]
+        time.sleep(0.55)  # > max wait: timer sees goal_paused, keeps the batch pending
+        assert store.list_runs(gid) == []
+        assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["auto_count"] == 1
+
+        resumed = client.post(f"/api/groups/{gid}/goal/control", json={"action": "resume"})
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["paused"] is False
+        assert _wait_until(
+            lambda: any(r.trigger_msg_id == msg["id"] for r in store.list_runs(gid)),
+            timeout=2.5,
+        )
+        time.sleep(0.35)  # no delayed second flush / duplicate admin nudge
+        for_trigger = [r for r in store.list_runs(gid) if r.trigger_msg_id == msg["id"]]
+        assert len(for_trigger) == 1, f"duplicate dispatch on resume: {[r.member_id for r in for_trigger]}"
+        assert for_trigger[0].member_id == "agy"
+        assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0
+
+        # Case B: no pending batch -> resume still fires the admin nudge as before.
+        gid2 = client.post("/api/groups", json={"name": "目标恢复无pending"}).json()["id"]
+        store.set_group_goal(gid2, "测试目标2")
+        store.update_group(gid2, GroupUpdate(admin_member_id="agy"))
+        store.update_goal_state(gid2, goal_status="paused", paused=True)
+        ctx = store.append_message(
+            group_id=gid2, sender_id="user", sender_type="human", msg_type="chat",
+            content="之前的进展", mentions=[], chain_id="goal-ctx", hop=0,
+        )
+        resumed2 = client.post(f"/api/groups/{gid2}/goal/control", json={"action": "resume"})
+        assert resumed2.status_code == 200, resumed2.text
+        assert _wait_until(
+            lambda: any(r.trigger_msg_id == ctx.id and r.member_id == "agy" for r in store.list_runs(gid2)),
+            timeout=2.5,
+        )
+
+
+def test_cancel_queued_before_never_resurrects_a_cancelled_handle(tmp_path):
+    # Deterministic unit check for the narrow window where a queued run has cancel_event
+    # set but its status has not flipped to cancelled yet.
+    class _Store:
+        def get_run(self, run_id):
+            return SimpleNamespace(status="queued", trigger_msg_id=1)
+
+        def get_message(self, message_id):
+            return SimpleNamespace(sender_type="human")
+
+    settings = AppSettings(data_dir=tmp_path / "u-data", web_dir=tmp_path / "u-web")
+    sched = GroupScheduler(settings, store=_Store(), bus=object(), adapters={"stub": object()})
+    handle = ActiveRunHandle(run_id="r1", group_id="g", member_id="agy")
+    handle.cancel_event.set()
+    sched._active_runs["r1"] = handle
+    assert sched.cancel_queued_before("g", 2) == [], "already-cancelled handle must not be carried"
+    # Positive control: a live queued run IS swallowed and its member carried forward.
+    handle.cancel_event.clear()
+    assert sched.cancel_queued_before("g", 2) == ["agy"]
+    asyncio.run(sched.shutdown_auto_flush())
+
+
+def test_cancelled_queued_run_is_not_revived_by_next_mention_mode_batch(tmp_path):
+    async def handler(req: RunRequest) -> RunResult:
+        if req.member_id == "agy":
+            if req.cancel_event is not None:
+                try:
+                    await asyncio.wait_for(req.cancel_event.wait(), timeout=1.2)
+                except asyncio.TimeoutError:
+                    pass
+                return RunResult(ok=False, cancelled=True, error_summary="已取消", duration_ms=1)
+        return RunResult(ok=True, text="收到", duration_ms=2)
+
+    app = _app(_settings(tmp_path, auto_debounce_ms=80, auto_max_wait_ms=320), {"_default": handler})
+    with TestClient(app) as client:
+        store = app.state.store
+        gid = client.post("/api/groups", json={"name": "取消不复活"}).json()["id"]
+        client.patch(f"/api/groups/{gid}", json={"trigger_mode": "mention"})
+
+        m1 = client.post(
+            f"/api/groups/{gid}/messages",
+            json={"content": "@agy 长任务", "auto_dispatch": True},
+        ).json()["message"]
+        assert _wait_until(
+            lambda: any(r.trigger_msg_id == m1["id"] and r.status == "running" for r in store.list_runs(gid)),
+            timeout=2.0,
+        )
+        m2 = client.post(
+            f"/api/groups/{gid}/messages",
+            json={"content": "@agy 排队任务", "auto_dispatch": True},
+        ).json()["message"]
+        assert _wait_until(
+            lambda: any(r.trigger_msg_id == m2["id"] and r.member_id == "agy" for r in store.list_runs(gid)),
+            timeout=2.0,
+        )
+        queued = next(r for r in store.list_runs(gid) if r.trigger_msg_id == m2["id"] and r.member_id == "agy")
+        assert queued.status == "queued"
+
+        # User cancels everything (running + queued), then immediately adds a message with no @.
+        cancelled = client.post(f"/api/groups/{gid}/cancel-active").json()
+        assert cancelled["count"] >= 2
+        m3 = client.post(
+            f"/api/groups/{gid}/messages",
+            json={"content": "只是补一句没有at", "auto_dispatch": True},
+        ).json()["message"]
+        # Let m3's batch flush and the old queued run settle.
+        assert _wait_until(
+            lambda: client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0,
+            timeout=2.0,
+        )
+        time.sleep(0.25)
+        assert [r for r in store.list_runs(gid) if r.trigger_msg_id == m3["id"]] == [], \
+            "cancelled @agy must not be carried into a mention-mode batch with no @"
+        assert _wait_until(lambda: store.get_run(queued.id).status == "cancelled", timeout=2.5)

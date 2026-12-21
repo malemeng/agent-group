@@ -795,6 +795,7 @@
     clearTimeout(state.memberUpdatedTimer);
     state.memberUpdatedTimer = null;
     hideUnmentionedHint();
+    pendingUnmentioned = null;
     clearTimeout(autoHintTimer);
     setAutoHint(false);
     const prevGroupId = state.currentGroupId;
@@ -884,8 +885,14 @@
 
   // ── Natural conversation: server-side auto batching hint (no buttons, no locks) ──
   let autoHintTimer = null;
-  let lastAutoSendAt = 0;
+  let pendingUnmentioned = null;
+  const autoSentAt = new Map(); // per-group last auto-send timestamp (typing heartbeat window)
   let lastTypingPingAt = 0;
+
+  function autoHintBlocked() {
+    const reason = state.currentGroup?.pause_reason;
+    return reason === "manual" || reason === "goal_paused";
+  }
 
   function setAutoHint(visible) {
     const el = $("autoBatchHint");
@@ -895,6 +902,12 @@
   async function refreshAutoHint(groupId) {
     if (state.currentGroupId !== groupId) return;
     clearTimeout(autoHintTimer);
+    // While manually paused (or goal-paused) the server keeps the batch pending but there is
+    // nothing to wait for: hide the hint and stop polling until the group is resumed.
+    if (autoHintBlocked()) {
+      setAutoHint(false);
+      return;
+    }
     let res;
     try {
       res = await api(`/api/groups/${groupId}/pending-dispatch`);
@@ -903,14 +916,44 @@
       return;
     }
     if (state.currentGroupId !== groupId) return;
+    if (autoHintBlocked()) {
+      setAutoHint(false);
+      return;
+    }
     const pendingAuto = Number(res?.auto_count || 0) > 0;
     setAutoHint(pendingAuto);
-    if (pendingAuto) autoHintTimer = setTimeout(() => refreshAutoHint(groupId), 1200);
+    if (pendingAuto) {
+      autoHintTimer = setTimeout(() => refreshAutoHint(groupId), 1200);
+      return;
+    }
+    // Batch window closed: only now decide whether a mention-mode message woke nobody.
+    if (pendingUnmentioned && pendingUnmentioned.groupId === groupId) {
+      const candidate = pendingUnmentioned;
+      pendingUnmentioned = null;
+      checkUnmentionedAfterFlush(candidate);
+    }
+  }
+
+  async function checkUnmentionedAfterFlush(candidate) {
+    if (state.currentGroupId !== candidate.groupId) return;
+    if ((state.currentGroup?.trigger_mode || "smart") !== "mention") return;
+    try {
+      const runs = await api(`/api/groups/${candidate.groupId}/runs`);
+      if (state.currentGroupId !== candidate.groupId) return;
+      if (Array.isArray(runs) && runs.some(r => r.trigger_msg_id === candidate.messageId)) return;
+    } catch {
+      return;
+    }
+    showUnmentionedHint(candidate.groupId, candidate.messageId, candidate.content);
   }
 
   function noteAutoPending(groupId) {
-    lastAutoSendAt = Date.now();
+    autoSentAt.set(groupId, Date.now());
     if (state.currentGroupId !== groupId) return;
+    if (autoHintBlocked()) {
+      setAutoHint(false);
+      return;
+    }
     setAutoHint(true);
     clearTimeout(autoHintTimer);
     autoHintTimer = setTimeout(() => refreshAutoHint(groupId), 2200);
@@ -919,8 +962,8 @@
   function sendTypingPing() {
     const gid = state.currentGroupId;
     if (!gid || pendingGroupId || loadedGroupId !== gid) return;
-    // Only extend a window that could still be open (max wait is 6s from the first send).
-    if (Date.now() - lastAutoSendAt > 6500) return;
+    // Only extend a window that could still be open (max wait is 6s from the group's send).
+    if (Date.now() - (autoSentAt.get(gid) || 0) > 6500) return;
     const now = Date.now();
     if (now - lastTypingPingAt < 1000) return;
     lastTypingPingAt = now;
@@ -1036,7 +1079,11 @@
         setGroupTitle(g);
         const prevAdmin = state.currentGroup?.admin_member_id || null;
         const prevMode = state.currentGroup?.admin_mode || "proactive";
+        const prevPause = state.currentGroup?.pause_reason;
+        const prevBlocked = prevPause === "manual" || prevPause === "goal_paused";
         state.currentGroup = g;
+        const nowBlocked = g.pause_reason === "manual" || g.pause_reason === "goal_paused";
+        if (prevBlocked !== nowBlocked) refreshAutoHint(g.id);
         renderGroupHeader();
         renderGoalBanner();
         renderDecisionBanner();
@@ -2249,13 +2296,25 @@
     if (res?.dispatch_error) return;
     // Messages are visible immediately; the server merges this burst and wakes agents after
     // a short quiet window. Only a plain text hint is shown — no buttons, no locks.
-    if (res?.deferred || res?.auto_dispatch) noteAutoPending(targetGroupId);
+    const deferredAuto = !!(res?.deferred || res?.auto_dispatch);
+    if (deferredAuto) noteAutoPending(targetGroupId);
+    if (hasMention) pendingUnmentioned = null;
     if (
       triggerMode === "mention" &&
       !hasMention &&
       state.currentGroupId === targetGroupId
     ) {
-      showUnmentionedHint(targetGroupId, res?.message?.id || null, res?.message?.content || content);
+      if (deferredAuto) {
+        // Don't flash the "nobody was @" strip mid-burst: wait until the batch actually
+        // flushes and only show it if no run was dispatched for this message.
+        pendingUnmentioned = {
+          groupId: targetGroupId,
+          messageId: res?.message?.id ?? null,
+          content: res?.message?.content || content,
+        };
+      } else {
+        showUnmentionedHint(targetGroupId, res?.message?.id || null, res?.message?.content || content);
+      }
     }
   }
 

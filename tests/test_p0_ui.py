@@ -80,15 +80,26 @@ const sent = url => calls.filter(([u]) => u.endsWith(url));
   assert.equal($("composerInput").value, "");
   assert.equal($("autoBatchHint").hidden, false, "pending auto batch shows the plain text hint");
   clearTimeout(autoHintTimer);
-  assert.ok(lastAutoSendAt > 0);
+  assert.ok((autoSentAt.get("A") || 0) > 0, "per-group send timestamp recorded");
   assert.equal(unmentionedCalls, 0);
   locks.delete("A");
 
-  // 2) Hint is purely server-derived: auto_count>0 stays visible, 0 hides it.
+  // 2) Hint is purely server-derived: auto_count>0 stays visible, 0 hides it;
+  //    manual/goal pause hides it and stops polling until the group is resumed.
   handlers = {"/pending-dispatch": {message_ids: [11], count: 1, auto_count: 1}};
   await refreshAutoHint("A");
   assert.equal($("autoBatchHint").hidden, false);
   clearTimeout(autoHintTimer);
+  state.currentGroup.pause_reason = "manual";
+  calls.length = 0;
+  await refreshAutoHint("A");
+  assert.equal($("autoBatchHint").hidden, true);
+  assert.equal(sent("/pending-dispatch").length, 0, "no polling while manually paused");
+  state.currentGroup.pause_reason = "goal_paused";
+  await refreshAutoHint("A");
+  assert.equal($("autoBatchHint").hidden, true);
+  assert.equal(sent("/pending-dispatch").length, 0, "no polling while goal-paused");
+  state.currentGroup.pause_reason = "none";
   handlers = {"/pending-dispatch": {message_ids: [], count: 0, auto_count: 0}};
   await refreshAutoHint("A");
   assert.equal($("autoBatchHint").hidden, true);
@@ -97,32 +108,56 @@ const sent = url => calls.filter(([u]) => u.endsWith(url));
   await refreshAutoHint("A");
   assert.equal($("autoBatchHint").hidden, true);
 
-  // 3) Typing heartbeat is throttled and only fires near an open auto window.
-  calls.length = 0; lastTypingPingAt = 0; lastAutoSendAt = 0;
+  // 3) Typing heartbeat is throttled, near an open window, and keyed per group.
+  calls.length = 0; lastTypingPingAt = 0; autoSentAt.clear();
   handlers = {"/typing": {ok: true}};
   sendTypingPing();
   assert.equal(sent("/typing").length, 0, "no ping when no auto window could be open");
-  lastAutoSendAt = Date.now();
+  autoSentAt.set("A", Date.now());
   sendTypingPing();
   sendTypingPing();
   assert.equal(sent("/typing").length, 1);
   assert.equal(sent("/typing")[0][1].method, "POST");
+  // A's recent send must not cause a heartbeat in B after switching groups.
+  state.currentGroupId = "B";
+  lastTypingPingAt = 0;
+  sendTypingPing();
+  assert.equal(sent("/typing").length, 1, "no cross-group heartbeat");
+  state.currentGroupId = "A";
 
-  // 4) Mention-mode sends without @ still surface the unmentioned hint even though deferred.
+  // 4) Mention-mode no-@ hint waits for the burst to flush; suppressed if a run was created.
   handlers = {"/messages": {message: {id: 12, content: "hello"}, dispatched_runs: [], deferred: true, auto_dispatch: true}};
   state.currentGroup.trigger_mode = "mention";
   mentionFlag = false; unmentionedCalls = 0;
   $("composerInput").value = "没带at";
   await sendMessage();
-  assert.equal(unmentionedCalls, 1);
+  assert.equal(unmentionedCalls, 0, "no early flash while the burst window is open");
+  assert.ok(pendingUnmentioned && pendingUnmentioned.messageId === 12);
   clearTimeout(autoHintTimer);
+  handlers = {"/pending-dispatch": {message_ids: [], count: 0, auto_count: 0}, "/runs": []};
+  await refreshAutoHint("A");
+  await new Promise(r => setImmediate(r));
+  assert.equal(unmentionedCalls, 1, "shown once the flush completed with no run for #12");
+  handlers = {"/messages": {message: {id: 13, content: "hello2"}, dispatched_runs: [], deferred: true, auto_dispatch: true}};
+  unmentionedCalls = 0;
+  $("composerInput").value = "还是没带at";
+  await sendMessage();
+  clearTimeout(autoHintTimer);
+  handlers = {"/pending-dispatch": {message_ids: [], count: 0, auto_count: 0}, "/runs": [{id: "r1", trigger_msg_id: 13}]};
+  await refreshAutoHint("A");
+  await new Promise(r => setImmediate(r));
+  assert.equal(unmentionedCalls, 0, "no hint when the flushed batch did wake someone");
+  // A follow-up carrying @ clears the pending candidate immediately.
   mentionFlag = true; unmentionedCalls = 0;
+  handlers["/messages"] = {message: {id: 14, content: "@agy hi"}, dispatched_runs: [], deferred: true, auto_dispatch: true};
   $("composerInput").value = "@agy hi";
   await sendMessage();
-  assert.equal(unmentionedCalls, 0);
   clearTimeout(autoHintTimer);
+  assert.equal(pendingUnmentioned, null);
+  assert.equal(unmentionedCalls, 0);
 
   // 5) cancel-active still probes each requested run directly (P0 behavior preserved).
+  calls.length = 0;
   let probes = 0;
   handlers = {
     "/cancel-active": {ok: true, requested_run_ids: ["r1", "r2"], count: 2},

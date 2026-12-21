@@ -830,7 +830,12 @@ class GroupScheduler:
         old = self._auto_flush_tasks.pop(group_id, None)
         if old is not None and not old.done():
             old.cancel()
-        delay = 0.0 if immediate else max(0.0, self.settings.auto_debounce_ms / 1000.0)
+        debounce = max(0.0, self.settings.auto_debounce_ms / 1000.0)
+        max_wait = max(debounce, self.settings.auto_max_wait_ms / 1000.0)
+        cap_left = max(0.0, self._auto_window_start[group_id] + max_wait - now)
+        # Every reschedule still honours the cap measured from the FIRST pending message,
+        # so a steady trickle of messages can never postpone the flush past max_wait.
+        delay = 0.0 if immediate else min(debounce, cap_left)
         self._auto_flush_tasks[group_id] = self._spawn(self._auto_flush_loop(group_id, delay))
 
     async def _auto_flush_loop(self, group_id: str, delay: float) -> None:
@@ -841,8 +846,11 @@ class GroupScheduler:
             )
             wait = max(0.0, delay)
             while True:
+                cap_left = cap_at - time.monotonic()
+                if cap_left <= 0:
+                    break
                 if wait > 0:
-                    await asyncio.sleep(wait)
+                    await asyncio.sleep(min(wait, cap_left))
                 now = time.monotonic()
                 typing_until = self._typing_until.get(group_id, 0.0)
                 if now < cap_at and typing_until > now:
@@ -878,6 +886,10 @@ class GroupScheduler:
         for run_id, handle in list(self._active_runs.items()):
             if handle.group_id != group_id:
                 continue
+            # A run the user already cancelled (cancel_event set, status may not have
+            # flipped to cancelled yet) must NEVER be carried forward and resurrected.
+            if handle.cancel_event.is_set():
+                continue
             run = self.store.get_run(run_id)
             if not run or run.status != "queued" or run.trigger_msg_id is None:
                 continue
@@ -891,16 +903,20 @@ class GroupScheduler:
                 carried.append(handle.member_id)
         return carried
 
-    async def _flush_auto(self, group_id: str) -> None:
-        """Claim auto-flagged pending messages and dispatch them as one batch."""
+    async def _flush_auto(self, group_id: str) -> list[RunRecord] | None:
+        """Claim auto-flagged pending messages and dispatch them as one batch.
+
+        Returns None when nothing was claimed (empty/blocked/error), otherwise the list
+        of dispatches created for the batch (possibly empty if routing matched nobody).
+        """
         try:
             claimed, blocked = self.store.claim_deferred(group_id, auto_only=True)
         except Exception:
             logger.exception("Auto batch claim failed for group %s", group_id)
-            return
+            return None
         if blocked or not claimed:
             # Paused groups keep the batch pending; a later resume/unpause re-arms the flush.
-            return
+            return None
         trigger = claimed[-1]
         carried = self.cancel_queued_before(group_id, trigger.id)
         union: list[str] = []
@@ -912,8 +928,9 @@ class GroupScheduler:
             if member_id not in union:
                 union.append(member_id)
         extra = [m for m in union if m not in trigger.mentions]
+        runs: list[RunRecord] = []
         try:
-            await self.handle_new_message(trigger, extra_mentions=extra)
+            runs = await self.handle_new_message(trigger, extra_mentions=extra) or []
         except Exception as exc:
             logger.warning("Message %s: auto batch dispatch failed err_type=%s", trigger.id, type(exc).__name__)
             content = f"⚠️ 自动合批派发失败（消息 #{trigger.id}，{type(exc).__name__}）"
@@ -939,6 +956,10 @@ class GroupScheduler:
                 await self.bus.publish("message", notice.model_dump(), group_id=group_id)
             except Exception:
                 logger.exception("Failed to record auto dispatch error notice")
+            try:
+                runs = self.store.runs_for_dispatch(group_id, trigger.id, trigger.chain_id)
+            except Exception:
+                runs = []
         finally:
             try:
                 fresh = self.store.get_group(group_id)
@@ -946,6 +967,7 @@ class GroupScheduler:
                     await self.bus.publish("group_updated", fresh.model_dump(), group_id=group_id)
             except Exception:
                 logger.exception("Failed to publish group_updated after auto flush")
+        return list(runs)
 
     def kick_auto_pending(self, group_id: str) -> bool:
         """Flush auto-flagged pending messages now (e.g. after a manual pause was lifted)."""
@@ -2106,7 +2128,11 @@ class GroupScheduler:
         await self.bus.publish("group_updated", updated.model_dump(), group_id=group_id)
         await self.bus.publish("message", sys_msg.model_dump(), group_id=group_id)
 
-        if action in ("resume", "extend") and updated.admin_member_id:
+        flushed = await self._flush_auto(group_id) if action in ("resume", "extend") else None
+        flushed_members = {r.member_id for r in (flushed or [])}
+        # Resume/extend: pending auto batches were claimed above; fire the admin resume nudge
+        # unless that admin already has a run dispatched for this batch (no double-dispatch).
+        if action in ("resume", "extend") and updated.admin_member_id and updated.admin_member_id not in flushed_members:
             recent = self.store.list_messages(group_id, limit=60)
             trigger_msg = next(
                 (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),

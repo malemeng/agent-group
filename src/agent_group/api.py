@@ -405,7 +405,12 @@ def create_app(
                 body.action,
                 add_rounds=body.add_rounds,
             )
-            return res["group"]
+            result = res["group"]
+            if result.get("paused") is False:
+                # Covers done/clear as well; resume/extend usually already flushed inside
+                # control_goal, so this is an idempotent no-op when nothing is pending.
+                scheduler.kick_auto_pending(group_id)
+            return result
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(400, str(exc)) from exc
 
