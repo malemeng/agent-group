@@ -2112,6 +2112,7 @@ class GroupScheduler:
                     reply_content = stripped_action_text
                     clean_goal_text = stripped_action_text
                     goal_signal: Literal["done", "need_user"] | None = None
+                    choice_signal: Literal["need_user"] | None = None
                     goal_started_title: str | None = None
                     if is_admin and goal_still_running:
                         clean_goal_text, goal_signal = extract_goal_signal(stripped_action_text)
@@ -2121,15 +2122,27 @@ class GroupScheduler:
                             )
                         else:
                             reply_content, _ = extract_goal_start(reply_content)
-                    elif is_admin and not skip_relay and cur_group and getattr(cur_group, "goal_status", "idle") in ("idle", "done"):
-                        cleaned_start, goal_started_title = extract_goal_start(stripped_action_text)
-                        if goal_started_title:
-                            reply_content = cleaned_start or f"已开启目标托管：{goal_started_title}"
+                    elif is_admin:
+                        # Outside an active goal, [[NEED_USER]]/[[GOAL_DONE]] are still stripped so
+                        # raw control tags never leak into chat; [[NEED_USER]] may still power an
+                        # owner choice card (unlocked by the frontend for non-goal groups).
+                        cleaned_stray, stray_signal = extract_goal_signal(stripped_action_text)
+                        if stray_signal is not None:
+                            reply_content = cleaned_stray
+                            clean_goal_text = cleaned_stray
+                            if stray_signal == "need_user":
+                                choice_signal = "need_user"
+                        if not skip_relay and cur_group and getattr(cur_group, "goal_status", "idle") in ("idle", "done"):
+                            cleaned_start, goal_started_title = extract_goal_start(reply_content)
+                            if goal_started_title:
+                                reply_content = cleaned_start or f"已开启目标托管：{goal_started_title}"
 
                     if not reply_content and extracted_actions:
                         reply_content = "好的，已提交操作指令。"
 
-                    reply_content, reply_choices = extract_choices(reply_content, goal_signal=goal_signal)
+                    reply_content, reply_choices = extract_choices(
+                        reply_content, goal_signal=goal_signal or choice_signal
+                    )
                     if reply_choices and goal_signal is not None:
                         clean_goal_text, _ = extract_choices(clean_goal_text, goal_signal=None)
 

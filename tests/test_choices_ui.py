@@ -228,6 +228,26 @@ def test_reply_metadata_choices_and_need_user_fallback_end_to_end(tmp_path):
         plain = next(m for m in store.list_messages(gid3) if m.sender_id == "agy" and "总结如下" in m.content)
         assert not plain.metadata.get("choices")
 
+        # 4) No active goal: [[NEED_USER]] is stripped (never leaks raw), explicit choices are
+        #    still stored for an actionable non-goal card, and goal state is untouched.
+        gid4 = client.post("/api/groups", json={"name": "无目标选项"}).json()["id"]
+        client.patch(f"/api/groups/{gid4}", json={"trigger_mode": "mention"})
+        store.update_group(gid4, GroupUpdate(admin_member_id="agy"))
+        holder["text"] = "请选一个方案：\n[[NEED_USER]]\n[[CHOICES: 方案甲 | 方案乙]]"
+        client.post(f"/api/groups/{gid4}/messages", json={"content": "@agy 帮我选一下"})
+        assert _wait_until(
+            lambda: any(
+                m.sender_id == "agy" and m.metadata.get("choices") for m in store.list_messages(gid4)
+            ),
+            timeout=3.0,
+        )
+        msg4 = next(m for m in store.list_messages(gid4) if m.sender_id == "agy" and m.metadata.get("choices"))
+        assert "[[NEED_USER]]" not in msg4.content and "[[CHOICES" not in msg4.content
+        assert [c["label"] for c in msg4.metadata.get("choices", [])] == ["方案甲", "方案乙"]
+        assert msg4.metadata.get("goal_signal") is None
+        assert store.get_group(gid4).goal_status == "idle"
+        assert store.get_group(gid4).paused is False
+
 
 # ── Frontend harnesses ───────────────────────────────────────────────────────
 
@@ -300,6 +320,15 @@ state.currentGroup.goal_status = "running"; state.currentGroup.pause_reason = "n
 assert.ok(renderChoiceCard(msgA).includes("disabled"), "non-waiting group must lock the card");
 state.currentGroup.goal_status = "waiting_user"; state.currentGroup.pause_reason = "waiting_user";
 assert.ok(!renderChoiceCard(msgA).includes("disabled"));
+
+// 2b) Non-goal chats: owner choice cards stay actionable instead of disabled dead buttons.
+state.currentGroup = {goal_status:"idle", pause_reason:"none", active_goal:null};
+assert.ok(!renderChoiceCard(msgA).includes("disabled"), "non-goal choice card must be enabled");
+assert.equal(activeChoiceMessage()?.id, 10);
+assert.equal(choiceTakeoverContext()?.id, 10);
+state.currentGroup = {goal_status:"idle", pause_reason:"none", active_goal:"已有目标"};
+assert.ok(renderChoiceCard(msgA).includes("disabled"), "active-goal idle group still locks stale cards");
+state.currentGroup.goal_status = "waiting_user"; state.currentGroup.pause_reason = "waiting_user";
 
 // 3) Focus cycling: options + custom, circular.
 choiceFocus = null;

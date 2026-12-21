@@ -1734,7 +1734,11 @@
 
   function choiceGroupWaiting() {
     const g = state.currentGroup || {};
-    return g.goal_status === "waiting_user" || g.pause_reason === "waiting_user";
+    if (g.goal_status === "waiting_user" || g.pause_reason === "waiting_user") return true;
+    // Non-goal chats can still ask the owner with [[CHOICES]]: keep those cards actionable
+    // instead of rendering disabled dead buttons. Active-goal groups require waiting_user.
+    if (g.active_goal) return false;
+    return ["idle", "done", ""].includes(g.goal_status || "");
   }
 
   function isChoiceLocked(msg) {
