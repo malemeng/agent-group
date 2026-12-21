@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, StrictInt, computed_field
 
 SenderType = Literal["human", "agent", "system", "error"]
 MsgType = Literal["chat", "system", "error", "dispatch", "summary"]
@@ -274,7 +274,7 @@ class MessageUpdate(BaseModel):
 
 
 class SettingsUpdate(BaseModel):
-    global_concurrency: int = Field(..., ge=1, le=32)
+    global_concurrency: StrictInt = Field(..., ge=1, le=32)
 
 
 class RunRecord(BaseModel):

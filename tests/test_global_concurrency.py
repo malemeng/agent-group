@@ -247,6 +247,30 @@ def test_cancelled_waiter_and_exception_do_not_leak_slots(tmp_path):
         await n
         assert sched.get_active_slots() == 0
 
+        # External task cancellation while holding a slot must release it via finally.
+        inside = asyncio.Event()
+        blocker = asyncio.Event()
+
+        async def cancellable_holder():
+            async with sched._slot_gate():
+                inside.set()
+                await blocker.wait()
+
+        ch = asyncio.create_task(cancellable_holder())
+        await asyncio.wait_for(inside.wait(), timeout=1.0)
+        assert sched.get_active_slots() == 1
+        ch.cancel()
+        try:
+            await ch
+        except asyncio.CancelledError:
+            pass
+        assert sched.get_active_slots() == 0, "task cancellation inside _slot_gate must release the slot"
+        # Gate remains usable after the cancelled holder.
+        n2 = asyncio.create_task(next_user())
+        await asyncio.wait_for(got.wait(), timeout=1.0)
+        await n2
+        assert sched.get_active_slots() == 0
+
     asyncio.run(scenario())
 
 
@@ -304,6 +328,67 @@ def test_runtime_raise_and_cross_group_same_member_parallel(tmp_path):
         time.sleep(0.2)
         assert sched.get_active_slots() == 3, "lowering must not interrupt in-flight runs"
         assert _wait_until(lambda: sched.get_active_slots() == 0, timeout=2.5)
+
+
+def test_settings_persist_failure_keeps_runtime_and_db_consistent(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_GROUP_GLOBAL_CONCURRENCY", raising=False)
+
+    async def _ok(req):
+        return RunResult(ok=True, text="ok", duration_ms=1)
+
+    adapters = {name: FakeAdapter(name, _ok) for name in ("agy", "dsh", "codex", "qoder_cli")}
+    settings = AppSettings(data_dir=tmp_path / "data", web_dir=tmp_path / "web", global_concurrency=2)
+    app = create_app(settings, adapters=adapters)
+    # Do not raise server exceptions so the 500 response can be asserted directly.
+    with TestClient(app, raise_server_exceptions=False) as client:
+        store = app.state.store
+        sched = app.state.scheduler
+        assert client.get("/api/settings").json()["global_concurrency"] == 2
+        orig_set = store.set_setting
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("disk full")
+
+        store.set_setting = boom  # type: ignore[method-assign]
+        try:
+            # Raising attempt: 500, runtime stays 2, DB still has no stored value.
+            up = client.patch("/api/settings", json={"global_concurrency": 32})
+            assert up.status_code == 500
+            assert sched.get_global_concurrency() == 2
+            assert store.get_setting("global_concurrency") is None
+            # Lowering attempt: same guarantee (no 6->1 style split-brain).
+            down = client.patch("/api/settings", json={"global_concurrency": 1})
+            assert down.status_code == 500
+            assert sched.get_global_concurrency() == 2
+            assert store.get_setting("global_concurrency") is None
+        finally:
+            store.set_setting = orig_set  # type: ignore[method-assign]
+
+        # Once persistence works again the update applies to both DB and runtime together.
+        ok = client.patch("/api/settings", json={"global_concurrency": 3})
+        assert ok.status_code == 200 and ok.json()["global_concurrency"] == 3
+        assert sched.get_global_concurrency() == 3
+        assert store.get_setting("global_concurrency") == 3
+
+
+def test_settings_api_rejects_bool_float_and_string_values(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_GROUP_GLOBAL_CONCURRENCY", raising=False)
+
+    async def _ok(req):
+        return RunResult(ok=True, text="ok", duration_ms=1)
+
+    adapters = {name: FakeAdapter(name, _ok) for name in ("agy", "dsh", "codex", "qoder_cli")}
+    settings = AppSettings(data_dir=tmp_path / "data", web_dir=tmp_path / "web")
+    app = create_app(settings, adapters=adapters)
+    with TestClient(app) as client:
+        assert app.state.scheduler.get_global_concurrency() == 6
+        for bad in (True, False, "7", "6", 7.5, 6.0, None, [6]):
+            res = client.patch("/api/settings", json={"global_concurrency": bad})
+            assert res.status_code == 422, f"{bad!r} -> {res.status_code} {res.text[:120]}"
+        assert app.state.scheduler.get_global_concurrency() == 6
+        assert client.patch("/api/settings", json={"global_concurrency": 1}).status_code == 200
+        assert client.patch("/api/settings", json={"global_concurrency": 32}).status_code == 200
+        assert app.state.scheduler.get_global_concurrency() == 32
 
 
 def test_frontend_settings_panel_contract():

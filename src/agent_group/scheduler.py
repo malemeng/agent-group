@@ -213,12 +213,15 @@ class GroupScheduler:
     async def set_global_concurrency(self, value: Any, *, persist: bool = True) -> int:
         """Hot-update the global slot limit without replacing the gate object.
 
-        Raising the limit wakes queued runs immediately; lowering it never interrupts
-        in-flight runs and simply prevents new acquisitions until usage drops below it.
+        The new value is persisted BEFORE touching runtime state, so a failed DB write
+        leaves memory and storage consistent. Raising the limit wakes queued runs
+        immediately; lowering it never interrupts in-flight runs and simply prevents
+        new acquisitions until usage drops below it.
         """
-        self._max_slots = clamp_global_concurrency(value, default=self._max_slots)
+        new_value = clamp_global_concurrency(value, default=self._max_slots)
         if persist:
-            self.store.set_setting("global_concurrency", self._max_slots)
+            self.store.set_setting("global_concurrency", new_value)
+        self._max_slots = new_value
         await self._notify_slot_waiters()
         return self._max_slots
 
