@@ -969,6 +969,14 @@ class GroupScheduler:
                 logger.exception("Failed to publish group_updated after auto flush")
         return list(runs)
 
+    def cancel_auto_timer(self, group_id: str) -> None:
+        """Cancel a not-yet-fired debounce timer (sleep phase only; never an in-flight flush)."""
+        old = self._auto_flush_tasks.pop(group_id, None)
+        if old is not None and not old.done():
+            old.cancel()
+        self._auto_window_start.pop(group_id, None)
+        self._typing_until.pop(group_id, None)
+
     def kick_auto_pending(self, group_id: str) -> bool:
         """Flush auto-flagged pending messages now (e.g. after a manual pause was lifted)."""
         pending = self.store.list_pending_deferred(group_id, auto_only=True)
@@ -2066,6 +2074,12 @@ class GroupScheduler:
         chain_id = f"goalctl-{uuid.uuid4().hex[:8]}"
         dispatched_run: RunRecord | None = None
         sys_text = ""
+        had_auto_pending = False
+        if action in ("resume", "extend"):
+            # Clear a still-sleeping debounce timer first so it cannot race this synchronous
+            # flush; an already in-flight flush is handled by the run check below.
+            self.cancel_auto_timer(group_id)
+            had_auto_pending = bool(self.store.list_pending_deferred(group_id, auto_only=True))
 
         if action == "pause":
             updated = self.store.update_goal_state(group_id, goal_status="paused", paused=True)
@@ -2130,8 +2144,22 @@ class GroupScheduler:
 
         flushed = await self._flush_auto(group_id) if action in ("resume", "extend") else None
         flushed_members = {r.member_id for r in (flushed or [])}
-        # Resume/extend: pending auto batches were claimed above; fire the admin resume nudge
-        # unless that admin already has a run dispatched for this batch (no double-dispatch).
+        if action in ("resume", "extend") and had_auto_pending and flushed is None:
+            # A concurrent flush (e.g. a timer that already claimed the batch just before it
+            # was cancelled) may own the dispatch: count members it already woke as handled.
+            recent = self.store.list_messages(group_id, limit=60)
+            candidate = next((m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"), None)
+            if candidate is not None:
+                try:
+                    flushed_members |= {
+                        r.member_id
+                        for r in self.store.runs_for_dispatch(group_id, candidate.id, candidate.chain_id)
+                    }
+                except Exception:
+                    logger.exception("Failed to inspect concurrent auto flush for group %s", group_id)
+        # Resume/extend: pending auto batches were claimed above. Only when the batch actually
+        # woke somebody do we skip the admin nudge; an empty mention-mode batch (no @) or an
+        # admin not among the targets still gets the admin fallback exactly once.
         if action in ("resume", "extend") and updated.admin_member_id and updated.admin_member_id not in flushed_members:
             recent = self.store.list_messages(group_id, limit=60)
             trigger_msg = next(

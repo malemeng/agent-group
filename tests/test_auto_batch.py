@@ -336,6 +336,14 @@ def test_reschedule_while_flushing_never_cancels_the_inflight_batch(tmp_path):
         await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=1.0)
         await asyncio.sleep(0.05)
         assert done == ["g1", "g1"], f"both flushes should complete, got {done}"
+        # A still-sleeping debounce timer can be cancelled synchronously (used by goal resume).
+        sched2 = GroupScheduler(settings, store=object(), bus=object(), adapters={"stub": object()})
+        sched2.schedule_auto_flush("g2")
+        sleeper = sched2._auto_flush_tasks["g2"]
+        sched2.cancel_auto_timer("g2")
+        await asyncio.sleep(0)
+        assert sleeper.done(), "sleeping debounce timer must be cancelled"
+        assert "g2" not in sched2._auto_flush_tasks
         await sched.shutdown_auto_flush()
 
     asyncio.run(scenario())
@@ -428,6 +436,41 @@ def test_goal_resume_flushes_pending_auto_once_without_duplicate_admin_nudge(tmp
             lambda: any(r.trigger_msg_id == ctx.id and r.member_id == "agy" for r in store.list_runs(gid2)),
             timeout=2.5,
         )
+
+
+def test_goal_resume_mention_no_at_batch_still_wakes_admin_once(tmp_path):
+    async def ok(req: RunRequest) -> RunResult:
+        return RunResult(ok=True, text="收到", duration_ms=2)
+
+    app = _app(_settings(tmp_path, auto_debounce_ms=100, auto_max_wait_ms=400), {"_default": ok})
+    with TestClient(app) as client:
+        store = app.state.store
+        gid = client.post("/api/groups", json={"name": "无at恢复兜底"}).json()["id"]
+        client.patch(f"/api/groups/{gid}", json={"trigger_mode": "mention"})
+        store.set_group_goal(gid, "测试目标3")
+        store.update_group(gid, GroupUpdate(admin_member_id="agy"))
+        store.update_goal_state(gid, goal_status="paused", paused=True)
+        msg = client.post(
+            f"/api/groups/{gid}/messages",
+            json={"content": "补充但没有任何at", "auto_dispatch": True},
+        ).json()["message"]
+        time.sleep(0.55)
+        assert store.list_runs(gid) == []
+        assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["auto_count"] == 1
+
+        resumed = client.post(f"/api/groups/{gid}/goal/control", json={"action": "resume"})
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["paused"] is False
+        assert _wait_until(lambda: len(store.list_runs(gid)) >= 1, timeout=2.5)
+        time.sleep(0.3)
+        # mention mode + no @ -> the auto batch itself wakes nobody (0 runs); the resume must
+        # still fall back to the admin nudge so the goal is not left silent.
+        admin_runs = [
+            r for r in store.list_runs(gid)
+            if r.member_id == "agy" and r.trigger_msg_id == msg["id"] and r.chain_id.startswith("goalctl-")
+        ]
+        assert len(admin_runs) == 1, [(r.member_id, r.trigger_msg_id, r.chain_id) for r in store.list_runs(gid)]
+        assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0
 
 
 def test_cancel_queued_before_never_resurrects_a_cancelled_handle(tmp_path):
