@@ -840,13 +840,13 @@
     state.members = members;
     restoreDraft(savedDraft(groupId));
     state.messages = messages;
-    if (!$("workList").hidden) loadRuns();
     renderGroupList();
     renderGroupHeader();
     renderMembers();
     renderMessages(true);
     renderDrafts(true);
     updateTypingBar();
+    loadRuns();
     refreshAutoHint(groupId);
     focusGroupComposer();
     if (hot) refreshSnapshot(entry).catch(err => {
@@ -1180,14 +1180,24 @@
       });
     }
     es.addEventListener("run_updated", (e) => {
+      let r = null;
       try {
-        const r = JSON.parse(e.data);
+        r = JSON.parse(e.data);
         if (r?.id && TERMINAL_RUN_STATUSES.has(r.status)) {
           removeDraft(r.id);
           stopping.delete(r.id);
         }
       } catch {}
-      if (!$("workList").hidden || $("view-runs").classList.contains("active")) loadRuns();
+      if (!r || !r.id || !state.currentGroupId) return;
+      if (r.group_id && r.group_id !== state.currentGroupId) return;
+      // Keep task state fresh even while the right "工作" tab is hidden: K4 smart
+      // stop/relay and cancel probes depend on state.runs, not on pane visibility.
+      const idx = state.runs.findIndex(x => x.id === r.id);
+      if (idx >= 0) state.runs[idx] = { ...state.runs[idx], ...r };
+      else state.runs = [r, ...state.runs];
+      renderWork();
+      renderRuns();
+      loadRuns();
     });
     es.addEventListener("file_added", () => {
       if ($("view-files").classList.contains("active")) loadFiles();
@@ -2529,6 +2539,7 @@
   // ── Secondary Views & Customizable Shortcuts ───────────────────────────────
 
   const SHORTCUTS_STORAGE_KEY = "agent_group_shortcuts_v1";
+  let shortcutMigrationNotice = "";
   const MODIFIER_CODES = new Set([
     "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight",
     "AltLeft", "AltRight", "MetaLeft", "MetaRight", "OSLeft", "OSRight",
@@ -2561,6 +2572,7 @@
     return out;
   };
   const loadShortcuts = () => {
+    shortcutMigrationNotice = "";
     const out = cloneDefaultShortcuts();
     try {
       const raw = localStorage.getItem(SHORTCUTS_STORAGE_KEY);
@@ -2572,18 +2584,31 @@
         const norm = normalizeBinding(parsed[d.id]);
         if (norm !== undefined) out[d.id] = norm;
       }
-      // Migration: older saves bound openPicker to K4 (Ctrl+Alt+Shift+O). Move that binding
-      // to the new smart stop/relay action and leave the group picker unbound by default.
+      // Migration for older saves:
+      // - If another stored action was explicitly remapped to K4, keep that custom action
+      //   and leave smartStopOrRelay UNBOUND, surfacing a notice instead of adding a conflict.
+      // - Otherwise, move the legacy default openPicker K4 binding to smartStopOrRelay.
       const hasSmart = Object.prototype.hasOwnProperty.call(parsed, "smartStopOrRelay");
-      const oldOpen = Object.prototype.hasOwnProperty.call(parsed, "openPicker")
-        ? normalizeBinding(parsed.openPicker)
-        : undefined;
-      if (
-        !hasSmart && oldOpen &&
-        oldOpen.ctrl && oldOpen.alt && oldOpen.shift && !oldOpen.meta && oldOpen.code === "KeyO"
-      ) {
-        out.openPicker = null;
-        out.smartStopOrRelay = { ctrl: true, alt: true, shift: true, meta: false, code: "KeyO" };
+      if (!hasSmart) {
+        const isK4 = (b) => !!(b && b.ctrl && b.alt && b.shift && !b.meta && b.code === "KeyO");
+        const oldOpen = Object.prototype.hasOwnProperty.call(parsed, "openPicker")
+          ? normalizeBinding(parsed.openPicker)
+          : undefined;
+        const conflict = SHORTCUT_DEFS.find(d =>
+          d.id !== "openPicker" && d.id !== "smartStopOrRelay" &&
+          Object.prototype.hasOwnProperty.call(parsed, d.id) &&
+          isK4(normalizeBinding(parsed[d.id]))
+        );
+        if (conflict) {
+          if (isK4(oldOpen)) out.openPicker = null;
+          out.smartStopOrRelay = null;
+          shortcutMigrationNotice =
+            `检测到旧快捷键存档已将 K4 绑定给「${conflict.label}」，已保留该自定义动作；` +
+            "新的「智能打断 / 接力（K4）」暂留空，请在下方按需绑定。";
+        } else if (isK4(oldOpen)) {
+          out.openPicker = null;
+          out.smartStopOrRelay = { ctrl: true, alt: true, shift: true, meta: false, code: "KeyO" };
+        }
       }
     } catch {}
     return out;
@@ -2677,7 +2702,7 @@
           </div>
           <button class="mini-btn" id="resetShortcutsBtn" type="button">恢复默认</button>
         </div>
-        ${shortcutHint ? `<div class="shortcuts-hint">${esc(shortcutHint)}</div>` : ""}
+        ${(shortcutHint || shortcutMigrationNotice) ? `<div class="shortcuts-hint">${esc(shortcutHint || shortcutMigrationNotice)}</div>` : ""}
         <div class="shortcuts-hint">4KMCH：出现「等待群主拍板」选项卡片时，旋钮左/右或卡片滚轮切换选项，旋钮按下/K2 确认，Esc 暂跳过；输入框有草稿时优先按原逻辑处理草稿。</div>
         <div class="shortcuts-hint">K4（Ctrl+Alt+Shift+O）默认「智能打断 / 接力」：有在途/排队任务时打断本轮，达到接力上限时继续接力 +6，其余 none/manual 状态切换暂停/恢复；原「切群弹窗」保留在下方可自行绑定。</div>
         <div class="shortcuts-list">
@@ -2707,6 +2732,7 @@
       shortcuts = cloneDefaultShortcuts();
       shortcutRecordingId = null;
       shortcutHint = "";
+      shortcutMigrationNotice = "";
       saveShortcuts();
       renderShortcutsPane();
     });
@@ -4932,6 +4958,7 @@
         shortcuts[savedId] = next;
         saveShortcuts();
         shortcutRecordingId = null;
+        shortcutMigrationNotice = "";
         shortcutHint = isBrowserRiskFKey(next) ? "已保存，注意 F1–F12 单键可能与浏览器热键冲突，推荐改用 F13–F24。" : "";
         renderShortcutsPane();
         return;

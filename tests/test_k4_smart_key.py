@@ -81,6 +81,22 @@ loaded = loadShortcuts();
 assert.deepEqual(loaded.openPicker, KEY_O);
 assert.equal(loaded.smartStopOrRelay.code, "KeyJ");
 
+// Legacy save already customised K4 for another action (e.g. sendMessage): preserve that
+// custom binding, leave the new smart action unbound, and surface a conflict notice.
+storeMap = {
+  agent_group_shortcuts_v1: JSON.stringify({ sendMessage: KEY_O, openPicker: KEY_O }),
+};
+loaded = loadShortcuts();
+assert.deepEqual(loaded.sendMessage, KEY_O, "customised sendMessage keeps K4");
+assert.equal(loaded.openPicker, null, "legacy default openPicker releases K4");
+assert.equal(loaded.smartStopOrRelay, null, "new smart action must not be bound on conflict");
+assert.ok(shortcutMigrationNotice.includes("发送消息"), shortcutMigrationNotice);
+assert.ok(shortcutMigrationNotice.includes("留空"), shortcutMigrationNotice);
+// Notice clears on the next load without conflict.
+storeMap = {};
+loaded = loadShortcuts();
+assert.equal(shortcutMigrationNotice, "");
+
 // Null default survives JSON round-trip (not turned into {}).
 storeMap[ "agent_group_shortcuts_v1" ] = JSON.stringify(cloneDefaultShortcuts());
 loaded = loadShortcuts();
@@ -255,6 +271,58 @@ assert.deepEqual(cycleCalls, [-1]);
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
 
 
+def test_k4_sees_runs_while_work_tab_hidden():
+    src = _app_js()
+    run_handler = _section(src, '    es.addEventListener("run_updated", (e) => {', '    es.addEventListener("file_added"')
+    smart_handler = _section(src, "  const handleSmartStopOrRelay = () => {", "  const saveShortcuts = () => {")
+    program = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const $ = id => nodes[id] ??= {hidden:true, disabled:false, textContent:"",
+  classList:{contains:(c)=>c==="active" && id==="view-runs"}};
+$("workList").hidden = true;            // right pane defaults to 成员 tab, not 工作
+let callbacks = {};
+const es = {addEventListener:(name, cb) => { callbacks[name] = cb; }};
+const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
+let pendingGroupId = null, loadedGroupId = "A";
+const locks = new Set();
+const actions = [], notices = [], loads = [], renders = [];
+const groupAction = (path, body) => actions.push([path, body]);
+const showToast = (...a) => notices.push(a);
+const loadRuns = () => loads.push(1);
+const renderWork = () => renders.push("work");
+const renderRuns = () => renders.push("runs");
+const removeDraft = () => {};
+const stopping = new Set();
+const TERMINAL_RUN_STATUSES = new Set(["succeeded","failed","timeout","cancelled"]);
+function registerHandlers() {
+""" + run_handler + r"""
+}
+""" + smart_handler + r"""
+registerHandlers();
+assert.equal(typeof callbacks.run_updated, "function");
+// A running event arrives while the 工作 tab is hidden: state.runs must still be updated
+// (optimistically + refreshed) so K4 knows there is an in-flight task.
+callbacks.run_updated({data: JSON.stringify({id:"r1", group_id:"A", member_id:"agy", status:"running", trigger_msg_id:5})});
+assert.equal(state.runs.length, 1);
+assert.equal(state.runs[0].status, "running");
+assert.equal(loads.length, 1, "run list refresh must not depend on the work pane being visible");
+assert.ok(renders.includes("work") && renders.includes("runs"));
+handleSmartStopOrRelay();
+assert.deepEqual(actions, [["/cancel-active", undefined]], "K4 must cancel active runs, not toggle pause");
+// Terminal event updates the same entry in place.
+callbacks.run_updated({data: JSON.stringify({id:"r1", group_id:"A", member_id:"agy", status:"succeeded"})});
+assert.equal(state.runs[0].status, "succeeded");
+assert.ok(stopping.size === 0);
+// Events for another group are ignored.
+loads.length = 0;
+callbacks.run_updated({data: JSON.stringify({id:"r2", group_id:"B", status:"running"})});
+assert.equal(state.runs.length, 1);
+assert.equal(loads.length, 0);
+"""
+    subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
+
+
 def test_k4_static_contract():
     root = Path(__file__).parents[1] / "web"
     src = (root / "app.js").read_text("utf8")
@@ -264,3 +332,5 @@ def test_k4_static_contract():
     assert '"/continue-relay?add_hops=6"' in src
     assert "切群弹窗（可选，默认未绑定）" in src
     assert "K4（Ctrl+Alt+Shift+O）" in src and "智能打断 / 接力" in src
+    assert 'if (!$("workList").hidden) loadRuns();' not in src, "runs sync must not depend on the work pane"
+    assert "shortcutMigrationNotice" in src

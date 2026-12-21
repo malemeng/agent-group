@@ -158,6 +158,9 @@ def test_fallback_choices_require_consecutive_increasing_lines_and_keep_inline_c
 
     # Fenced code option-like lines are ignored.
     assert extract_choices("```\n1. 甲\n2. 乙\n```", goal_signal="need_user")[1] == []
+    # A fenced block in the MIDDLE of a started list ends the list (no skipping across code).
+    assert extract_choices("1. 旧\n```\ncode\n```\n2. 新", goal_signal="need_user")[1] == []
+    assert extract_choices("1. 旧\n~~~\ncode\n~~~\n2. 新", goal_signal="need_user")[1] == []
     # Inline code inside an option label is preserved (not blanked out).
     _, items = extract_choices("1. 跑 `pytest -q` 验证\n2. 直接合并", goal_signal="need_user")
     assert [i["label"] for i in items] == ["跑 `pytest -q` 验证", "直接合并"], items

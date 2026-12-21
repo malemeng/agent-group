@@ -213,6 +213,9 @@ def _fallback_choices(text: str) -> list[dict[str, str]]:
     for raw_line in (text or "").splitlines():
         fm = _FENCE_OPEN_RE.match(raw_line)
         if fm:
+            if started_kind:
+                # A fenced code block inside an already-started option list ends that list.
+                break
             marker = fm.group(1)
             if not in_fence:
                 in_fence = True

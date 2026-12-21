@@ -56,7 +56,7 @@ const scrolls=[];
 const renderPinnedStrip=()=>{}, appendMessageRow=i=>scrolls.push(i), replaceMessageRow=()=>{};
 
 const renderMessages=follow=>{scrolls.push(follow);$("chatBody").scrollTop=0};
-const noop=()=>{}, renderPendingFiles=noop,renderReplyBar=noop,refreshAutoHint=noop,setAutoHint=noop,
+const noop=()=>{}, renderPendingFiles=noop,renderReplyBar=noop,refreshAutoHint=noop,setAutoHint=noop,loadRuns=noop,
  noteAutoPending=noop,sendTypingPing=noop,autoHintTimer=null,lastAutoSendAt=0,lastTypingPingAt=0,
  renderCabinet=noop,renderRuns=noop,renderGroupList=noop,renderGroupHeader=noop,renderMembers=noop,
  renderDrafts=noop,updateTypingBar=noop,switchView=noop,cancelShortcutRecording=noop,
