@@ -43,8 +43,7 @@ logger = logging.getLogger(__name__)
 _GOAL_SIGNAL_RE = re.compile(r"\[\[(GOAL_DONE|NEED_USER)\]\]")
 _GOAL_START_RE = re.compile(r"\[\[GOAL_START:\s*(.*?)\s*\]\]", re.DOTALL)
 _GOAL_PREFIX_RE = re.compile(r"^\s*(?:目标\s*[：:]|/goal(?:\s+|$))\s*(.+?)\s*$", re.IGNORECASE | re.DOTALL)
-_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
-_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _CHOICES_OPEN_RE = re.compile(r"\[\[CHOICES\s*[:：]", re.IGNORECASE)
 _CHOICE_LINE_RE = re.compile(
     r"^\s*(?:[-*]\s*)?(选项\s*[A-Ha-h]|[A-Ha-h]\s*[.、:：)）]|\d+\s*[.、:：)）])\s*[:：]?\s*(.+?)\s*$"
@@ -54,13 +53,72 @@ _CHOICE_FALLBACK_MAX = 6
 _CHOICE_MAX_LABEL = 60
 
 
-def _mask_code_spans(text: str) -> str:
-    """Blank out fenced/inline code spans (same length) so control tags inside code are inert."""
-    def blank(match: re.Match[str]) -> str:
-        return " " * len(match.group(0))
+def _blank_line(line: str) -> str:
+    return "".join("\r" if ch == "\r" else "\n" if ch == "\n" else " " for ch in line)
 
-    masked = _FENCED_CODE_RE.sub(blank, text)
-    return _INLINE_CODE_RE.sub(blank, masked)
+
+def _mask_inline_code(line: str) -> str:
+    """Blank same-length inline code spans, including multi-backtick delimiters."""
+    chars = list(line)
+    n = len(chars)
+    i = 0
+    while i < n:
+        if chars[i] != "`":
+            i += 1
+            continue
+        j = i
+        while j < n and chars[j] == "`":
+            j += 1
+        run = j - i
+        found = None
+        k = j
+        while k < n:
+            if chars[k] != "`":
+                k += 1
+                continue
+            m = k
+            while m < n and chars[m] == "`":
+                m += 1
+            if m - k == run:
+                found = m
+                break
+            k = m
+        if found is None:
+            i = j
+            continue
+        for p in range(i, found):
+            if chars[p] not in "\r\n":
+                chars[p] = " "
+        i = found
+    return "".join(chars)
+
+
+def _mask_code_spans(text: str) -> str:
+    """Blank fenced (``` or ~~~) and inline (`...`, ``...``) code, preserving length/offsets."""
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in (text or "").splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        m = _FENCE_OPEN_RE.match(body)
+        if m:
+            marker = m.group(1)
+            rest = m.group(2)
+            if not fence_char:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                out.append(_blank_line(line))
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len and not rest.strip():
+                fence_char = ""
+                fence_len = 0
+                out.append(_blank_line(line))
+                continue
+        if fence_char:
+            out.append(_blank_line(line))
+            continue
+        out.append(_mask_inline_code(line))
+    return "".join(out)
 
 
 def _strip_spans(raw: str, spans: list[tuple[int, int]]) -> str:
@@ -123,44 +181,81 @@ def _normalize_choices(raw_items: list[object], *, limit: int) -> list[dict[str,
     return items
 
 
+def _parse_choice_line(prefix: str, body: str) -> tuple[str, object, str] | None:
+    label = _clean_choice_text(body)
+    if not label:
+        return None
+    if prefix.startswith("选项"):
+        return ("letter", prefix[-1].upper(), label)
+    if re.match(r"^[A-Ha-h]", prefix):
+        return ("letter", prefix[0].upper(), label)
+    num = re.match(r"^(\d+)", prefix)
+    if num:
+        value = int(num.group(1))
+        if 1 <= value <= _CHOICE_FALLBACK_MAX:
+            return ("number", value, label)
+    return None
+
+
 def _fallback_choices(text: str) -> list[dict[str, str]]:
-    """Extract explicit option A/B/C or numbered 1./2./3. lines (only for [[NEED_USER]])."""
-    masked = _mask_code_spans(text)
-    letter_entries: list[tuple[str, str]] = []
-    number_entries: list[tuple[int, str]] = []
-    for line in masked.splitlines():
-        m = _CHOICE_LINE_RE.match(line)
+    """Extract consecutive option A/B/C or 1./2./3. lines from the first valid list.
+
+    Items must appear as consecutive lines starting at A or 1 and strictly increasing;
+    a blank line, non-option line or out-of-order item ends the list (no cross-paragraph
+    dictionary merging). Fenced code is skipped; inline code inside a label is preserved.
+    """
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    started_kind = ""
+    expected: object = None
+    labels: list[str] = []
+    for raw_line in (text or "").splitlines():
+        fm = _FENCE_OPEN_RE.match(raw_line)
+        if fm:
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and not fm.group(2).strip():
+                in_fence = False
+            continue
+        if in_fence:
+            continue
+        if not started_kind:
+            if not raw_line.strip():
+                continue
+            m = _CHOICE_LINE_RE.match(raw_line)
+            if not m:
+                continue
+            parsed = _parse_choice_line(m.group(1).strip(), m.group(2).strip())
+            if not parsed:
+                continue
+            kind, key, label = parsed
+            if (kind == "letter" and key == "A") or (kind == "number" and key == 1):
+                started_kind = kind
+                labels.append(label)
+                expected = "B" if kind == "letter" else 2
+            continue
+        if not raw_line.strip():
+            break
+        m = _CHOICE_LINE_RE.match(raw_line)
         if not m:
-            continue
-        prefix, body = m.group(1).strip(), m.group(2).strip()
-        body = _clean_choice_text(body)
-        if not body:
-            continue
-        if prefix.startswith("选项"):
-            letter_entries.append((prefix[-1].upper(), body))
-        elif re.match(r"^[A-Ha-h]", prefix):
-            letter_entries.append((prefix[0].upper(), body))
-        else:
-            num = re.match(r"^(\d+)", prefix)
-            if num:
-                number_entries.append((int(num.group(1)), body))
-
-    def sequence(entries: list[tuple[object, str]], keys: list[object]) -> list[dict[str, str]]:
-        by_key: dict[object, str] = {}
-        for key, body in entries:
-            by_key.setdefault(key, body)
-        out: list[dict[str, str]] = []
-        for key in keys:
-            if key not in by_key:
-                break
-            out.append({"label": by_key[key], "reply": by_key[key]})
-            if len(out) >= _CHOICE_FALLBACK_MAX:
-                break
-        return out if len(out) >= 2 else []
-
-    letters = sequence(letter_entries, [chr(ord("A") + i) for i in range(_CHOICE_FALLBACK_MAX)])
-    numbers = sequence(number_entries, list(range(1, _CHOICE_FALLBACK_MAX + 1)))
-    return letters if len(letters) >= len(numbers) else numbers
+            break
+        parsed = _parse_choice_line(m.group(1).strip(), m.group(2).strip())
+        if not parsed:
+            break
+        kind, key, label = parsed
+        if kind != started_kind or key != expected:
+            break
+        labels.append(label)
+        if len(labels) >= _CHOICE_FALLBACK_MAX:
+            break
+        expected = chr(ord(str(expected)) + 1) if kind == "letter" else int(expected) + 1
+    if len(labels) < 2:
+        return []
+    return [{"label": label, "reply": label} for label in labels]
 
 
 def _locate_choices_tags(raw: str, masked: str) -> list[tuple[int, int, str]]:

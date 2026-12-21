@@ -1773,7 +1773,10 @@
     const msg = activeChoiceMessage();
     if (!msg) return null;
     const input = $("composerInput");
-    if (input && String(input.value || "").trim()) return null; // draft wins over takeover
+    if (input && String(input.value || "").trim()) return null; // text draft wins over takeover
+    const attachments = state.pendingAttachments;
+    if (Array.isArray(attachments) && attachments.length) return null; // staged files win too
+    if (state.replyTo) return null; // quote target is part of the draft
     return msg;
   }
 
@@ -1831,6 +1834,15 @@
     });
   }
 
+  function chooseCustomInput(msgId) {
+    const msg = (state.messages || []).find(m => m.id === msgId);
+    if (!msg || isChoiceLocked(msg)) return;
+    choiceSkipped.add(msgId); // exit knob takeover so the composer draft path wins
+    choiceFocus = null;
+    applyChoiceHighlight();
+    focusGroupComposer();
+  }
+
   function activateChoiceFocus() {
     const info = ensureChoiceFocus();
     if (!info) return;
@@ -1838,10 +1850,7 @@
     const choices = normalizeChoices(msg.metadata.choices);
     if (focus.index >= choices.length) {
       // "自定义输入…" selected: exit takeover (knob returns to group switching) and focus composer.
-      choiceSkipped.add(msg.id);
-      choiceFocus = null;
-      applyChoiceHighlight();
-      focusGroupComposer();
+      chooseCustomInput(msg.id);
       return;
     }
     selectChoice(msg.id, focus.index);
@@ -1931,15 +1940,7 @@
       else if (data.revealPath) revealLocal({ path: data.revealPath });
       else if (data.revealAtt) revealLocal({ att_id: data.revealAtt });
       else if (el.matches("[data-choice-custom]")) {
-        if (!el.disabled) {
-          const mid = Number(el.dataset.choiceCustom);
-          const msg = (state.messages || []).find(m => m.id === mid);
-          if (msg && !isChoiceLocked(msg)) {
-            choiceFocus = null;
-            applyChoiceHighlight();
-            focusGroupComposer();
-          }
-        }
+        if (!el.disabled) chooseCustomInput(Number(el.dataset.choiceCustom));
       }
       else if (el.matches(".choice-btn[data-choice-idx]")) {
         if (!el.disabled) await selectChoice(Number(el.dataset.choiceMsg), Number(el.dataset.choiceIdx));

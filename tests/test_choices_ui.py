@@ -118,6 +118,51 @@ def test_extract_choices_bar_json_limits_and_code_protection():
     assert extract_choices("2. 从二开始\n3. 只有两条", goal_signal="need_user")[1] == []
 
 
+def test_code_protection_supports_double_backticks_and_tilde_fences():
+    double = "示例 ``[[NEED_USER]]`` 与 ``[[GOAL_DONE]]`` 都只是举例"
+    assert extract_goal_signal(double) == (double, None)
+
+    tilde = "说明：\n~~~md\n[[NEED_USER]] [[GOAL_DONE]]\n~~~\n正文"
+    cleaned, sig = extract_goal_signal(tilde)
+    assert sig is None and cleaned == tilde
+
+    mixed = "`单反引号 [[NEED_USER]]` 与 ``双反引号 [[GOAL_DONE]]`` 后\n[[NEED_USER]]"
+    cleaned, sig = extract_goal_signal(mixed)
+    assert sig == "need_user"
+    assert "`单反引号 [[NEED_USER]]`" in cleaned and "``双反引号 [[GOAL_DONE]]``" in cleaned
+
+    _, items = extract_choices("``[[CHOICES: A | B]]``\n~~~\n[[CHOICES: C | D]]\n~~~")
+    assert items == []
+    # Double-backtick span around real choices does not leak into parsed tags outside it.
+    cleaned, items = extract_choices("``[[CHOICES: 假 | 假2]]`` 真正选项如下\n[[CHOICES: 真 | 真2]]")
+    assert [i["label"] for i in items] == ["真", "真2"]
+    assert "``[[CHOICES: 假 | 假2]]``" in cleaned
+
+
+def test_fallback_choices_require_consecutive_increasing_lines_and_keep_inline_code():
+    # Reversed numbering cannot be re-ordered into a valid list.
+    assert extract_choices("2. 乙\n1. 甲", goal_signal="need_user")[1] == []
+    # Gap breaks the sequence; only one item -> no card.
+    assert extract_choices("1. 甲\n3. 丙", goal_signal="need_user")[1] == []
+    # Letter lists must start at A.
+    assert extract_choices("选项 B：乙\n选项 A：甲", goal_signal="need_user")[1] == []
+
+    # Separate paragraphs must not be merged into one dictionary of numbers.
+    _, items = extract_choices("1. 甲\n2. 乙\n\n1. 丙\n2. 丁", goal_signal="need_user")
+    assert [i["label"] for i in items] == ["甲", "乙"], items
+    # Non-option prose or a later non-consecutive item ends the list.
+    _, items = extract_choices("1. 甲\n2. 乙\n补充说明\n3. 丙", goal_signal="need_user")
+    assert [i["label"] for i in items] == ["甲", "乙"], items
+    _, items = extract_choices("1. 甲\n2. 乙\n4. 丁", goal_signal="need_user")
+    assert [i["label"] for i in items] == ["甲", "乙"], items
+
+    # Fenced code option-like lines are ignored.
+    assert extract_choices("```\n1. 甲\n2. 乙\n```", goal_signal="need_user")[1] == []
+    # Inline code inside an option label is preserved (not blanked out).
+    _, items = extract_choices("1. 跑 `pytest -q` 验证\n2. 直接合并", goal_signal="need_user")
+    assert [i["label"] for i in items] == ["跑 `pytest -q` 验证", "直接合并"], items
+
+
 def test_prompt_protocol_mentions_choices_tag():
     protocol = _build_goal_admin_protocol()
     assert "[[NEED_USER]]" in protocol
@@ -277,6 +322,13 @@ $("composerInput").value = "";
 $("modalBackdrop").hidden = false; assert.equal(choiceTakeoverContext(), null); $("modalBackdrop").hidden = true;
 $("inGroupSearchStrip").hidden = false; assert.equal(choiceTakeoverContext(), null); $("inGroupSearchStrip").hidden = true;
 pickerState.open = true; assert.equal(choiceTakeoverContext(), null); pickerState.open = false;
+// Staged attachments or a quote target are drafts too: takeover must yield to them.
+state.pendingAttachments = [{id: 1}];
+assert.equal(choiceTakeoverContext(), null, "staged attachment draft must win over option takeover");
+state.pendingAttachments = [];
+state.replyTo = {id: 5};
+assert.equal(choiceTakeoverContext(), null, "reply target draft must win over option takeover");
+state.replyTo = null;
 
 // 5) Clicking an option sends a normal human message (reply_to_id) and locks the DOM card.
 const buttons = [makeBtn("买A"), makeBtn("方案B"), makeBtn("✏️ 自定义输入…")];
@@ -315,6 +367,24 @@ choiceFocus = null;
   assert.equal(posts.length, 0);
   assert.equal(focusCalls.length, 1);
   assert.equal(choiceFocus, null);
+  assert.ok(choiceSkipped.has(12), "custom input must exit takeover just like Esc");
+
+  // 7b) Mouse path uses the same helper: choosing custom input must NOT let takeover
+  // resume (previously the next confirm hijacked the composer and sent option 1).
+  state.messages = [{id:14, sender_type:"agent", deleted:false, metadata:{choices:[
+    {label:"选项一", reply:"选一"}, {label:"选项二", reply:"选二"}]}}];
+  choiceSkipped.clear(); choiceFocus = null; posts.length = 0;
+  const beforeFocus = focusCalls.length;
+  chooseCustomInput(14);
+  assert.ok(choiceSkipped.has(14));
+  assert.equal(choiceFocus, null);
+  assert.equal(focusCalls.length, beforeFocus + 1);
+  assert.equal(choiceTakeoverContext(), null, "takeover must stay off after custom-input click");
+  assert.equal(activeChoiceMessage(), null);
+  // With no text draft, the next confirm does not send anything.
+  activateChoiceFocus();
+  await new Promise(r => setImmediate(r));
+  assert.equal(posts.length, 0, "confirm after custom-input click must not send an option");
 
   // 8) Submitting a real option through activateChoiceFocus posts reply_to_id.
   state.messages = [{id:13, sender_type:"agent", deleted:false, metadata:{choices:[
@@ -493,5 +563,6 @@ def test_choices_ui_static_contract():
     assert "renderChoiceCard(msg)" in src and "data-choice-card" in src
     assert "choice-btn[data-choice-idx]" in src and "data-choice-custom" in src
     assert "choiceTakeoverContext" in src and "moveChoiceFocus" in src
+    assert "chooseCustomInput(Number(el.dataset.choiceCustom))" in src
     assert "4KMCH" in src and "旋钮" in src
     assert ".choice-card" in css and ".choice-btn.is-active" in css and ".choice-rec" in css
