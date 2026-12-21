@@ -881,7 +881,8 @@
       try {
         const rows = await api(`/api/groups/${groupId}/runs`);
         if (seq !== runsSeq || state.currentGroupId !== groupId) return false;
-        state.runs = Array.isArray(rows) ? rows : [];
+        if (!Array.isArray(rows)) throw new Error("任务列表响应异常");
+        state.runs = rows;
         runsStatus.set(groupId, "ready");
         renderWork();
         renderRuns();

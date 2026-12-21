@@ -140,6 +140,13 @@ function reset() {
   await handleSmartStopOrRelay();
   assert.deepEqual(actions, [["/cancel-active", undefined]]);
 
+  // Known active SSE-merged run must win even while a refresh has status loading.
+  reset();
+  runsStatus.set("A", "loading");
+  state.runs = [{id:"r1", status:"running"}];
+  await handleSmartStopOrRelay();
+  assert.deepEqual(actions, [["/cancel-active", undefined]], "known active run cancels even while refreshing");
+
   // 2) No active runs + hop_limit -> continue relay (+6).
   reset();
   state.currentGroup = {pause_reason:"hop_limit", paused:true};
@@ -411,6 +418,22 @@ const renderRuns = () => renders.push("runs");
   assert.deepEqual(actions, [], "late old-group response must not act on new group");
   assert.deepEqual(state.runs, [], "old group response must not overwrite new group's runs");
   assert.equal(runsStatus.get("B"), "ready");
+
+  // Scenario 4: malformed (non-array) response must enter error state, never idle/ready;
+  // K4 waiting on it must not send PATCH paused.
+  actions.length = 0; notices.length = 0; pendingRequests.length = 0;
+  state.currentGroupId = "A"; loadedGroupId = "A";
+  state.currentGroup = {pause_reason:"none", paused:false};
+  state.runs = []; runsStatus.set("A", "loading"); runsInFlight = null;
+  const bad = loadRuns();
+  const pressBad = handleSmartStopOrRelay();
+  pendingRequests[0].resolve({});             // malformed non-array payload
+  assert.equal(await bad, false, "non-array response must not report success");
+  await pressBad;
+  assert.equal(runsStatus.get("A"), "error", "malformed response must enter error, not ready");
+  assert.deepEqual(actions, [], "malformed response must not be treated as empty/idle");
+  assert.equal(notices.length, 1, "one malformed-response toast");
+  assert.ok(notices[0][0].includes("异常"), notices[0][0]);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
@@ -429,5 +452,6 @@ def test_k4_static_contract():
     assert 'if (!$("workList").hidden) loadRuns();' not in src, "runs sync must not depend on the work pane"
     select_body = _section(src, "  async function selectGroup(", "  async function loadFiles(")
     assert 'if ($("view-runs").classList.contains("active")) loadRuns();' not in select_body
+    assert 'if (!Array.isArray(rows)) throw new Error("任务列表响应异常");' in src
     assert "if (runsInFlight && runsInFlight.groupId === groupId) return runsInFlight.promise;" in src
     assert "shortcutMigrationNotice" in src
