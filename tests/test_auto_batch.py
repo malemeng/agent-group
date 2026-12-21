@@ -605,6 +605,95 @@ def test_concurrent_timer_claim_then_extend_dispatches_once(tmp_path):
             sched.handle_new_message = orig_handle  # type: ignore[method-assign]
 
 
+def test_goal_resume_ignores_historical_auto_dispatch(tmp_path):
+    async def fail(req: RunRequest) -> RunResult:
+        return RunResult(ok=False, error_summary="boom", duration_ms=1)
+
+    app = _app(_settings(tmp_path, auto_debounce_ms=80, auto_max_wait_ms=300), {"_default": fail})
+    with TestClient(app) as client:
+        store = app.state.store
+        for action, body in (
+            ("resume", {"action": "resume"}),
+            ("extend", {"action": "extend", "add_rounds": 5}),
+        ):
+            gid = client.post("/api/groups", json={"name": f"历史派发-{action}"}).json()["id"]
+            client.patch(f"/api/groups/{gid}", json={"trigger_mode": "mention"})
+            msg = client.post(
+                f"/api/groups/{gid}/messages",
+                json={"content": "@agy 旧任务", "auto_dispatch": True},
+            ).json()["message"]
+            assert _wait_until(
+                lambda: any(
+                    r.trigger_msg_id == msg["id"] and r.status not in ("queued", "running")
+                    for r in store.list_runs(gid)
+                ),
+                timeout=2.5,
+            )
+            old_runs = store.list_runs(gid)
+            assert len(old_runs) == 1 and old_runs[0].status == "failed"
+
+            # The goal is attached after the old auto batch already dispatched (and failed).
+            store.set_group_goal(gid, "历史目标")
+            store.update_group(gid, GroupUpdate(admin_member_id="agy"))
+            store.update_goal_state(gid, goal_status="paused", paused=True)
+            res = client.post(f"/api/groups/{gid}/goal/control", json=body)
+            assert res.status_code == 200, res.text
+            assert _wait_until(
+                lambda: any(r.chain_id.startswith("goalctl-") for r in store.list_runs(gid)),
+                timeout=2.5,
+            ), f"{action}: historical failed run must not suppress the new resume dispatch"
+            goal_runs = [r for r in store.list_runs(gid) if r.chain_id.startswith("goalctl-")]
+            assert len(goal_runs) == 1 and goal_runs[0].member_id == "agy", \
+                [(r.chain_id, r.member_id) for r in goal_runs]
+
+
+def test_failed_goal_state_write_keeps_pending_timer(tmp_path):
+    async def ok(req: RunRequest) -> RunResult:
+        return RunResult(ok=True, text="收到", duration_ms=2)
+
+    # Long debounce keeps the timer sleeping while we inject the write failure.
+    app = _app(_settings(tmp_path, auto_debounce_ms=2500, auto_max_wait_ms=3500), {"_default": ok})
+    with TestClient(app) as client:
+        store = app.state.store
+        sched = app.state.scheduler
+        gid = client.post("/api/groups", json={"name": "写入失败保定时器"}).json()["id"]
+        store.set_group_goal(gid, "写失败目标")
+        store.update_group(gid, GroupUpdate(admin_member_id="agy"))
+        store.update_goal_state(gid, goal_status="paused", paused=True)
+        msg = client.post(
+            f"/api/groups/{gid}/messages",
+            json={"content": "@agy 等我", "auto_dispatch": True},
+        ).json()["message"]
+        assert gid in sched._auto_flush_tasks and not sched._auto_flush_tasks[gid].done()
+
+        orig_update = store.update_goal_state
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("injected write failure")
+
+        store.update_goal_state = boom  # type: ignore[method-assign]
+        try:
+            bad = client.post(f"/api/groups/{gid}/goal/control", json={"action": "resume"})
+            assert bad.status_code == 400, bad.text
+            assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 1
+            assert gid in sched._auto_flush_tasks and not sched._auto_flush_tasks[gid].done(), \
+                "failed state write must not cancel the healthy debounce timer"
+            assert store.list_runs(gid) == []
+        finally:
+            store.update_goal_state = orig_update  # type: ignore[method-assign]
+
+        # Once the write works again, resume flushes the still-pending batch exactly once.
+        res = client.post(f"/api/groups/{gid}/goal/control", json={"action": "resume"})
+        assert res.status_code == 200, res.text
+        assert _wait_until(
+            lambda: any(r.trigger_msg_id == msg["id"] for r in store.list_runs(gid)),
+            timeout=2.0,
+        )
+        assert len([r for r in store.list_runs(gid) if r.trigger_msg_id == msg["id"]]) == 1
+        assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0
+        assert gid not in sched._auto_flush_tasks
+
+
 def test_cancel_queued_before_never_resurrects_a_cancelled_handle(tmp_path):
     # Deterministic unit check for the narrow window where a queued run has cancel_event
     # set but its status has not flipped to cancelled yet.

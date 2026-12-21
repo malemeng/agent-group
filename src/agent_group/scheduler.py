@@ -119,6 +119,8 @@ class GroupScheduler:
         self._auto_group_locks: dict[str, asyncio.Lock] = {}
         # Last auto batch outcome: (trigger_msg_id, dispatched member ids), for concurrent resume checks.
         self._auto_last_result: dict[str, tuple[int, list[str]]] = {}
+        # Bumped on every claimed auto batch; goal resume/extend compares before/after lock.
+        self._auto_flush_gen: dict[str, int] = {}
 
     def _supports_kwarg(self, fn: Any, name: str) -> bool:
         try:
@@ -985,6 +987,7 @@ class GroupScheduler:
             except Exception:
                 logger.exception("Failed to publish group_updated after auto flush")
         self._auto_last_result[group_id] = (trigger.id, [r.member_id for r in runs])
+        self._auto_flush_gen[group_id] = self._auto_flush_gen.get(group_id, 0) + 1
         return list(runs)
 
     def cancel_auto_timer(self, group_id: str) -> None:
@@ -2086,10 +2089,15 @@ class GroupScheduler:
     ) -> dict[str, Any]:
         """Control an active or paused group goal: pause, resume, done, clear, or extend."""
         if action in ("resume", "extend"):
+            # Generation is read BEFORE waiting on the lock: if a concurrent timer flush claims
+            # and dispatches while we wait, the bumped generation proves it belongs to this call.
+            gen_before = self._auto_flush_gen.get(group_id, 0)
             # Serialize with the auto-batch timer: once this lock is held, any in-flight
             # auto flush has finished creating its runs and recorded its outcome.
             async with self._auto_group_lock(group_id):
-                return await self._control_goal_locked(group_id, action, add_rounds=add_rounds)
+                return await self._control_goal_locked(
+                    group_id, action, add_rounds=add_rounds, gen_before=gen_before
+                )
         return await self._control_goal_locked(group_id, action, add_rounds=add_rounds)
 
     async def _control_goal_locked(
@@ -2098,6 +2106,7 @@ class GroupScheduler:
         action: str,
         *,
         add_rounds: int = 60,
+        gen_before: int = 0,
     ) -> dict[str, Any]:
         group = self.store.get_group(group_id)
         if not group:
@@ -2120,11 +2129,6 @@ class GroupScheduler:
                 raise ValueError("已达到每个目标 2000 轮的上限")
         elif action not in ("pause", "done", "clear"):
             raise ValueError(f"不支持的操作: {action}")
-
-        if action in ("resume", "extend"):
-            # Clear a still-sleeping debounce timer now; in-flight flushes are serialized by
-            # the per-group lock and their outcome is read from _auto_last_result below.
-            self.cancel_auto_timer(group_id)
 
         if action == "pause":
             updated = self.store.update_goal_state(group_id, goal_status="paused", paused=True)
@@ -2173,6 +2177,10 @@ class GroupScheduler:
 
         if not updated:
             raise ValueError("群聊不存在")
+        if action in ("resume", "extend"):
+            # Only after the state write committed do we cancel a still-sleeping debounce
+            # timer: a failed write must leave pending + timer intact.
+            self.cancel_auto_timer(group_id)
 
         sys_msg = self.store.append_message(
             group_id=group_id,
@@ -2189,13 +2197,15 @@ class GroupScheduler:
 
         flushed = await self._flush_auto_locked(group_id) if action in ("resume", "extend") else None
         flushed_members = {r.member_id for r in (flushed or [])}
-        if action in ("resume", "extend") and flushed is None:
-            # The per-group lock guarantees any concurrent timer flush has completed before
-            # we got here; consult its recorded outcome for the latest chat trigger.
-            recent = self.store.list_messages(group_id, limit=60)
-            candidate = next((m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"), None)
+        if (
+            action in ("resume", "extend")
+            and flushed is None
+            and self._auto_flush_gen.get(group_id, 0) != gen_before
+        ):
+            # A concurrent timer flush claimed and dispatched while we waited for the lock.
+            # Generation change (not message-id matching) distinguishes it from historical runs.
             last = self._auto_last_result.get(group_id)
-            if candidate is not None and last is not None and last[0] == candidate.id:
+            if last is not None:
                 flushed_members = set(last[1])
         # Any actual dispatch (even without the admin) satisfies the resume; only when nobody
         # was woken at all (no pending, or mention-mode batch with no @) do we fall back to
