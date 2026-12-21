@@ -107,7 +107,7 @@ assert.equal(loaded.openPicker, null);
 
 def test_k4_smart_dispatch_priority_and_guards():
     src = _app_js()
-    block = _section(src, "  const handleSmartStopOrRelay = () => {", "  const saveShortcuts = () => {")
+    block = _section(src, "  const handleSmartStopOrRelay = async () => {", "  const saveShortcuts = () => {")
     program = r"""
 const assert = require("node:assert/strict");
 let actions = [], notices = [];
@@ -115,8 +115,7 @@ let pendingGroupId = null, loadedGroupId = "A";
 const locks = new Set();
 const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
 const runsStatus = new Map();
-let loads = 0;
-const loadRuns = () => { loads++; };
+const loadRuns = () => Promise.resolve(true);
 const groupAction = (path, body) => actions.push([path, body]);
 const showToast = (...a) => notices.push(a);
 """ + block + r"""
@@ -126,84 +125,65 @@ function reset() {
   state.currentGroup = {pause_reason:"none", paused:false};
   state.runs = [];
   runsStatus.clear(); runsStatus.set("A", "ready");
-  loads = 0;
 }
-// 0) Readiness gate: unknown/loading/error run state must query/toast, never pause/continue
-//    or cancel based on a stale/cleared list.
-reset(); runsStatus.set("A", "loading"); state.currentGroup.pause_reason = "none";
-handleSmartStopOrRelay();
-assert.deepEqual(actions, [], "loading state must not trigger pause toggle");
-assert.equal(loads, 0, "already loading: do not duplicate GET");
-assert.ok(notices.at(-1)[0].includes("同步"), notices.at(-1)[0]);
-reset(); runsStatus.set("A", "error");
-handleSmartStopOrRelay();
-assert.deepEqual(actions, [], "error state must not pause/continue");
-assert.equal(loads, 1, "error state triggers a fresh query");
-assert.ok(notices.at(-1)[0].includes("同步"), notices.at(-1)[0]);
-reset(); runsStatus.delete("A");
-handleSmartStopOrRelay();
-assert.deepEqual(actions, []);
-assert.equal(loads, 1, "missing state triggers a query");
-reset(); runsStatus.set("A", "loading"); state.currentGroup.pause_reason = "hop_limit";
-handleSmartStopOrRelay();
-assert.deepEqual(actions, [], "unknown state must not continue relay either");
-
-// 1) Active/queued runs -> cancel this round (even when pause_reason is none).
-reset();
-state.runs = [{status:"running"}];
-handleSmartStopOrRelay();
-assert.deepEqual(actions, [["/cancel-active", undefined]]);
-assert.equal(notices.length, 0);
-
-reset();
-state.currentGroup.pause_reason = "manual";
-state.runs = [{status:"queued"}, {status:"running"}];
-handleSmartStopOrRelay();
-assert.deepEqual(actions, [["/cancel-active", undefined]]);
-
-// 2) No active runs + hop_limit -> continue relay (+6).
-reset();
-state.currentGroup = {pause_reason:"hop_limit", paused:true};
-handleSmartStopOrRelay();
-assert.deepEqual(actions, [["/continue-relay?add_hops=6", undefined]]);
-
-// 3) none/manual -> toggle pause relay with the opposite paused flag.
-reset();
-state.currentGroup = {pause_reason:"none", paused:false};
-handleSmartStopOrRelay();
-assert.deepEqual(actions, [["", {paused:true}]]);
-reset();
-state.currentGroup = {pause_reason:"manual", paused:true};
-handleSmartStopOrRelay();
-assert.deepEqual(actions, [["", {paused:false}]]);
-
-// 4) waiting_user / goal_paused -> toast only, never mutate group state.
-for (const reason of ["waiting_user", "goal_paused"]) {
+(async () => {
+  // 1) Active/queued runs -> cancel this round (even when pause_reason is none).
   reset();
-  state.currentGroup = {pause_reason:reason, paused:true};
-  handleSmartStopOrRelay();
-  assert.deepEqual(actions, [], reason + " must not call groupAction");
-  assert.equal(notices.length, 1);
-  assert.ok(notices[0][0].includes(reason), notices[0][0]);
-  assert.ok(notices[0][0].includes("无需"), notices[0][0]);
-}
+  state.runs = [{status:"running"}];
+  await handleSmartStopOrRelay();
+  assert.deepEqual(actions, [["/cancel-active", undefined]]);
+  assert.equal(notices.length, 0);
 
-// 5) Guards: locked group / loading switch / no group -> completely silent no-op.
-reset();
-state.runs = [{status:"running"}];
-locks.add("A");
-handleSmartStopOrRelay();
-assert.deepEqual(actions, []); assert.equal(notices.length, 0);
-reset();
-state.runs = [{status:"running"}];
-pendingGroupId = "B";
-handleSmartStopOrRelay();
-assert.deepEqual(actions, []); assert.equal(notices.length, 0);
-reset();
-loadedGroupId = "B";
-state.runs = [{status:"running"}];
-handleSmartStopOrRelay();
-assert.deepEqual(actions, []); assert.equal(notices.length, 0);
+  reset();
+  state.currentGroup.pause_reason = "manual";
+  state.runs = [{status:"queued"}, {status:"running"}];
+  await handleSmartStopOrRelay();
+  assert.deepEqual(actions, [["/cancel-active", undefined]]);
+
+  // 2) No active runs + hop_limit -> continue relay (+6).
+  reset();
+  state.currentGroup = {pause_reason:"hop_limit", paused:true};
+  await handleSmartStopOrRelay();
+  assert.deepEqual(actions, [["/continue-relay?add_hops=6", undefined]]);
+
+  // 3) none/manual -> toggle pause relay with the opposite paused flag.
+  reset();
+  state.currentGroup = {pause_reason:"none", paused:false};
+  await handleSmartStopOrRelay();
+  assert.deepEqual(actions, [["", {paused:true}]]);
+  reset();
+  state.currentGroup = {pause_reason:"manual", paused:true};
+  await handleSmartStopOrRelay();
+  assert.deepEqual(actions, [["", {paused:false}]]);
+
+  // 4) waiting_user / goal_paused -> toast only, never mutate group state.
+  for (const reason of ["waiting_user", "goal_paused"]) {
+    reset();
+    state.currentGroup = {pause_reason:reason, paused:true};
+    await handleSmartStopOrRelay();
+    assert.deepEqual(actions, [], reason + " must not call groupAction");
+    assert.equal(notices.length, 1);
+    assert.ok(notices[0][0].includes(reason), notices[0][0]);
+    assert.ok(notices[0][0].includes("无需"), notices[0][0]);
+  }
+
+  // 5) Guards: locked group / loading switch / no group -> completely silent no-op.
+  reset();
+  state.runs = [{status:"running"}];
+  locks.add("A");
+  await handleSmartStopOrRelay();
+  assert.deepEqual(actions, []); assert.equal(notices.length, 0);
+  reset();
+  state.runs = [{status:"running"}];
+  pendingGroupId = "B";
+  await handleSmartStopOrRelay();
+  assert.deepEqual(actions, []); assert.equal(notices.length, 0);
+  reset();
+  loadedGroupId = "B";
+  state.runs = [{status:"running"}];
+  await handleSmartStopOrRelay();
+  assert.deepEqual(actions, []); assert.equal(notices.length, 0);
+})().catch(e => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
 
@@ -299,7 +279,7 @@ assert.deepEqual(cycleCalls, [-1]);
 def test_k4_sees_runs_while_work_tab_hidden():
     src = _app_js()
     run_handler = _section(src, '    es.addEventListener("run_updated", (e) => {', '    es.addEventListener("file_added"')
-    smart_handler = _section(src, "  const handleSmartStopOrRelay = () => {", "  const saveShortcuts = () => {")
+    smart_handler = _section(src, "  const handleSmartStopOrRelay = async () => {", "  const saveShortcuts = () => {")
     program = r"""
 const assert = require("node:assert/strict");
 const nodes = {};
@@ -326,6 +306,7 @@ function registerHandlers() {
 }
 """ + smart_handler + r"""
 registerHandlers();
+(async () => {
 assert.equal(typeof callbacks.run_updated, "function");
 // A running event arrives while the 工作 tab is hidden: state.runs must still be updated
 // (optimistically + refreshed) so K4 knows there is an in-flight task.
@@ -334,7 +315,7 @@ assert.equal(state.runs.length, 1);
 assert.equal(state.runs[0].status, "running");
 assert.equal(loads.length, 1, "run list refresh must not depend on the work pane being visible");
 assert.ok(renders.includes("work") && renders.includes("runs"));
-handleSmartStopOrRelay();
+await handleSmartStopOrRelay();
 assert.deepEqual(actions, [["/cancel-active", undefined]], "K4 must cancel active runs, not toggle pause");
 // Terminal event updates the same entry in place.
 callbacks.run_updated({data: JSON.stringify({id:"r1", group_id:"A", member_id:"agy", status:"succeeded"})});
@@ -345,14 +326,15 @@ loads.length = 0;
 callbacks.run_updated({data: JSON.stringify({id:"r2", group_id:"B", status:"running"})});
 assert.equal(state.runs.length, 1);
 assert.equal(loads.length, 0);
+})().catch(e => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
 
 
 def test_k4_waits_for_runs_after_group_switch_and_on_get_failure():
     src = _app_js()
-    load_block = _section(src, "  async function loadRuns() {", "  // ── Natural conversation")
-    smart_handler = _section(src, "  const handleSmartStopOrRelay = () => {", "  const saveShortcuts = () => {")
+    load_block = _section(src, "  function loadRuns() {", "  // ── Natural conversation")
+    smart_handler = _section(src, "  const handleSmartStopOrRelay = async () => {", "  const saveShortcuts = () => {")
     program = r"""
 const assert = require("node:assert/strict");
 const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
@@ -360,6 +342,7 @@ let pendingGroupId = null, loadedGroupId = "A";
 const locks = new Set();
 let runsSeq = 0;
 const runsStatus = new Map();
+let runsInFlight = null;
 const actions = [], notices = [], renders = [];
 const pendingRequests = [];
 const api = (url) => new Promise((resolve, reject) => pendingRequests.push({url, resolve, reject}));
@@ -369,43 +352,65 @@ const renderWork = () => renders.push("work");
 const renderRuns = () => renders.push("runs");
 """ + load_block + smart_handler + r"""
 (async () => {
-  // Right after switching group the list is cleared and GET /runs is still pending.
+  // Scenario 1: switch cleared runs, GET /runs still pending. K4 awaits/reuses that request,
+  // never sends PATCH paused in the meantime; when running arrives it cancels.
   state.runs = [];
   runsStatus.set("A", "loading");
-  handleSmartStopOrRelay();
-  assert.deepEqual(actions, [], "unknown run state must NOT toggle pause");
-
-  // loadRuns keeps status loading until the response lands.
   const loading = loadRuns();
-  assert.equal(runsStatus.get("A"), "loading");
-  handleSmartStopOrRelay();
-  assert.deepEqual(actions, []);
-  assert.ok(notices.length >= 1 && notices.at(-1)[0].includes("同步"));
-  pendingRequests[0].resolve([{id:"r1", member_id:"agy", status:"running"}]);
-  await loading;
-  assert.equal(runsStatus.get("A"), "ready");
-  assert.equal(state.runs.length, 1);
-  handleSmartStopOrRelay();
-  assert.deepEqual(actions, [["/cancel-active", undefined]], "ready state with running task cancels");
-
-  // GET failure -> status error; K4 only surfaces a toast and retries the query, never pauses.
-  actions.length = 0; notices.length = 0; pendingRequests.length = 0;
-  state.currentGroup = {pause_reason:"none", paused:false};
-  const failing = loadRuns();
-  pendingRequests[0].reject(new Error("offline"));
-  await failing;
-  assert.equal(runsStatus.get("A"), "error");
-  assert.ok(notices.at(-1)[0].includes("offline"));
-  actions.length = 0; notices.length = 0; pendingRequests.length = 0;
-  handleSmartStopOrRelay();
-  assert.deepEqual(actions, [], "error state must never trigger pause/continue");
-  assert.equal(pendingRequests.length, 1, "error state must retry the runs query");
-  assert.ok(notices.at(-1)[0].includes("同步"));
-
-  // While that retry is loading, a second K4 press stays inert (no duplicate request).
-  handleSmartStopOrRelay();
   assert.equal(pendingRequests.length, 1);
+  const press = handleSmartStopOrRelay();
+  await Promise.resolve();
+  assert.deepEqual(actions, [], "must not PATCH pause while GET is pending");
+  assert.equal(pendingRequests.length, 1, "K4 must reuse the in-flight query");
+  pendingRequests[0].resolve([{id:"r1", member_id:"agy", status:"running"}]);
+  assert.equal(await loading, true, "loadRuns returns true on success");
+  await press;
+  assert.equal(runsStatus.get("A"), "ready");
+  assert.deepEqual(actions, [["/cancel-active", undefined]], "after running list arrives K4 cancels");
+  assert.ok(renders.includes("work") && renders.includes("runs"));
+
+  // Scenario 2: GET failure -> single toast from loadRuns, no pause/continue, no double toast.
+  actions.length = 0; notices.length = 0; pendingRequests.length = 0;
+  state.runs = []; state.currentGroup = {pause_reason:"none", paused:false};
+  const failing = loadRuns();
+  const pressFail = handleSmartStopOrRelay();
+  pendingRequests[0].reject(new Error("offline"));
+  assert.equal(await failing, false, "loadRuns returns false on failure");
+  await pressFail;
+  assert.equal(runsStatus.get("A"), "error");
+  assert.deepEqual(actions, [], "failed query must not trigger pause/continue");
+  assert.equal(notices.length, 1, "exactly one failure toast (no double toast)");
+  assert.ok(notices[0][0].includes("offline"), notices[0][0]);
+  // Next K4 press starts a fresh query and still refuses to act if it fails.
+  pendingRequests.length = 0; notices.length = 0; actions.length = 0;
+  const retry = handleSmartStopOrRelay();
+  assert.equal(pendingRequests.length, 1, "error state starts a fresh query");
+  pendingRequests[0].reject(new Error("offline2"));
+  await retry;
   assert.deepEqual(actions, []);
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0][0].includes("offline2"), notices[0][0]);
+
+  // Scenario 3: group switch while the old group's GET is in flight. The late response and
+  // the pending K4 press must never mutate/act on the new group.
+  actions.length = 0; notices.length = 0; pendingRequests.length = 0;
+  state.currentGroupId = "A"; loadedGroupId = "A";
+  state.currentGroup = {pause_reason:"none", paused:false};
+  state.runs = []; runsStatus.set("A", "loading"); runsInFlight = null;
+  const pA = loadRuns();                      // old group A request pending
+  const pressOld = handleSmartStopOrRelay();  // K4 awaiting A's query
+  await Promise.resolve();
+  // Simulate selectGroup commit for group B: bump seq, drop in-flight, reset runs/status.
+  runsSeq++; runsInFlight = null;
+  state.currentGroupId = "B"; loadedGroupId = "B";
+  state.currentGroup = {pause_reason:"none", paused:false};
+  state.runs = []; runsStatus.set("B", "ready");
+  pendingRequests[0].resolve([{id:"rA", status:"running"}]);   // A answers late
+  assert.equal(await pA, false, "stale group response reports failure");
+  await pressOld;
+  assert.deepEqual(actions, [], "late old-group response must not act on new group");
+  assert.deepEqual(state.runs, [], "old group response must not overwrite new group's runs");
+  assert.equal(runsStatus.get("B"), "ready");
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
@@ -416,9 +421,13 @@ def test_k4_static_contract():
     src = (root / "app.js").read_text("utf8")
     assert "smartStopOrRelay" in src and "智能打断 / 接力（K4）" in src
     assert "handleSmartStopOrRelay" in src
+    assert "const handleSmartStopOrRelay = async () => {" in src
     assert 'groupAction("/cancel-active")' in src
     assert '"/continue-relay?add_hops=6"' in src
     assert "切群弹窗（可选，默认未绑定）" in src
     assert "K4（Ctrl+Alt+Shift+O）" in src and "智能打断 / 接力" in src
     assert 'if (!$("workList").hidden) loadRuns();' not in src, "runs sync must not depend on the work pane"
+    select_body = _section(src, "  async function selectGroup(", "  async function loadFiles(")
+    assert 'if ($("view-runs").classList.contains("active")) loadRuns();' not in select_body
+    assert "if (runsInFlight && runsInFlight.groupId === groupId) return runsInFlight.promise;" in src
     assert "shortcutMigrationNotice" in src

@@ -617,6 +617,7 @@
 
   let searchSeq = 0;
   const runsStatus = new Map(); // groupId -> "loading" | "ready" | "error" (task state readiness)
+  let runsInFlight = null; // { groupId, seq, promise } so K4 can await an already-running load
   function resizeComposer() {
     if (globalThis.CSS?.supports?.("field-sizing", "content")) return;
     const input = $("composerInput");
@@ -826,13 +827,13 @@
     state.currentGroupId = groupId;
     ++filesSeq;
     ++runsSeq;
+    runsInFlight = null;
     runsStatus.set(groupId, "loading");
     state.files = [];
     state.runs = [];
     renderCabinet();
     renderRuns();
     if ($("view-files").classList.contains("active")) loadFiles();
-    if ($("view-runs").classList.contains("active")) loadRuns();
     $("newMessagesBtn").hidden = true;
     closeComposerMenus();
     if (composerEl) composerEl.readOnly = false;
@@ -870,24 +871,33 @@
     }
   }
 
-  async function loadRuns() {
-    if (!state.currentGroupId) return;
+  function loadRuns() {
+    if (!state.currentGroupId) return Promise.resolve(false);
     const groupId = state.currentGroupId;
+    if (runsInFlight && runsInFlight.groupId === groupId) return runsInFlight.promise;
     const seq = ++runsSeq;
     runsStatus.set(groupId, "loading");
-    try {
-      const rows = await api(`/api/groups/${groupId}/runs`);
-      if (seq !== runsSeq || state.currentGroupId !== groupId) return;
-      state.runs = Array.isArray(rows) ? rows : [];
-      runsStatus.set(groupId, "ready");
-      renderWork();
-      renderRuns();
-    } catch (err) {
-      if (seq === runsSeq && state.currentGroupId === groupId) {
-        runsStatus.set(groupId, "error");
-        showToast(err.message, "error");
+    const promise = (async () => {
+      try {
+        const rows = await api(`/api/groups/${groupId}/runs`);
+        if (seq !== runsSeq || state.currentGroupId !== groupId) return false;
+        state.runs = Array.isArray(rows) ? rows : [];
+        runsStatus.set(groupId, "ready");
+        renderWork();
+        renderRuns();
+        return true;
+      } catch (err) {
+        if (seq === runsSeq && state.currentGroupId === groupId) {
+          runsStatus.set(groupId, "error");
+          showToast(err.message, "error");
+        }
+        return false;
+      } finally {
+        if (runsInFlight && runsInFlight.seq === seq) runsInFlight = null;
       }
-    }
+    })();
+    runsInFlight = { groupId, seq, promise };
+    return promise;
   }
 
   // ── Natural conversation: server-side auto batching hint (no buttons, no locks) ──
@@ -2620,21 +2630,25 @@
     } catch {}
     return out;
   };
-  const handleSmartStopOrRelay = () => {
+  const handleSmartStopOrRelay = async () => {
     const id = state.currentGroupId;
     if (!id || pendingGroupId || loadedGroupId !== id) return;
     if (locks.has(id)) return;
-    const runState = runsStatus.get(id);
-    if (runState !== "ready") {
-      // Task list unknown (just switched / GET pending / previous GET failed): never
-      // guess between cancel/continue/pause. Query first and ask for another press.
-      if (runState !== "loading") loadRuns();
-      showToast("任务状态尚未同步完成，请稍后再按 K4");
-      return;
+    let group = state.currentGroup || {};
+    let reason = group.pause_reason;
+    let activeRuns = (state.runs || []).some(r => r.status === "queued" || r.status === "running");
+    if (!(activeRuns && reason != null && reason !== "")) {
+      // Unknown run list after a switch (or after a failed refresh): await/reuse the query
+      // instead of guessing. A group change during the wait abandons the old K4 press.
+      if (runsStatus.get(id) !== "ready") {
+        const ok = await loadRuns();
+        if (state.currentGroupId !== id || pendingGroupId || loadedGroupId !== id || locks.has(id)) return;
+        if (!ok || runsStatus.get(id) !== "ready") return; // loadRuns already toasted the failure
+      }
+      group = state.currentGroup || {};
+      reason = group.pause_reason;
+      activeRuns = (state.runs || []).some(r => r.status === "queued" || r.status === "running");
     }
-    const group = state.currentGroup || {};
-    const reason = group.pause_reason;
-    const activeRuns = (state.runs || []).some(r => r.status === "queued" || r.status === "running");
     if (activeRuns && reason != null && reason !== "") {
       groupAction("/cancel-active");
       return;
