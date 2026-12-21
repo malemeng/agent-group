@@ -2534,13 +2534,14 @@
     "CapsLock", "NumLock", "ScrollLock"
   ]);
   const SHORTCUT_DEFS = [
-    { id: "openPicker", label: "切群弹窗（K4）", scope: "全局", def: { ctrl: true, alt: true, shift: true, meta: false, code: "KeyO" } },
+    { id: "openPicker", label: "切群弹窗（可选，默认未绑定）", scope: "全局", def: null },
     { id: "prevGroup", label: "上一群（旋钮左）", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "BracketLeft" } },
     { id: "nextGroup", label: "下一群（旋钮右）", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "BracketRight" } },
     { id: "newGroup", label: "新建群聊", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "KeyN" } },
     { id: "focusComposer", label: "聚焦输入框（旋钮按下）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "KeyI" } },
     { id: "sendMessage", label: "发送消息（K2）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "Enter" } },
-    { id: "nudgeAdmin", label: "催更管理员（K3）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "KeyG" } }
+    { id: "nudgeAdmin", label: "催更管理员（K3）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "KeyG" } },
+    { id: "smartStopOrRelay", label: "智能打断 / 接力（K4）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "KeyO" } }
   ];
   const isFunctionKey = (code) => /^F([1-9]|1[0-9]|2[0-4])$/.test(String(code || ""));
   const isBrowserRiskFKey = (b) => !!b && !b.ctrl && !b.alt && !b.shift && !b.meta && /^F([1-9]|1[0-2])$/.test(b.code);
@@ -2555,7 +2556,7 @@
   };
   const cloneDefaultShortcuts = () => {
     const out = {};
-    for (const d of SHORTCUT_DEFS) out[d.id] = { ...d.def };
+    for (const d of SHORTCUT_DEFS) out[d.id] = d.def ? { ...d.def } : null;
     return out;
   };
   const loadShortcuts = () => {
@@ -2570,8 +2571,42 @@
         const norm = normalizeBinding(parsed[d.id]);
         if (norm !== undefined) out[d.id] = norm;
       }
+      // Migration: older saves bound openPicker to K4 (Ctrl+Alt+Shift+O). Move that binding
+      // to the new smart stop/relay action and leave the group picker unbound by default.
+      const hasSmart = Object.prototype.hasOwnProperty.call(parsed, "smartStopOrRelay");
+      const oldOpen = Object.prototype.hasOwnProperty.call(parsed, "openPicker")
+        ? normalizeBinding(parsed.openPicker)
+        : undefined;
+      if (
+        !hasSmart && oldOpen &&
+        oldOpen.ctrl && oldOpen.alt && oldOpen.shift && !oldOpen.meta && oldOpen.code === "KeyO"
+      ) {
+        out.openPicker = null;
+        out.smartStopOrRelay = { ctrl: true, alt: true, shift: true, meta: false, code: "KeyO" };
+      }
     } catch {}
     return out;
+  };
+  const handleSmartStopOrRelay = () => {
+    const id = state.currentGroupId;
+    if (!id || pendingGroupId || loadedGroupId !== id) return;
+    if (locks.has(id)) return;
+    const group = state.currentGroup || {};
+    const reason = group.pause_reason;
+    const activeRuns = (state.runs || []).some(r => r.status === "queued" || r.status === "running");
+    if (activeRuns && reason != null && reason !== "") {
+      groupAction("/cancel-active");
+      return;
+    }
+    if (reason === "hop_limit") {
+      groupAction("/continue-relay?add_hops=6");
+      return;
+    }
+    if (["none", "manual"].includes(reason)) {
+      groupAction("", { paused: !group.paused });
+      return;
+    }
+    showToast(`当前状态（${reason || "未知"}）无需打断或接力`);
   };
   const saveShortcuts = () => {
     try { localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(shortcuts)); } catch {}
@@ -2643,6 +2678,7 @@
         </div>
         ${shortcutHint ? `<div class="shortcuts-hint">${esc(shortcutHint)}</div>` : ""}
         <div class="shortcuts-hint">4KMCH：出现「等待群主拍板」选项卡片时，旋钮左/右或卡片滚轮切换选项，旋钮按下/K2 确认，Esc 暂跳过；输入框有草稿时优先按原逻辑处理草稿。</div>
+        <div class="shortcuts-hint">K4（Ctrl+Alt+Shift+O）默认「智能打断 / 接力」：有在途/排队任务时打断本轮，达到接力上限时继续接力 +6，其余 none/manual 状态切换暂停/恢复；原「切群弹窗」保留在下方可自行绑定。</div>
         <div class="shortcuts-list">
           ${SHORTCUT_DEFS.map((d) => {
             const b = shortcuts[d.id];
@@ -4936,6 +4972,17 @@
           moveChoiceFocus((e.key === "ArrowUp" || e.key === "ArrowLeft") ? -1 : 1);
           return;
         }
+      }
+      if (action === "smartStopOrRelay") {
+        if (
+          isChatViewActive() && $("modalBackdrop").hidden && !pickerState.open && !isSearchOpen() &&
+          !pendingGroupId && !!state.currentGroupId && loadedGroupId === state.currentGroupId &&
+          !locks.has(state.currentGroupId)
+        ) {
+          e.preventDefault(); e.stopPropagation();
+          handleSmartStopOrRelay();
+        }
+        return;
       }
       if (action === "openPicker") { e.preventDefault(); e.stopPropagation(); openGroupPicker(); return; }
       if (choiceMsg && (action === "prevGroup" || action === "nextGroup")) {
