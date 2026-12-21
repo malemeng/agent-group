@@ -266,6 +266,7 @@ class MessageCreate(BaseModel):
     local_file_paths: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     defer_dispatch: bool = False  # "continuous speech": persist + show, dispatch later as one batch
+    auto_dispatch: bool = False  # human chat: server-side debounce batch (auto claims only)
 
 
 class MessageUpdate(BaseModel):

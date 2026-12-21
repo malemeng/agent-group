@@ -168,8 +168,7 @@
           <textarea id="composerInput" aria-label="输入消息" placeholder="输入消息… 可 @agy @dsh @codex @qoder 或 @all，支持拖拽文件 / Ctrl+V 粘贴截图 / 直接贴本机路径"></textarea>
           <div class="composer-footer">
             <span class="composer-hint">Enter 发送 · Shift+Enter 换行 · 右键气泡可引用/撤回/重跑</span>
-            <label class="batch-label"><input type="checkbox" id="batchMode">连续发言</label>
-            <button class="mini-btn" id="finishBatch" hidden>说完了，开始处理</button>
+            <span class="auto-batch-hint" id="autoBatchHint" hidden>等你补充…</span>
             <button class="qq-send-btn" id="sendBtn">发送</button>
           </div>
         </footer>

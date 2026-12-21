@@ -111,6 +111,10 @@ class GroupScheduler:
         self._summary_cooldown: dict[str, tuple[float, int]] = {}
         self._summary_backoff_until: dict[str, float] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._auto_flush_tasks: dict[str, asyncio.Task[None]] = {}
+        self._auto_inflight: set[asyncio.Task[None]] = set()
+        self._auto_window_start: dict[str, float] = {}
+        self._typing_until: dict[str, float] = {}
 
     def _supports_kwarg(self, fn: Any, name: str) -> bool:
         try:
@@ -813,6 +817,166 @@ class GroupScheduler:
                 handle.cancel_event.set()
                 requested.append(run_id)
         return requested
+
+    # ── Auto-batching ("natural conversation") ───────────────────────────────
+    def note_typing(self, group_id: str) -> None:
+        """Extend the quiet-window deadline while the owner is actively typing."""
+        self._typing_until[group_id] = time.monotonic() + max(0.0, self.settings.typing_hold_ms / 1000.0)
+
+    def schedule_auto_flush(self, group_id: str, *, immediate: bool = False) -> None:
+        """(Re)arm the per-group debounce task; the max-wait clock starts with the first message."""
+        now = time.monotonic()
+        self._auto_window_start.setdefault(group_id, now)
+        old = self._auto_flush_tasks.pop(group_id, None)
+        if old is not None and not old.done():
+            old.cancel()
+        delay = 0.0 if immediate else max(0.0, self.settings.auto_debounce_ms / 1000.0)
+        self._auto_flush_tasks[group_id] = self._spawn(self._auto_flush_loop(group_id, delay))
+
+    async def _auto_flush_loop(self, group_id: str, delay: float) -> None:
+        try:
+            debounce = max(0.0, self.settings.auto_debounce_ms / 1000.0)
+            cap_at = self._auto_window_start.get(group_id, time.monotonic()) + max(
+                debounce, self.settings.auto_max_wait_ms / 1000.0
+            )
+            wait = max(0.0, delay)
+            while True:
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                now = time.monotonic()
+                typing_until = self._typing_until.get(group_id, 0.0)
+                if now < cap_at and typing_until > now:
+                    wait = max(0.0, min(typing_until, cap_at) - time.monotonic())
+                    continue
+                break
+            # Leave the timer registry BEFORE flushing: a message sent while the batch is
+            # already being dispatched must arm a fresh timer, never cancel the in-flight flush.
+            self._auto_flush_tasks.pop(group_id, None)
+            self._auto_window_start.pop(group_id, None)
+            self._typing_until.pop(group_id, None)
+            current = asyncio.current_task()
+            if current is not None:
+                self._auto_inflight.add(current)
+            try:
+                await self._flush_auto(group_id)
+            finally:
+                if current is not None:
+                    self._auto_inflight.discard(current)
+        finally:
+            if self._auto_flush_tasks.get(group_id) is asyncio.current_task():
+                self._auto_flush_tasks.pop(group_id, None)
+                self._auto_window_start.pop(group_id, None)
+                self._typing_until.pop(group_id, None)
+
+    def cancel_queued_before(self, group_id: str, trigger_id: int) -> list[str]:
+        """Drop still-queued runs of older human triggers when a newer batch lands.
+
+        Returns their member ids so the caller can carry the @ mentions forward.
+        Running runs and agent-relay queues are deliberately untouched.
+        """
+        carried: list[str] = []
+        for run_id, handle in list(self._active_runs.items()):
+            if handle.group_id != group_id:
+                continue
+            run = self.store.get_run(run_id)
+            if not run or run.status != "queued" or run.trigger_msg_id is None:
+                continue
+            if run.trigger_msg_id >= trigger_id:
+                continue
+            trigger = self.store.get_message(run.trigger_msg_id)
+            if not trigger or trigger.sender_type != "human":
+                continue
+            handle.cancel_event.set()
+            if handle.member_id not in carried:
+                carried.append(handle.member_id)
+        return carried
+
+    async def _flush_auto(self, group_id: str) -> None:
+        """Claim auto-flagged pending messages and dispatch them as one batch."""
+        try:
+            claimed, blocked = self.store.claim_deferred(group_id, auto_only=True)
+        except Exception:
+            logger.exception("Auto batch claim failed for group %s", group_id)
+            return
+        if blocked or not claimed:
+            # Paused groups keep the batch pending; a later resume/unpause re-arms the flush.
+            return
+        trigger = claimed[-1]
+        carried = self.cancel_queued_before(group_id, trigger.id)
+        union: list[str] = []
+        for item in claimed:
+            for mention in item.mentions:
+                if mention not in union:
+                    union.append(mention)
+        for member_id in carried:
+            if member_id not in union:
+                union.append(member_id)
+        extra = [m for m in union if m not in trigger.mentions]
+        try:
+            await self.handle_new_message(trigger, extra_mentions=extra)
+        except Exception as exc:
+            logger.warning("Message %s: auto batch dispatch failed err_type=%s", trigger.id, type(exc).__name__)
+            content = f"⚠️ 自动合批派发失败（消息 #{trigger.id}，{type(exc).__name__}）"
+            if carried:
+                content += "；已合并成员：" + " ".join(f"@{m}" for m in carried)
+            content += "。请在工作栏确认任务状态，或重发消息重试。"
+            try:
+                notice = self.store.append_message(
+                    group_id=group_id,
+                    sender_id="system",
+                    sender_type="system",
+                    msg_type="system",
+                    content=content,
+                    chain_id=f"autoerr-{uuid.uuid4().hex[:6]}",
+                    hop=0,
+                    metadata={
+                        "reason": "auto_dispatch_error",
+                        "trigger_msg_id": trigger.id,
+                        "carried_members": carried,
+                        "err_type": type(exc).__name__,
+                    },
+                )
+                await self.bus.publish("message", notice.model_dump(), group_id=group_id)
+            except Exception:
+                logger.exception("Failed to record auto dispatch error notice")
+        finally:
+            try:
+                fresh = self.store.get_group(group_id)
+                if fresh:
+                    await self.bus.publish("group_updated", fresh.model_dump(), group_id=group_id)
+            except Exception:
+                logger.exception("Failed to publish group_updated after auto flush")
+
+    def kick_auto_pending(self, group_id: str) -> bool:
+        """Flush auto-flagged pending messages now (e.g. after a manual pause was lifted)."""
+        pending = self.store.list_pending_deferred(group_id, auto_only=True)
+        if not pending:
+            return False
+        self.schedule_auto_flush(group_id, immediate=True)
+        return True
+
+    def resume_auto_pending_all(self) -> int:
+        """Startup recovery: re-arm debounce flushes for auto batches left pending by a restart."""
+        resumed = 0
+        for group in self.store.list_groups():
+            try:
+                if self.kick_auto_pending(group.id):
+                    resumed += 1
+            except Exception:
+                logger.exception("Failed to resume auto pending for group %s", group.id)
+        return resumed
+
+    async def shutdown_auto_flush(self) -> None:
+        tasks = [task for task in self._auto_flush_tasks.values() if not task.done()]
+        tasks += [task for task in self._auto_inflight if not task.done() and task not in tasks]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._auto_flush_tasks.clear()
+        self._auto_inflight.clear()
+        self._auto_window_start.clear()
+        self._typing_until.clear()
 
     async def trigger_admin_nudge(self, group_id: str) -> RunRecord | None:
         """Manually nudge the group admin to review the latest discussion and advance or conclude."""

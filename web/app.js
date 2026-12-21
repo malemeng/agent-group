@@ -789,12 +789,14 @@
       pendingGroupId = null;
       $("composerInput").readOnly = false;
       focusGroupComposer();
-      loadPendingDispatch(groupId);
+      refreshAutoHint(groupId);
       return;
     }
     clearTimeout(state.memberUpdatedTimer);
     state.memberUpdatedTimer = null;
     hideUnmentionedHint();
+    clearTimeout(autoHintTimer);
+    setAutoHint(false);
     const prevGroupId = state.currentGroupId;
     const composerEl = $("composerInput");
     const seq = ++groupSelectSeq;
@@ -844,7 +846,7 @@
     renderMessages(true);
     renderDrafts(true);
     updateTypingBar();
-    loadPendingDispatch(groupId);
+    refreshAutoHint(groupId);
     focusGroupComposer();
     if (hot) refreshSnapshot(entry).catch(err => {
       if (seq === groupSelectSeq) showToast("刷新失败：" + err.message, "error");
@@ -880,31 +882,49 @@
     }
   }
 
-  async function loadPendingDispatch(groupId) {
-    // Restore the "continuous speech" batch state after a reload or group switch.
-    const seq = (pendingSeq.get(groupId) || 0) + 1;
-    pendingSeq.set(groupId, seq);
+  // ── Natural conversation: server-side auto batching hint (no buttons, no locks) ──
+  let autoHintTimer = null;
+  let lastAutoSendAt = 0;
+  let lastTypingPingAt = 0;
+
+  function setAutoHint(visible) {
+    const el = $("autoBatchHint");
+    if (el) el.hidden = !visible;
+  }
+
+  async function refreshAutoHint(groupId) {
+    if (state.currentGroupId !== groupId) return;
+    clearTimeout(autoHintTimer);
     let res;
     try {
       res = await api(`/api/groups/${groupId}/pending-dispatch`);
     } catch {
-      // Older backend without the endpoint: keep whatever local batch state we have.
+      if (state.currentGroupId === groupId) setAutoHint(false);
       return;
     }
-    // A newer restore or a local send/dispatch happened meanwhile: this snapshot is stale.
-    if (pendingSeq.get(groupId) !== seq || state.currentGroupId !== groupId) return;
-    const ids = Array.isArray(res?.message_ids) ? res.message_ids : [];
-    const cur = batches.get(groupId);
-    if (ids.length) {
-      // Mutate the existing batch object IN PLACE: an in-flight send callback still
-      // holds that reference and decrements its own `sending` counter when it finishes.
-      const sent = Math.max(cur?.sent || 0, ids.length);
-      if (cur) { cur.sent = sent; cur.restored = true; }
-      else batches.set(groupId, { sent, sending: 0, restored: true });
-    } else if (cur?.restored && !cur.sending) {
-      batches.delete(groupId);
-    }
-    syncControls();
+    if (state.currentGroupId !== groupId) return;
+    const pendingAuto = Number(res?.auto_count || 0) > 0;
+    setAutoHint(pendingAuto);
+    if (pendingAuto) autoHintTimer = setTimeout(() => refreshAutoHint(groupId), 1200);
+  }
+
+  function noteAutoPending(groupId) {
+    lastAutoSendAt = Date.now();
+    if (state.currentGroupId !== groupId) return;
+    setAutoHint(true);
+    clearTimeout(autoHintTimer);
+    autoHintTimer = setTimeout(() => refreshAutoHint(groupId), 2200);
+  }
+
+  function sendTypingPing() {
+    const gid = state.currentGroupId;
+    if (!gid || pendingGroupId || loadedGroupId !== gid) return;
+    // Only extend a window that could still be open (max wait is 6s from the first send).
+    if (Date.now() - lastAutoSendAt > 6500) return;
+    const now = Date.now();
+    if (now - lastTypingPingAt < 1000) return;
+    lastTypingPingAt = now;
+    api(`/api/groups/${gid}/typing`, { method: "POST", body: "{}" }).catch(() => {});
   }
 
   async function loadAllMembers() {
@@ -2099,19 +2119,11 @@
     reportPostWarning(res);
   }
 
-  const batches = new Map(), locks = new Set(), stopping = new Set(), stoppingGroups = new Set();
-  // Per-group version for async pending-dispatch restores (stale snapshots are ignored).
-  const pendingSeq = new Map();
-  function bumpPendingSeq(groupId) { pendingSeq.set(groupId, (pendingSeq.get(groupId) || 0) + 1); }
+  const locks = new Set(), stopping = new Set(), stoppingGroups = new Set();
   const activeRun = r => ["queued","running"].includes(r.status);
   function syncControls() {
-    const id = state.currentGroupId, batch = batches.get(id);
+    const id = state.currentGroupId;
     const busy = locks.has(id), legacy = !state.currentGroup?.pause_reason;
-    $("batchMode").checked = !!batch;
-    $("batchMode").disabled = busy || legacy || !!batch?.sent || !!batch?.sending;
-    $("finishBatch").hidden = !batch;
-    $("finishBatch").disabled = busy || !batch?.sent || !!batch?.sending;
-    $("sendBtn").disabled = busy;
     $("stopRound").textContent = stoppingGroups.has(id) ? "正在停止…" : "打断本轮";
     $("stopRound").disabled = busy || legacy;
     $("togglePauseBtn").disabled = $("continueRelayBtn").disabled = busy;
@@ -2151,19 +2163,6 @@
           showToast("本轮已停止");
         }
         if (state.currentGroupId === id) loadRuns();
-      } else if (path === "/dispatch-pending") {
-        if (result.dispatch_error) throw new Error(result.dispatch_error);
-        if (result.blocked_reason === "paused") {
-          const pending = (result.message_ids || []).length;
-          const cur = batches.get(id);
-          if (cur) { cur.sent = Math.max(cur.sent || 0, pending); cur.restored = true; }
-          else batches.set(id, { sent: pending, sending: 0, restored: true });
-          showToast(`群已暂停，${pending} 句尚未派发；请先恢复接力`, "error", 5000);
-        } else {
-          batches.delete(id);
-          showToast("连续发言已提交");
-        }
-        bumpPendingSeq(id);
       }
     } catch (err) {
       showToast("操作失败：" + err.message, "error");
@@ -2210,8 +2209,6 @@
     // Never send while a group switch is still loading (composer still belongs to the previous group).
     if (pendingGroupId || loadedGroupId !== state.currentGroupId) return;
     const targetGroupId = state.currentGroupId;
-    if (locks.has(targetGroupId)) return;
-    const batch = batches.get(targetGroupId);
     const triggerMode = state.currentGroup?.trigger_mode || "smart";
     const input = $("composerInput");
     const rawValue = input.value;
@@ -2232,11 +2229,10 @@
     renderReplyBar();
     closeComposerMenus();
     let res;
-    if (batch) { batch.sending++; bumpPendingSeq(targetGroupId); syncControls(); }
     try {
       res = await api(`/api/groups/${targetGroupId}/messages`, {
         method: "POST",
-        body: JSON.stringify({ sender_id: "user", sender_type: "human", content, reply_to_id, attachment_ids, ...(batch ? {defer_dispatch: true} : {}) }),
+        body: JSON.stringify({ sender_id: "user", sender_type: "human", content, reply_to_id, attachment_ids, auto_dispatch: true }),
       });
     } catch (err) {
       const live = state.currentGroupId === targetGroupId && loadedGroupId === targetGroupId;
@@ -2248,20 +2244,15 @@
       if (!live || pendingGroupId) state.composerDrafts.set(targetGroupId, draft);
       showToast("发送失败：" + err.message, "error");
       return;
-    } finally {
-      if (batch) {
-        if (res) batch.sent++;
-        batch.sending--;
-        bumpPendingSeq(targetGroupId);
-        syncControls();
-      }
     }
     reportPostWarning(res);
-    if (batch || res?.dispatch_error) return;
+    if (res?.dispatch_error) return;
+    // Messages are visible immediately; the server merges this burst and wakes agents after
+    // a short quiet window. Only a plain text hint is shown — no buttons, no locks.
+    if (res?.deferred || res?.auto_dispatch) noteAutoPending(targetGroupId);
     if (
       triggerMode === "mention" &&
       !hasMention &&
-      !(res?.dispatched_runs?.length) &&
       state.currentGroupId === targetGroupId
     ) {
       showUnmentionedHint(targetGroupId, res?.message?.id || null, res?.message?.content || content);
@@ -4391,15 +4382,6 @@
     $("togglePauseBtn").onclick = () => groupAction("", {paused: !state.currentGroup.paused});
     $("continueRelayBtn").onclick = () => groupAction("/continue-relay?add_hops=6");
     $("stopRound").onclick = () => groupAction("/cancel-active");
-    $("batchMode").onchange = e => {
-      if (e.target.checked) {
-        hideUnmentionedHint();
-        batches.set(state.currentGroupId, {sent:0, sending:0});
-      } else batches.delete(state.currentGroupId);
-      bumpPendingSeq(state.currentGroupId);
-      syncControls();
-    };
-    $("finishBatch").onclick = () => groupAction("/dispatch-pending");
     function selectWork(on) {
       $("memberList").hidden = $("inviteMemberBtn").hidden = on;
       $("workList").hidden = !on;
@@ -4496,8 +4478,10 @@
     });
     $("composerInput").addEventListener("input", (e) => {
       resizeComposer();
+      sendTypingPing();
       if (e.target.value.endsWith("@")) showMentionPopover();
     });
+    $("composerInput").addEventListener("compositionupdate", () => sendTypingPing());
     $("composerInput").addEventListener("paste", async (e) => {
       const files = [...(e.clipboardData?.files || [])];
       if (files.length) {

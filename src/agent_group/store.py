@@ -1626,25 +1626,36 @@ class GroupStore:
         "COALESCE(json_extract(metadata_json, '$.deferred_dispatch'), 0) = 1 AND "
         "json_extract(metadata_json, '$.dispatched_at') IS NULL THEN 1 ELSE 0 END = 1"
     )
+    # Auto-batched messages carry an extra auto_dispatch flag so the debounce timer and
+    # startup recovery never flush legacy manual defer_dispatch drafts.
+    _AUTO_DEFERRED_WHERE = (
+        _DEFERRED_WHERE
+        + " AND CASE WHEN json_valid(metadata_json) THEN "
+        "COALESCE(json_extract(metadata_json, '$.auto_dispatch'), 0) ELSE 0 END = 1"
+    )
 
-    def list_pending_deferred(self, group_id: str) -> list[Message]:
+    def _deferred_clause(self, auto_only: bool) -> str:
+        return self._AUTO_DEFERRED_WHERE if auto_only else self._DEFERRED_WHERE
+
+    def list_pending_deferred(self, group_id: str, *, auto_only: bool = False) -> list[Message]:
         """Human messages saved with defer_dispatch=true and not yet claimed by a dispatch."""
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM messages WHERE {self._DEFERRED_WHERE} ORDER BY id ASC",
+                f"SELECT * FROM messages WHERE {self._deferred_clause(auto_only)} ORDER BY id ASC",
                 (group_id,),
             ).fetchall()
             return self._hydrate_messages(self._conn, rows)
 
-    def claim_deferred(self, group_id: str) -> tuple[list[Message], bool]:
+    def claim_deferred(self, group_id: str, *, auto_only: bool = False) -> tuple[list[Message], bool]:
         """Serialize pause check and claim across SQLite connections; empty calls are inert."""
+        clause = self._deferred_clause(auto_only)
         with self._tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             group = conn.execute("SELECT * FROM groups WHERE id=?", (group_id,)).fetchone()
             if not group:
                 return [], False
             rows = conn.execute(
-                f"SELECT * FROM messages WHERE {self._DEFERRED_WHERE} ORDER BY id",
+                f"SELECT * FROM messages WHERE {clause} ORDER BY id",
                 (group_id,),
             ).fetchall()
             blocked = self._row_to_group(group).pause_reason in ("manual", "goal_paused")
@@ -1654,7 +1665,7 @@ class GroupStore:
             now = utc_now()
             conn.execute(
                 "UPDATE messages SET metadata_json=json_set(metadata_json, "
-                "'$.dispatched_at', ?) WHERE " + self._DEFERRED_WHERE,
+                "'$.dispatched_at', ?) WHERE " + clause,
                 (now, group_id),
             )
             return self._hydrate_messages(conn, rows), False

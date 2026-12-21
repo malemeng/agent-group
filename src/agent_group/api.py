@@ -132,9 +132,21 @@ def create_app(
                     await bus.publish("group_updated", updated.model_dump(), group_id=gid)
         except Exception:
             logger.exception("orphan run recovery failed")
+        # Re-arm server-side debounce flushes for auto batches left pending by a restart.
+        # Legacy manual defer_dispatch batches are intentionally NOT auto-flushed.
+        try:
+            resumed = scheduler.resume_auto_pending_all()
+            if resumed:
+                logger.info("resumed auto pending batches for %d group(s)", resumed)
+        except Exception:
+            logger.exception("auto pending recovery failed")
         try:
             yield
         finally:
+            try:
+                await scheduler.shutdown_auto_flush()
+            except Exception:
+                logger.exception("auto flush shutdown failed")
             await scheduler.close_compactions()
             store.close()
 
@@ -265,6 +277,9 @@ def create_app(
         if not g:
             raise HTTPException(404, "群聊不存在")
         await bus.publish("group_updated", g.model_dump(), group_id=group_id)
+        if patch.paused is False:
+            # Manual pause lifted: auto-batched messages waiting in the quiet window can flow.
+            scheduler.kick_auto_pending(group_id)
         return g.model_dump()
 
     @app.delete("/api/groups/{group_id}")
@@ -418,6 +433,7 @@ def create_app(
         )
         await bus.publish("group_updated", g.model_dump(), group_id=group_id)
         await bus.publish("message", sys_msg.model_dump(), group_id=group_id)
+        scheduler.kick_auto_pending(group_id)
         dispatched_runs = []
         if paused_msg_id is not None:
             trigger_msg = store.get_message(paused_msg_id)
@@ -442,7 +458,16 @@ def create_app(
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
         pending = store.list_pending_deferred(group_id)
-        return {"message_ids": [m.id for m in pending], "count": len(pending)}
+        auto_count = sum(1 for m in pending if isinstance(m.metadata, dict) and m.metadata.get("auto_dispatch"))
+        return {"message_ids": [m.id for m in pending], "count": len(pending), "auto_count": auto_count}
+
+    @app.post("/api/groups/{group_id}/typing")
+    async def typing_ping(group_id: str):
+        """Lightweight heartbeat: while the owner is typing, extend the auto-batch quiet window."""
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        scheduler.note_typing(group_id)
+        return {"ok": True}
 
     @app.post("/api/groups/{group_id}/dispatch-pending")
     async def dispatch_pending(group_id: str):
@@ -932,12 +957,21 @@ def create_app(
 
         mentions = parse_mentions(content)
         chain_id = f"ch-{uuid.uuid4().hex[:8]}"
-        defer = payload.defer_dispatch
+        auto = bool(payload.auto_dispatch)
+        if auto and (payload.sender_type != "human" or payload.msg_type != "chat"):
+            raise HTTPException(400, "Only human chat messages can use auto_dispatch")
+        defer = payload.defer_dispatch or auto
         if defer and (payload.sender_type != "human" or payload.msg_type != "chat"):
             raise HTTPException(400, "Only human chat messages can be deferred")
-        meta = {k: v for k, v in payload.metadata.items() if k not in ("deferred_dispatch", "dispatched_at")}
+        meta = {
+            k: v
+            for k, v in payload.metadata.items()
+            if k not in ("deferred_dispatch", "dispatched_at", "auto_dispatch")
+        }
         if defer:
             meta["deferred_dispatch"] = True
+        if auto:
+            meta["auto_dispatch"] = True
 
         msg = store.append_message(
             group_id=group_id,
@@ -967,8 +1001,15 @@ def create_app(
             logger.warning("Message %s: live publication failed err_type=%s", msg.id, type(exc).__name__)
             result["publish_error"] = "message_publish_failed"
         if defer:
-            # "Continuous speech": visible in chat, but agents are woken by dispatch-pending.
+            # Visible in chat immediately; the server debounce timer (auto_dispatch) or an
+            # explicit dispatch-pending call wakes agents for the merged batch.
             result["deferred"] = True
+            if auto:
+                result["auto_dispatch"] = True
+                try:
+                    scheduler.schedule_auto_flush(group_id)
+                except Exception as exc:
+                    logger.warning("Message %s: schedule auto flush failed err_type=%s", msg.id, type(exc).__name__)
             return result
 
         try:

@@ -1,11 +1,35 @@
-"""P0 web seam checks: paused batch dispatch, cancel-active confirmation, pending restore."""
+"""Natural conversation UI seams: zero batch buttons, auto_dispatch sends, quiet-window hint."""
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
 
-def test_p0_web_seams():
+def test_no_continuous_speech_buttons_or_locks():
+    web = Path(__file__).parents[1] / "web"
+    html = (web / "index.html").read_text("utf8")
+    src = (web / "app.js").read_text("utf8")
+    # The old hard-lock checkbox and finish button are gone; only the send button remains.
+    for gone in ("batchMode", "finishBatch", "连续发言", "说完了"):
+        assert gone not in html, gone
+    footer = html[html.index('<div class="composer-footer">'):html.index("</footer>")]
+    assert '<input type="checkbox"' not in footer
+    assert footer.count("<button") == 1 and 'id="sendBtn"' in footer
+    # The only new affordance is a pure-text hint (no button, no click handler).
+    m = re.search(r'<span[^>]*id="autoBatchHint"[^>]*>([^<]*)</span>', footer)
+    assert m and m.group(1).strip() == "等你补充…", footer
+    assert "autoBatchHint" in src and "sendTypingPing" in src and "/typing" in src
+    assert "batchMode" not in src and "finishBatch" not in src and "loadPendingDispatch" not in src
+    assert "dispatch-pending" not in src and "defer_dispatch" not in src
+    # Sends go through the server-side auto-batcher; locks no longer swallow rapid messages.
+    assert "auto_dispatch: true" in src
+    send = src[src.index("  async function sendMessage"):src.index("  // ── Secondary Views")]
+    assert "locks.has(targetGroupId)" not in send
+    assert "batchMode" not in send and "finishBatch" not in send
+
+
+def test_auto_batch_ui_harness():
     src = (Path(__file__).parents[1] / "web/app.js").read_text("utf8")
 
     def section(start, end):
@@ -14,52 +38,91 @@ def test_p0_web_seams():
 
     program = r"""
 const assert = require("node:assert/strict");
+const realSetTimeout = global.setTimeout, realClearTimeout = global.clearTimeout;
 // Shorten only the 500ms cancel-confirmation waits so the timeout path runs instantly.
-const realSetTimeout = global.setTimeout;
 const setTimeout = (fn, ms) => realSetTimeout(fn, ms === 500 ? 0 : ms);
-const nodes = {}, notices = [], calls = [];
-const $ = id => nodes[id] ??= {hidden:true, checked:false, disabled:false, value:"", textContent:"", classList:{contains:()=>false}};
+const clearTimeout = id => realClearTimeout(id);
+const nodes = {}, notices = [], calls = [], posts = [];
+const $ = id => nodes[id] ??= {hidden:true, disabled:false, value:"", textContent:"", dataset:{}, classList:{contains:()=>false}};
 const pendingGroupId = null, loadedGroupId = "A";
 const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", trigger_mode:"smart"},
   composerDrafts:new Map(), pendingAttachments:[], replyTo:null};
 const showToast = (...a) => notices.push(a);
 const noop = () => {};
-const hasAnyMention=()=>false, hideUnmentionedHint=noop, resizeComposer=noop, renderPendingFiles=noop,
-  renderReplyBar=noop, closeComposerMenus=noop, reportPostWarning=()=>false, showUnmentionedHint=noop,
-  liveDraft=()=>({text:"",pendingAttachments:[],replyTo:null}), savedDraft=liveDraft, restoreDraft=noop;
+let mentionFlag = false, unmentionedCalls = 0;
+const hasAnyMention = () => mentionFlag, hideUnmentionedHint = noop, resizeComposer = noop, renderPendingFiles = noop,
+  renderReplyBar = noop, closeComposerMenus = noop, reportPostWarning = () => false,
+  showUnmentionedHint = () => { unmentionedCalls++; },
+  liveDraft = () => ({text:"",pendingAttachments:[],replyTo:null}), savedDraft = liveDraft, restoreDraft = noop;
 let handlers = {};
-const api = (url) => {
-  calls.push(url);
+const api = (url, opts = {}) => {
+  calls.push([url, opts]);
+  if (url.endsWith("/messages")) posts.push(JSON.parse(opts.body || "{}"));
   const key = Object.keys(handlers).find(k => url.endsWith(k));
   if (!key) return Promise.reject(new Error("unexpected " + url));
   const h = handlers[key];
-  return typeof h === "function" ? h(url) : Promise.resolve(h);
+  return typeof h === "function" ? h(url, opts) : Promise.resolve(h);
 };
-function loadRuns() { calls.push("loadRuns"); }
-""" + section("  const batches = new Map()", "  function renderWork") + section(
-        "  async function loadPendingDispatch", "  async function loadAllMembers"
+function loadRuns() { calls.push(["loadRuns"]); }
+""" + section("  // ── Natural conversation: server-side auto batching hint", "  async function loadAllMembers") + section(
+        "  const locks = new Set()", "  function renderWork"
     ) + section("  async function sendMessage", "  // ── Secondary Views") + r"""
+const sent = url => calls.filter(([u]) => u.endsWith(url));
 (async () => {
-  // 1) dispatch-pending blocked by pause: batch must survive, no success toast, no auto-dispatch.
-  batches.set("A", {sent: 2, sending: 0, restored: true});
-  handlers = {"/dispatch-pending": {ok: true, message_ids: [3, 4], trigger_msg_id: null,
-                                    dispatched_runs: [], blocked_reason: "paused"}};
-  await groupAction("/dispatch-pending");
-  assert.equal(batches.has("A"), true);
-  assert.ok(notices.at(-1)[0].includes("群已暂停"), notices.at(-1)[0]);
-  assert.ok(notices.at(-1)[0].includes("2 句"), notices.at(-1)[0]);
-  assert.ok(!notices.at(-1)[0].includes("已提交"));
-  assert.equal($("batchMode").checked, true);
-  assert.equal($("finishBatch").disabled, false);
+  // 1) Rapid send while a groupAction lock is held is NOT swallowed; body uses auto_dispatch.
+  locks.add("A");
+  handlers = {"/messages": {message: {id: 11}, dispatched_runs: [], deferred: true, auto_dispatch: true}};
+  $("composerInput").value = "第一句";
+  await sendMessage();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].auto_dispatch, true);
+  assert.equal("defer_dispatch" in posts[0], false);
+  assert.equal($("composerInput").value, "");
+  assert.equal($("autoBatchHint").hidden, false, "pending auto batch shows the plain text hint");
+  clearTimeout(autoHintTimer);
+  assert.ok(lastAutoSendAt > 0);
+  assert.equal(unmentionedCalls, 0);
+  locks.delete("A");
 
-  // 2) successful dispatch clears the batch.
-  handlers = {"/dispatch-pending": {ok: true, message_ids: [3, 4], trigger_msg_id: 4,
-                                    dispatched_runs: [], blocked_reason: null}};
-  await groupAction("/dispatch-pending");
-  assert.equal(batches.has("A"), false);
-  assert.ok(notices.at(-1)[0].includes("连续发言已提交"));
+  // 2) Hint is purely server-derived: auto_count>0 stays visible, 0 hides it.
+  handlers = {"/pending-dispatch": {message_ids: [11], count: 1, auto_count: 1}};
+  await refreshAutoHint("A");
+  assert.equal($("autoBatchHint").hidden, false);
+  clearTimeout(autoHintTimer);
+  handlers = {"/pending-dispatch": {message_ids: [], count: 0, auto_count: 0}};
+  await refreshAutoHint("A");
+  assert.equal($("autoBatchHint").hidden, true);
+  // Manual-only pending batches never show the auto quiet-window hint.
+  handlers = {"/pending-dispatch": {message_ids: [9], count: 1, auto_count: 0}};
+  await refreshAutoHint("A");
+  assert.equal($("autoBatchHint").hidden, true);
 
-  // 3) cancel-active probes each requested run directly; queued->cancelled transition is awaited.
+  // 3) Typing heartbeat is throttled and only fires near an open auto window.
+  calls.length = 0; lastTypingPingAt = 0; lastAutoSendAt = 0;
+  handlers = {"/typing": {ok: true}};
+  sendTypingPing();
+  assert.equal(sent("/typing").length, 0, "no ping when no auto window could be open");
+  lastAutoSendAt = Date.now();
+  sendTypingPing();
+  sendTypingPing();
+  assert.equal(sent("/typing").length, 1);
+  assert.equal(sent("/typing")[0][1].method, "POST");
+
+  // 4) Mention-mode sends without @ still surface the unmentioned hint even though deferred.
+  handlers = {"/messages": {message: {id: 12, content: "hello"}, dispatched_runs: [], deferred: true, auto_dispatch: true}};
+  state.currentGroup.trigger_mode = "mention";
+  mentionFlag = false; unmentionedCalls = 0;
+  $("composerInput").value = "没带at";
+  await sendMessage();
+  assert.equal(unmentionedCalls, 1);
+  clearTimeout(autoHintTimer);
+  mentionFlag = true; unmentionedCalls = 0;
+  $("composerInput").value = "@agy hi";
+  await sendMessage();
+  assert.equal(unmentionedCalls, 0);
+  clearTimeout(autoHintTimer);
+
+  // 5) cancel-active still probes each requested run directly (P0 behavior preserved).
   let probes = 0;
   handlers = {
     "/cancel-active": {ok: true, requested_run_ids: ["r1", "r2"], count: 2},
@@ -69,17 +132,16 @@ function loadRuns() { calls.push("loadRuns"); }
   await groupAction("/cancel-active");
   assert.equal(probes, 2);
   assert.ok(notices.at(-1)[0].includes("本轮已停止"), notices.at(-1)[0]);
-  assert.equal(calls.filter(u => u.endsWith("/runs")).length, 0);
+  assert.equal(calls.filter(([u]) => u.endsWith("/runs")).length, 0);
 
-  // 4) idempotent empty cancel: no probes at all.
+  // 6) Empty cancel: no probes at all.
   calls.length = 0;
   handlers = {"/cancel-active": {ok: true, requested_run_ids: [], count: 0}};
   await groupAction("/cancel-active");
-  assert.ok(!calls.some(u => u.includes("/api/runs/")), JSON.stringify(calls));
+  assert.ok(!calls.some(([u]) => u.includes("/api/runs/")), JSON.stringify(calls));
   assert.ok(notices.at(-1)[0].includes("没有运行或排队任务"));
 
-  // 4b) a target missing from the capped /runs list is never assumed stopped:
-  //     a failed direct probe ends in "unconfirmed", not success.
+  // 7) A target whose direct probe fails is never assumed stopped.
   handlers = {
     "/cancel-active": {ok: true, requested_run_ids: ["r9"], count: 1},
     "/api/runs/r9": () => Promise.reject(new Error("offline")),
@@ -87,74 +149,6 @@ function loadRuns() { calls.push("loadRuns"); }
   await groupAction("/cancel-active");
   assert.ok(notices.at(-1)[0].includes("部分任务未确认停止"), notices.at(-1)[0]);
   assert.ok(!notices.at(-1)[0].includes("本轮已停止"));
-
-  // 5) reload/switch restores the pending batch from the server.
-  handlers = {"/pending-dispatch": {message_ids: [11, 12, 13], count: 3}};
-  await loadPendingDispatch("A");
-  assert.equal(batches.get("A").sent, 3);
-  assert.equal($("batchMode").checked, true);
-  assert.equal($("finishBatch").disabled, false);
-
-  // 6) server has no pending batch: a restored, idle batch is cleared.
-  handlers = {"/pending-dispatch": {message_ids: [], count: 0}};
-  await loadPendingDispatch("A");
-  assert.equal(batches.has("A"), false);
-  assert.equal($("batchMode").checked, false);
-
-  // 7) a locally toggled batch with nothing sent yet survives a refresh check.
-  batches.set("A", {sent: 0, sending: 0});
-  await loadPendingDispatch("A");
-  assert.equal(batches.has("A"), true);
-
-  // 8) blocked dispatch when the local batch was not loaded keeps state consistent.
-  batches.delete("A");
-  handlers = {"/dispatch-pending": {ok: true, message_ids: [7], trigger_msg_id: null,
-                                    dispatched_runs: [], blocked_reason: "paused"}};
-  await groupAction("/dispatch-pending");
-  assert.equal(batches.get("A").sent, 1);
-  assert.equal($("finishBatch").disabled, false);
-
-  // 9) restore arriving while a deferred send is in flight: the batch object identity is
-  //    preserved, `sending` returns to 0, and the send callback is not stranded.
-  batches.set("A", {sent: 0, sending: 0, restored: true});
-  const original = batches.get("A");
-  let resolvePending, resolveSend;
-  handlers = {
-    "/pending-dispatch": () => new Promise((res) => { resolvePending = res; }),
-    "/messages": () => new Promise((res) => { resolveSend = res; }),
-  };
-  $("composerInput").value = "hello";
-  const sending = sendMessage();
-  assert.equal(original.sending, 1);
-  const restoring = loadPendingDispatch("A");
-  resolvePending({message_ids: [21, 22], count: 2});
-  await restoring;
-  assert.equal(batches.get("A"), original);       // no object replacement
-  assert.equal(original.sending, 1);              // still in flight
-  assert.equal(original.sent, 2);                 // restored count applied in place
-  resolveSend({message: {id: 23}, dispatched_runs: [], deferred: true});
-  await sending;
-  assert.equal(batches.get("A"), original);
-  assert.equal(original.sending, 0);
-  assert.equal(original.sent, 3);
-  assert.equal($("finishBatch").disabled, false);
-
-  // 10) a restore snapshot that predates a local send is stale and must not roll back counts.
-  let resolveStale;
-  batches.set("A", {sent: 5, sending: 0, restored: true});
-  const target = batches.get("A");
-  handlers = {
-    "/pending-dispatch": () => new Promise((res) => { resolveStale = res; }),
-    "/messages": {message: {id: 24}, dispatched_runs: [], deferred: true},
-  };
-  const staleRestore = loadPendingDispatch("A");
-  $("composerInput").value = "next";
-  await sendMessage();                             // bumps the version and sent -> 6
-  resolveStale({message_ids: [31, 32, 33, 34], count: 4});
-  await staleRestore;
-  assert.equal(batches.get("A"), target);
-  assert.equal(target.sent, 6);                    // stale snapshot ignored
-  assert.equal(target.sending, 0);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)

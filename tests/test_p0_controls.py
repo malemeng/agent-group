@@ -169,7 +169,9 @@ def test_deferred_batch_dispatch_union_mentions_idempotent_and_pause_block(tmp_p
             assert body["deferred"] is True and body["dispatched_runs"] == []
             ids.append(body["message"]["id"])
         assert store.list_runs(gid) == []
-        assert client.get(f"/api/groups/{gid}/pending-dispatch").json() == {"message_ids": ids, "count": 5}
+        assert client.get(f"/api/groups/{gid}/pending-dispatch").json() == {
+            "message_ids": ids, "count": 5, "auto_count": 0,
+        }
 
         res = client.post(f"/api/groups/{gid}/dispatch-pending").json()
         assert res["ok"] is True and res["blocked_reason"] is None
