@@ -524,12 +524,16 @@ async def test_stream_emitter_rolling_redaction_and_request_repr(tmp_path):
         })
         await emit_forced2("完成", draft_text="", done=True)
         titles: list[str] = []
+        sent_ids: list[str] = []
         for _event, data in bus.events:
             for entry in data.get("trace") or []:
-                assert "title" not in entry and "detail" not in entry, entry
+                assert "detail" not in entry, entry
+                assert entry.get("title") in {"思考", "工具调用", "错误", "状态"}, entry
                 titles.append(str(entry.get("title") or ""))
+                sent_ids.append(str(entry.get("id") or ""))
         assert split_secret not in "".join(titles)
         assert split_secret not in json.dumps([d for _e, d in bus.events], ensure_ascii=False)
+        assert sent_ids[:3] == ["step-1", "step-1", "step-2"]
 
         # Live structural whitelist: adapter-controlled id/kind/status/phase/title/detail
         # fragments must never be published, even split across multiple events/forced emits.
@@ -558,21 +562,19 @@ async def test_stream_emitter_rolling_redaction_and_request_repr(tmp_path):
             assert "sk-live-" not in serialized and "ADV-777" not in serialized
             for _e, data in bus.events:
                 assert data["phase"] in {
-                    "启动中…", "启动中", "思考与生成中…", "回退终端模式生成中…", "生成中…",
-                    "整理回复…", "请求模型中…", "思考中…", "完成", "失败", "超时", "已取消",
-                    "会话已重置，跳过重试", "已初始化", "处理中…",
+                    "启动中", "思考中", "工具调用", "执行中", "完成", "失败", "已取消", "等待中", "超时",
                 }
                 for entry in data.get("trace") or []:
-                    assert set(entry) <= {"id", "kind", "status", "duration_ms"}, entry
+                    assert set(entry) <= {"id", "kind", "status", "title", "duration_ms"}, entry
                     assert str(entry["id"]).startswith("step-")
-                    assert entry["kind"] in {
-                        "status", "step", "tool", "thinking", "progress", "info", "run",
-                        "call", "result", "error", "warning", "done", "summary", "plan",
-                    }
-                    assert entry["status"] in {
-                        "pending", "running", "done", "error", "failed", "cancelled",
-                        "canceled", "skipped", "timeout", "warning", "success",
-                    }
+                    assert entry["kind"] in {"thinking", "tool", "error", "status"}
+                    assert entry["status"] in {"running", "done", "error"}
+                    assert entry["title"] == {
+                        "thinking": "思考", "tool": "工具调用", "error": "错误", "status": "状态",
+                    }[entry["kind"]]
+            # Stable server-side id_map: same raw id across events keeps the same step id.
+            sent_trace = [entry for _e, d in bus.events for entry in (d.get("trace") or [])]
+            assert sent_trace and all(entry["id"].startswith("step-") for entry in sent_trace)
         finally:
             red.unregister(adv)
 
@@ -595,8 +597,9 @@ async def test_stream_emitter_rolling_redaction_and_request_repr(tmp_path):
         assert "ordinary-bridge" not in joined and "more ordinary" not in joined
         assert len(clean.trace or []) == 2
         for entry in clean.trace or []:
-            assert set(entry) <= {"id", "kind", "status", "duration_ms"}, entry
+            assert set(entry) <= {"id", "kind", "status", "title", "duration_ms"}, entry
             assert str(entry["id"]).startswith("step-")
+            assert entry["title"] == "状态" and entry["kind"] == "status"
 
         # Same-entry cross-field split also disappears under structural-only policy.
         res2 = RunResult(
@@ -605,7 +608,8 @@ async def test_stream_emitter_rolling_redaction_and_request_repr(tmp_path):
         )
         clean2 = sched._redact_result(res2)
         assert split_secret not in json.dumps(clean2.trace or [], ensure_ascii=False)
-        assert "title" not in (clean2.trace or [{}])[0] and "detail" not in (clean2.trace or [{}])[0]
+        first = (clean2.trace or [{}])[0]
+        assert "detail" not in first and first.get("title") == "状态"
     finally:
         red.unregister(split_secret)
 

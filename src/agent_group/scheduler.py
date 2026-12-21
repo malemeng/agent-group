@@ -346,18 +346,11 @@ def extract_goal_start(text: str) -> tuple[str, str | None]:
     return cleaned, title
 
 
-_TRACE_KIND_ENUM = {
-    "status", "step", "tool", "thinking", "progress", "info", "run", "call",
-    "result", "error", "warning", "done", "summary", "plan",
-}
-_TRACE_STATUS_ENUM = {
-    "pending", "running", "done", "error", "failed", "cancelled", "canceled",
-    "skipped", "timeout", "warning", "success",
-}
+_TRACE_KIND_ENUM = {"thinking", "tool", "error", "status"}
+_TRACE_STATUS_ENUM = {"running", "done", "error"}
+_TRACE_KIND_TITLE = {"thinking": "思考", "tool": "工具调用", "error": "错误", "status": "状态"}
 _SAFE_PHASE_LABELS = {
-    "启动中…", "启动中", "思考与生成中…", "回退终端模式生成中…", "生成中…",
-    "整理回复…", "请求模型中…", "思考中…", "完成", "失败", "超时", "已取消",
-    "会话已重置，跳过重试", "已初始化", "处理中…",
+    "启动中", "思考中", "工具调用", "执行中", "完成", "失败", "已取消", "等待中", "超时",
 }
 
 
@@ -375,17 +368,38 @@ def _safe_phase_label(value: Any) -> str:
         return "失败"
     if "完成" in raw or "结束" in raw or "done" in low:
         return "完成"
+    if "工具" in raw or "调用" in raw or "tool" in low or "call" in low:
+        return "工具调用"
     if "思考" in raw or "think" in low:
-        return "思考中…"
-    if "整理" in raw or "总结" in raw or "summary" in low:
-        return "整理回复…"
-    if "请求" in raw or "连接" in raw or "模型" in raw:
-        return "请求模型中…"
-    if "回退" in raw:
-        return "回退终端模式生成中…"
-    if "初始化" in raw:
-        return "已初始化"
-    return "生成中…"
+        return "思考中"
+    if "等待" in raw or "整理" in raw or "总结" in raw or "wait" in low or "summary" in low:
+        return "等待中"
+    if "启动" in raw or "初始化" in raw or "回退" in raw or "start" in low:
+        return "启动中"
+    return "执行中"
+
+
+def _safe_trace_entry(item: dict[str, Any], step_id: str) -> dict[str, Any]:
+    kind = str(item.get("kind") or "").strip().lower()
+    if kind not in _TRACE_KIND_ENUM:
+        kind = "status"
+    status = str(item.get("status") or "").strip().lower()
+    if status not in _TRACE_STATUS_ENUM:
+        status = "running"
+    entry: dict[str, Any] = {
+        "id": step_id,
+        "kind": kind,
+        "status": status,
+        "title": _TRACE_KIND_TITLE[kind],
+    }
+    dur = item.get("duration_ms")
+    if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+        try:
+            if dur == dur and abs(float(dur)) < 1e12:
+                entry["duration_ms"] = int(max(0.0, float(dur)))
+        except Exception:
+            pass
+    return entry
 
 
 def _safe_trace_struct(trace: Any) -> list[dict[str, Any]]:
@@ -396,25 +410,7 @@ def _safe_trace_struct(trace: Any) -> list[dict[str, Any]]:
     for idx, item in enumerate(trace, start=1):
         if not isinstance(item, dict):
             continue
-        kind = str(item.get("kind") or "").strip().lower()
-        if kind not in _TRACE_KIND_ENUM:
-            kind = "step"
-        status = str(item.get("status") or "").strip().lower()
-        if status not in _TRACE_STATUS_ENUM:
-            status = "running"
-        entry: dict[str, Any] = {
-            "id": f"step-{idx}",
-            "kind": kind,
-            "status": status,
-        }
-        dur = item.get("duration_ms")
-        if isinstance(dur, (int, float)) and not isinstance(dur, bool):
-            try:
-                if dur == dur and abs(float(dur)) < 1e12:
-                    entry["duration_ms"] = int(max(0.0, float(dur)))
-            except Exception:
-                pass
-        out.append(entry)
+        out.append(_safe_trace_entry(item, f"step-{idx}"))
     return out
 
 
@@ -884,59 +880,14 @@ class GroupScheduler:
         return task
 
     def _sanitize_trace(self, trace: Any) -> Any:
-        """Sanitize final trace.
+        """Final trace with vault enabled: conservative structural-only output only.
 
-        For any run with active credentials (always true during a capability-token run),
-        use conservative structural-only output: no adapter-controlled strings survive, so
-        cross-field/cross-entry split reconstruction is impossible by construction.
-        Without active credentials, redact per string and fail closed on joined matches.
+        No adapter-controlled id/title/detail/extra keys survive; values are server ids,
+        strict kind/status enums, static per-kind titles and finite numeric durations.
         """
         if not trace or self.vault is None:
             return trace
-        red = self.vault.redactor
-        if red.has_active_secrets():
-            return _safe_trace_struct(trace)
-        cleaned = red.redact_obj(trace)
-        free_parts: list[str] = []
-        by_key: dict[str, list[str]] = {}
-        entry_parts: list[list[str]] = []
-        all_parts: list[str] = []
-        if isinstance(cleaned, list):
-            for entry in cleaned:
-                if isinstance(entry, dict):
-                    current: list[str] = []
-                    for key in ("title", "detail"):
-                        val = entry.get(key)
-                        if isinstance(val, str):
-                            free_parts.append(val)
-                            current.append(val)
-                    if current:
-                        entry_parts.append(current)
-                    for key, val in entry.items():
-                        if isinstance(val, str):
-                            by_key.setdefault(str(key), []).append(val)
-
-        def collect(obj: Any) -> None:
-            if isinstance(obj, str):
-                all_parts.append(obj)
-            elif isinstance(obj, dict):
-                for val in obj.values():
-                    collect(val)
-            elif isinstance(obj, (list, tuple)):
-                for val in obj:
-                    collect(val)
-
-        collect(cleaned)
-        suspicious = (
-            red.contains_joined_secret(free_parts)
-            or red.contains_joined_secret(all_parts)
-            or any(red.contains_joined_secret(parts) for parts in by_key.values())
-            or any(red.contains_joined_secret(parts) for parts in entry_parts)
-        )
-        if suspicious:
-            from .vault import fail_closed_redact
-            return fail_closed_redact(cleaned)
-        return cleaned
+        return _safe_trace_struct(trace)
 
     def _stream_trace_safe(self, trace: Any) -> list[dict[str, Any]]:
         """Live SSE trace: server ids + enum kind/status + numeric duration only."""
@@ -981,6 +932,33 @@ class GroupScheduler:
         stream_red = self.vault.redactor.stream_redactor() if self.vault is not None else None
         raw_stream = ""
         safe_stream = ""
+        trace_id_map: dict[str, str] = {}
+        trace_seq = 0
+
+        def _stable_live_trace(trace: Any) -> list[dict[str, Any]]:
+            nonlocal trace_seq
+            if self.vault is None:
+                return [dict(s) for s in trace if isinstance(s, dict)] if isinstance(trace, list) else []
+            out: list[dict[str, Any]] = []
+            if not isinstance(trace, list):
+                return out
+            for idx, item in enumerate(trace):
+                if not isinstance(item, dict):
+                    continue
+                raw_id = item.get("id")
+                if isinstance(raw_id, str):
+                    key = raw_id
+                elif isinstance(raw_id, (int, float, bool)):
+                    key = str(raw_id)
+                else:
+                    key = f"__idx_{idx}"
+                sid = trace_id_map.get(key)
+                if sid is None:
+                    trace_seq += 1
+                    sid = f"step-{trace_seq}"
+                    trace_id_map[key] = sid
+                out.append(_safe_trace_entry(item, sid))
+            return out
 
         async def _emit(payload: dict[str, Any], *, force: bool = False) -> None:
             nonlocal last_emit_ts, last_phase, last_draft, last_trace, last_trace_sig
@@ -1010,8 +988,8 @@ class GroupScheduler:
                 draft_text = last_draft
             incoming_trace = payload.get("trace")
             if isinstance(incoming_trace, list):
-                # Live trace: server-generated structural fields only (no adapter-controlled).
-                cur_trace = self._stream_trace_safe(incoming_trace)
+                # Live trace: stable server-side id_map + structural fields only.
+                cur_trace = _stable_live_trace(incoming_trace)
                 cur_trace_sig = tuple((str(s.get("id") or ""), str(s.get("status") or "")) for s in cur_trace)
             else:
                 cur_trace = last_trace
