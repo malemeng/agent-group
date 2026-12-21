@@ -43,7 +43,7 @@
 
 无需配置 Python 环境：
 
-1. 前往 [Releases](https://github.com/malemeng/agent-group/releases/latest) 下载 **`agent-group-v0.3.3-win64.zip`** 并解压。
+1. 前往 [Releases](https://github.com/malemeng/agent-group/releases/latest) 下载 **`agent-group-v0.3.4-win64.zip`** 并解压。
 2. 双击 **`AgentQQGroup.exe`**，程序会在后台启动并自动打开独立聊天窗口（常驻系统托盘）。
 
 同目录下的 **`agent-group.exe`** 为命令行与 MCP 入口，右键托盘菜单选择 **“复制 Qoder MCP 配置”** 即可一键获取配置。
