@@ -293,13 +293,22 @@ def create_app(
 
     @app.patch("/api/groups/{group_id}")
     async def update_group(group_id: str, patch: GroupUpdate):
+        prev = store.get_group(group_id)
+        if not prev:
+            raise HTTPException(404, "群聊不存在")
+        prev_paused = prev.paused
+        prev_trigger_id = prev.paused_trigger_msg_id
         g = store.update_group(group_id, patch)
         if not g:
             raise HTTPException(404, "群聊不存在")
         await bus.publish("group_updated", g.model_dump(), group_id=group_id)
-        if patch.paused is False:
-            # Manual pause lifted: auto-batched messages waiting in the quiet window can flow.
-            scheduler.kick_auto_pending(group_id)
+        if prev_paused and g.paused is False:
+            # Real manual pause lift: flush pending and fall back to one admin nudge if needed.
+            await scheduler.resume_after_unpause(
+                group_id,
+                source="manual-resume",
+                trigger_msg_id=prev_trigger_id,
+            )
         return g.model_dump()
 
     @app.delete("/api/groups/{group_id}")
@@ -436,10 +445,10 @@ def create_app(
 
     @app.post("/api/groups/{group_id}/continue-relay")
     async def continue_relay(group_id: str, add_hops: int = Query(default=6, ge=1, le=20)):
-        g, paused_msg_id = store.consume_relay_pause(group_id, add_hops)
+        g, paused_msg_id, was_hop_limit_pause = store.consume_relay_pause(group_id, add_hops)
         if not g:
             raise HTTPException(404, "群聊不存在")
-        if paused_msg_id is None:
+        if was_hop_limit_pause and paused_msg_id is None:
             # Fallback for older DBs / pauses written before paused_trigger_msg_id existed
             for m in reversed(store.list_messages(group_id, limit=30)):
                 if m.msg_type == "system" and m.metadata.get("reason") == "hop_limit":
@@ -458,12 +467,18 @@ def create_app(
         )
         await bus.publish("group_updated", g.model_dump(), group_id=group_id)
         await bus.publish("message", sys_msg.model_dump(), group_id=group_id)
-        scheduler.kick_auto_pending(group_id)
         dispatched_runs = []
-        if paused_msg_id is not None:
-            trigger_msg = store.get_message(paused_msg_id)
-            if trigger_msg and not trigger_msg.deleted:
-                dispatched_runs = await scheduler.handle_new_message(trigger_msg)
+        if was_hop_limit_pause:
+            # Genuine hop-limit resume: flush pending / replay paused trigger / admin fallback,
+            # all under the scheduler's per-group auto lock (serialised with batch timers).
+            dispatched_runs = await scheduler.resume_after_unpause(
+                group_id,
+                source="continue-relay",
+                trigger_msg_id=paused_msg_id,
+            )
+        else:
+            # Repeated click or unpaused group: never scan history for stale hop_limit markers.
+            scheduler.kick_auto_pending(group_id)
         return {
             "group": g.model_dump(),
             "message": sys_msg.model_dump(),

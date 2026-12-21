@@ -1354,6 +1354,136 @@ class GroupScheduler:
         self.schedule_auto_flush(group_id, immediate=True)
         return True
 
+    def _group_has_active_runs(self, group_id: str) -> bool:
+        if any(handle.group_id == group_id for handle in self._active_runs.values()):
+            return True
+        try:
+            return any(
+                r.status in ("queued", "running")
+                for r in self.store.list_runs(group_id, limit=40)
+            )
+        except Exception:
+            return False
+
+    def _resume_trigger_message(self, group_id: str, preferred_id: int | None = None) -> Message | None:
+        if preferred_id is not None:
+            preferred = self.store.get_message(preferred_id)
+            if (
+                preferred
+                and not preferred.deleted
+                and preferred.group_id == group_id
+                and preferred.msg_type == "chat"
+            ):
+                return preferred
+        recent = self.store.list_messages(group_id, limit=60)
+        return next(
+            (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),
+            None,
+        ) or next((m for m in reversed(recent) if not m.deleted), None)
+
+    async def resume_after_unpause(
+        self,
+        group_id: str,
+        *,
+        source: str,
+        trigger_msg_id: int | None = None,
+    ) -> list[RunRecord]:
+        """Continue a chain after a real pause→resume transition.
+
+        Serialised with auto-batch timers and goal control via the per-group auto lock:
+        flush pending once, replay a hop-limit trigger (continue-relay only), and only if
+        nothing dispatched, fall back to a single admin nudge for eligible groups.
+        """
+        gen_before = self._auto_flush_gen.get(group_id, 0)
+        async with self._auto_group_lock(group_id):
+            return await self._resume_after_unpause_locked(
+                group_id,
+                source=source,
+                trigger_msg_id=trigger_msg_id,
+                gen_before=gen_before,
+            )
+
+    async def _resume_after_unpause_locked(
+        self,
+        group_id: str,
+        *,
+        source: str,
+        trigger_msg_id: int | None,
+        gen_before: int,
+    ) -> list[RunRecord]:
+        group = self.store.get_group(group_id)
+        if not group or group.paused or group.pause_reason != "none":
+            return []
+        # Valid state change confirmed under lock: disarm any still-sleeping debounce timer
+        # before flushing, matching control_goal resume/extend.
+        self.cancel_auto_timer(group_id)
+        flushed = await self._flush_auto_locked(group_id)
+        if flushed:
+            return list(flushed)
+        if flushed is None and self._auto_flush_gen.get(group_id, 0) != gen_before:
+            # A concurrent timer flush claimed & dispatched while we waited for the lock.
+            last = self._auto_last_result.get(group_id)
+            if last is not None and last[1]:
+                trigger = self.store.get_message(last[0])
+                if trigger is not None:
+                    return list(self.store.runs_for_dispatch(group_id, last[0], trigger.chain_id))
+                return []
+        # Pending batch produced no run (or none existed). For continue-relay, replay the
+        # paused trigger once under the same lock; a non-empty replay is already a dispatch.
+        if source == "continue-relay":
+            trigger_msg = self._resume_trigger_message(group_id, trigger_msg_id)
+            if trigger_msg is not None:
+                replayed = await self.handle_new_message(trigger_msg) or []
+                if replayed:
+                    return list(replayed)
+        # Fallback eligibility is re-evaluated on fresh state after every await.
+        group = self.store.get_group(group_id)
+        if not group or group.paused or group.pause_reason != "none":
+            return []
+        if self._group_has_active_runs(group_id):
+            return []
+        admin_member, _reason = self._resolve_usable_admin(group)
+        if admin_member is None:
+            return []  # silent skip: automatic resume must not emit admin_unavailable noise
+        goal_eligible = False
+        if getattr(group, "active_goal", None):
+            if group.goal_status != "running":
+                return []  # respect waiting_user / goal_paused / done
+            if group.goal_round >= group.goal_max_rounds:
+                return []
+            goal_eligible = True
+        else:
+            if getattr(group, "admin_mode", "proactive") != "proactive":
+                return []
+            if bool(getattr(group, "admin_converged", False)):
+                return []
+        trigger = self._resume_trigger_message(group_id, trigger_msg_id)
+        if trigger is None:
+            return []
+        chain_id = f"resume-{uuid.uuid4().hex[:8]}"
+        if goal_eligible:
+            hint = (
+                f"目标托管已恢复（当前第 {group.goal_round}/{group.goal_max_rounds} 轮）。"
+                f"请基于最新进展 #{trigger.id} 继续推进，并严格三选一：\n"
+                "- 用 `@成员id` 派发下一步具体任务；\n"
+                "- 遇真实决策阻塞末尾附 `[[NEED_USER]]`；\n"
+                "- 已全部完成并验证末尾附 `[[GOAL_DONE]]`。"
+            )
+        else:
+            hint = (
+                f"群主刚刚恢复了自动接力（来源：{source}）。"
+                f"请审阅最新消息 #{trigger.id} 与当前进展：若还有未完成的拆解、验证或需要下一位成员接手，"
+                "请明确分工并 @ 对应成员id；若目标已达成或需要群主拍板，请直接输出结论并附简短总结，不要再 @ 任何人。"
+            )
+        run = await self._dispatch_goal_admin(
+            group_id,
+            trigger.id,
+            chain_id=chain_id,
+            hop=trigger.hop + 1,
+            hint=hint,
+        )
+        return [run] if run is not None else []
+
     def resume_auto_pending_all(self) -> int:
         """Startup recovery: re-arm debounce flushes for auto batches left pending by a restart."""
         resumed = 0

@@ -694,17 +694,22 @@ async def _execute_single_action(
 
     if op == "continue_relay":
         add_hops = _parse_int(action.get("add_hops", 6), name="add_hops", min_val=1, max_val=20)
-        g, paused_msg_id = store.consume_relay_pause(group_id, add_hops)
+        g, paused_msg_id, was_hop_limit_pause = store.consume_relay_pause(group_id, add_hops)
         if not g:
             raise ValueError("群聊不存在")
         total_limit = g.max_relay_hops + g.relay_hop_offset
         summary = f"🔄 已延长自动接力上限（+{add_hops} 轮），当前上限 {total_limit} 轮"
         await bus.publish("group_updated", g.model_dump(), group_id=group_id)
         await _emit_pill(scheduler, group_id, summary, chain_id=chain_id, hop=hop, metadata={**meta_base, "status": "executed"})
-        if paused_msg_id is not None:
-            t_msg = store.get_message(paused_msg_id)
-            if t_msg and not t_msg.deleted:
-                _spawn_detached(scheduler, scheduler.handle_new_message(t_msg))
+        if was_hop_limit_pause:
+            _spawn_detached(
+                scheduler,
+                scheduler.resume_after_unpause(
+                    group_id,
+                    source="continue-relay",
+                    trigger_msg_id=paused_msg_id,
+                ),
+            )
         return _outcome(op, True, "executed", summary, add_hops=add_hops, limit=total_limit)
 
     # ── Group config ops ─────────────────────────────────────────────────────

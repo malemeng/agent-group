@@ -1010,17 +1010,27 @@ class GroupStore:
                 return None
             return int(row["paused_trigger_msg_id"])
 
-    def consume_relay_pause(self, group_id: str, add_hops: int) -> tuple[Group | None, int | None]:
-        """Atomically bump relay offset, unpause, and return/clear paused_trigger_msg_id."""
+    def consume_relay_pause(self, group_id: str, add_hops: int) -> tuple[Group | None, int | None, bool]:
+        """Atomically bump relay offset, unpause, and return/clear paused_trigger_msg_id.
+
+        The third value reports whether this was a genuine hop-limit auto-pause
+        (paused + trigger marker + goal not waiting/paused) BEFORE the update, so callers
+        never replay old trigger messages on repeated clicks or unpaused groups.
+        """
         now = utc_now()
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT paused_trigger_msg_id FROM groups WHERE id = ?",
+                "SELECT paused, paused_trigger_msg_id, goal_status FROM groups WHERE id = ?",
                 (group_id,),
             ).fetchone()
             if not row:
-                return None, None
+                return None, None, False
             trigger_id = int(row["paused_trigger_msg_id"]) if row["paused_trigger_msg_id"] is not None else None
+            was_hop_limit_pause = bool(
+                row["paused"]
+                and trigger_id is not None
+                and row["goal_status"] not in ("waiting_user", "paused")
+            )
             conn.execute(
                 """
                 UPDATE groups
@@ -1029,10 +1039,10 @@ class GroupStore:
                 """,
                 (add_hops, now, group_id),
             )
-        return self.get_group(group_id), trigger_id
+        return self.get_group(group_id), trigger_id, was_hop_limit_pause
 
     def bump_relay_offset(self, group_id: str, add_hops: int) -> Group | None:
-        group, _ = self.consume_relay_pause(group_id, add_hops)
+        group, _trigger, _was_hop = self.consume_relay_pause(group_id, add_hops)
         return group
 
     def reset_relay_offset(self, group_id: str) -> None:
