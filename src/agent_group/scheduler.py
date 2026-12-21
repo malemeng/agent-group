@@ -115,6 +115,10 @@ class GroupScheduler:
         self._auto_inflight: set[asyncio.Task[None]] = set()
         self._auto_window_start: dict[str, float] = {}
         self._typing_until: dict[str, float] = {}
+        # Serializes auto-flush claim/dispatch against goal resume/extend decisions per group.
+        self._auto_group_locks: dict[str, asyncio.Lock] = {}
+        # Last auto batch outcome: (trigger_msg_id, dispatched member ids), for concurrent resume checks.
+        self._auto_last_result: dict[str, tuple[int, list[str]]] = {}
 
     def _supports_kwarg(self, fn: Any, name: str) -> bool:
         try:
@@ -903,11 +907,24 @@ class GroupScheduler:
                 carried.append(handle.member_id)
         return carried
 
+    def _auto_group_lock(self, group_id: str) -> asyncio.Lock:
+        lock = self._auto_group_locks.get(group_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._auto_group_locks[group_id] = lock
+        return lock
+
     async def _flush_auto(self, group_id: str) -> list[RunRecord] | None:
+        """Acquire the per-group dispatch lock and run one auto batch flush."""
+        async with self._auto_group_lock(group_id):
+            return await self._flush_auto_locked(group_id)
+
+    async def _flush_auto_locked(self, group_id: str) -> list[RunRecord] | None:
         """Claim auto-flagged pending messages and dispatch them as one batch.
 
-        Returns None when nothing was claimed (empty/blocked/error), otherwise the list
-        of dispatches created for the batch (possibly empty if routing matched nobody).
+        Caller must hold `_auto_group_lock(group_id)`. Returns None when nothing was
+        claimed (empty/blocked/error), otherwise the dispatches created for the batch
+        (possibly empty if routing matched nobody).
         """
         try:
             claimed, blocked = self.store.claim_deferred(group_id, auto_only=True)
@@ -967,6 +984,7 @@ class GroupScheduler:
                     await self.bus.publish("group_updated", fresh.model_dump(), group_id=group_id)
             except Exception:
                 logger.exception("Failed to publish group_updated after auto flush")
+        self._auto_last_result[group_id] = (trigger.id, [r.member_id for r in runs])
         return list(runs)
 
     def cancel_auto_timer(self, group_id: str) -> None:
@@ -2067,6 +2085,20 @@ class GroupScheduler:
         add_rounds: int = 60,
     ) -> dict[str, Any]:
         """Control an active or paused group goal: pause, resume, done, clear, or extend."""
+        if action in ("resume", "extend"):
+            # Serialize with the auto-batch timer: once this lock is held, any in-flight
+            # auto flush has finished creating its runs and recorded its outcome.
+            async with self._auto_group_lock(group_id):
+                return await self._control_goal_locked(group_id, action, add_rounds=add_rounds)
+        return await self._control_goal_locked(group_id, action, add_rounds=add_rounds)
+
+    async def _control_goal_locked(
+        self,
+        group_id: str,
+        action: str,
+        *,
+        add_rounds: int = 60,
+    ) -> dict[str, Any]:
         group = self.store.get_group(group_id)
         if not group:
             raise ValueError("群聊不存在")
@@ -2074,12 +2106,25 @@ class GroupScheduler:
         chain_id = f"goalctl-{uuid.uuid4().hex[:8]}"
         dispatched_run: RunRecord | None = None
         sys_text = ""
-        had_auto_pending = False
+        # Validate BEFORE any side effect: an illegal resume/extend must never cancel a
+        # healthy pending debounce timer or touch goal state.
+        if action == "resume":
+            if not group.active_goal:
+                raise ValueError("当前群没有可恢复的托管目标")
+            if group.goal_round >= group.goal_max_rounds:
+                raise ValueError("已达到目标托管轮数上限，请使用「继续」增加轮数")
+        elif action == "extend":
+            if not group.active_goal:
+                raise ValueError("当前群没有可延续的托管目标")
+            if min(2000 - group.goal_max_rounds, max(1, int(add_rounds))) <= 0:
+                raise ValueError("已达到每个目标 2000 轮的上限")
+        elif action not in ("pause", "done", "clear"):
+            raise ValueError(f"不支持的操作: {action}")
+
         if action in ("resume", "extend"):
-            # Clear a still-sleeping debounce timer first so it cannot race this synchronous
-            # flush; an already in-flight flush is handled by the run check below.
+            # Clear a still-sleeping debounce timer now; in-flight flushes are serialized by
+            # the per-group lock and their outcome is read from _auto_last_result below.
             self.cancel_auto_timer(group_id)
-            had_auto_pending = bool(self.store.list_pending_deferred(group_id, auto_only=True))
 
         if action == "pause":
             updated = self.store.update_goal_state(group_id, goal_status="paused", paused=True)
@@ -2142,25 +2187,20 @@ class GroupScheduler:
         await self.bus.publish("group_updated", updated.model_dump(), group_id=group_id)
         await self.bus.publish("message", sys_msg.model_dump(), group_id=group_id)
 
-        flushed = await self._flush_auto(group_id) if action in ("resume", "extend") else None
+        flushed = await self._flush_auto_locked(group_id) if action in ("resume", "extend") else None
         flushed_members = {r.member_id for r in (flushed or [])}
-        if action in ("resume", "extend") and had_auto_pending and flushed is None:
-            # A concurrent flush (e.g. a timer that already claimed the batch just before it
-            # was cancelled) may own the dispatch: count members it already woke as handled.
+        if action in ("resume", "extend") and flushed is None:
+            # The per-group lock guarantees any concurrent timer flush has completed before
+            # we got here; consult its recorded outcome for the latest chat trigger.
             recent = self.store.list_messages(group_id, limit=60)
             candidate = next((m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"), None)
-            if candidate is not None:
-                try:
-                    flushed_members |= {
-                        r.member_id
-                        for r in self.store.runs_for_dispatch(group_id, candidate.id, candidate.chain_id)
-                    }
-                except Exception:
-                    logger.exception("Failed to inspect concurrent auto flush for group %s", group_id)
-        # Resume/extend: pending auto batches were claimed above. Only when the batch actually
-        # woke somebody do we skip the admin nudge; an empty mention-mode batch (no @) or an
-        # admin not among the targets still gets the admin fallback exactly once.
-        if action in ("resume", "extend") and updated.admin_member_id and updated.admin_member_id not in flushed_members:
+            last = self._auto_last_result.get(group_id)
+            if candidate is not None and last is not None and last[0] == candidate.id:
+                flushed_members = set(last[1])
+        # Any actual dispatch (even without the admin) satisfies the resume; only when nobody
+        # was woken at all (no pending, or mention-mode batch with no @) do we fall back to
+        # the admin nudge — exactly once, never duplicating an existing dispatch.
+        if action in ("resume", "extend") and updated.admin_member_id and not flushed_members:
             recent = self.store.list_messages(group_id, limit=60)
             trigger_msg = next(
                 (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),

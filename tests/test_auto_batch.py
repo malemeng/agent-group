@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from types import SimpleNamespace
 
@@ -471,6 +472,137 @@ def test_goal_resume_mention_no_at_batch_still_wakes_admin_once(tmp_path):
         ]
         assert len(admin_runs) == 1, [(r.member_id, r.trigger_msg_id, r.chain_id) for r in store.list_runs(gid)]
         assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0
+
+
+def test_goal_resume_and_extend_with_non_admin_mention_dispatch_only_that_member(tmp_path):
+    async def ok(req: RunRequest) -> RunResult:
+        return RunResult(ok=True, text="收到", duration_ms=2)
+
+    app = _app(_settings(tmp_path, auto_debounce_ms=100, auto_max_wait_ms=400), {"_default": ok})
+    with TestClient(app) as client:
+        store = app.state.store
+        for idx, (action, body) in enumerate((("resume", {"action": "resume"}),
+                                               ("extend", {"action": "extend", "add_rounds": 5}))):
+            gid = client.post("/api/groups", json={"name": f"非管理员点名-{action}"}).json()["id"]
+            client.patch(f"/api/groups/{gid}", json={"trigger_mode": "mention"})
+            store.set_group_goal(gid, f"目标-{action}")
+            store.update_group(gid, GroupUpdate(admin_member_id="agy"))
+            store.update_goal_state(gid, goal_status="paused", paused=True)
+            msg = client.post(
+                f"/api/groups/{gid}/messages",
+                json={"content": "@dsh 只看这个", "auto_dispatch": True},
+            ).json()["message"]
+            time.sleep(0.55)
+            assert store.list_runs(gid) == [], f"{action}: paused group must not dispatch"
+            assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["auto_count"] == 1
+
+            res = client.post(f"/api/groups/{gid}/goal/control", json=body)
+            assert res.status_code == 200, res.text
+            assert res.json()["paused"] is False
+            assert _wait_until(
+                lambda: any(r.trigger_msg_id == msg["id"] for r in store.list_runs(gid)),
+                timeout=2.5,
+            )
+            time.sleep(0.3)
+            for_trigger = [r for r in store.list_runs(gid) if r.trigger_msg_id == msg["id"]]
+            assert [r.member_id for r in for_trigger] == ["dsh"], (
+                f"{action}: named non-admin must be the only target, got "
+                f"{[(r.member_id, r.chain_id) for r in for_trigger]}"
+            )
+            assert not any(r.chain_id.startswith("goalctl-") for r in store.list_runs(gid)), \
+                f"{action}: admin nudge must not be appended when a dispatch already happened"
+            assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0
+
+
+def test_illegal_resume_leaves_pending_timer_intact(tmp_path):
+    async def ok(req: RunRequest) -> RunResult:
+        return RunResult(ok=True, text="收到", duration_ms=2)
+
+    app = _app(_settings(tmp_path, auto_debounce_ms=350, auto_max_wait_ms=900), {"_default": ok})
+    with TestClient(app) as client:
+        store = app.state.store
+        sched = app.state.scheduler
+        gid = client.post("/api/groups", json={"name": "非法恢复不删定时器"}).json()["id"]
+        msg = client.post(
+            f"/api/groups/{gid}/messages",
+            json={"content": "@agy 正常等定时器", "auto_dispatch": True},
+        ).json()["message"]
+        assert gid in sched._auto_flush_tasks and not sched._auto_flush_tasks[gid].done()
+
+        # No active goal: resume is rejected (400) and must not cancel the healthy timer.
+        bad = client.post(f"/api/groups/{gid}/goal/control", json={"action": "resume"})
+        assert bad.status_code == 400, bad.text
+        assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 1
+        assert gid in sched._auto_flush_tasks and not sched._auto_flush_tasks[gid].done(), \
+            "illegal resume must leave the debounce timer running"
+        assert store.list_runs(gid) == []
+        # The untouched timer still fires and dispatches the batch normally.
+        assert _wait_until(lambda: len(store.list_runs(gid)) == 1, timeout=2.5)
+        assert store.list_runs(gid)[0].trigger_msg_id == msg["id"]
+        assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0
+
+
+def test_concurrent_timer_claim_then_extend_dispatches_once(tmp_path):
+    async def ok(req: RunRequest) -> RunResult:
+        return RunResult(ok=True, text="收到", duration_ms=2)
+
+    app = _app(_settings(tmp_path, auto_debounce_ms=100, auto_max_wait_ms=400), {"_default": ok})
+    with TestClient(app) as client:
+        store = app.state.store
+        sched = app.state.scheduler
+        gid = client.post("/api/groups", json={"name": "并发认领"}).json()["id"]
+        client.patch(f"/api/groups/{gid}", json={"trigger_mode": "mention"})
+        store.set_group_goal(gid, "并发目标")
+        store.update_group(gid, GroupUpdate(admin_member_id="agy"))
+        store.update_goal_state(gid, goal_status="running", paused=False)
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_handle = sched.handle_new_message
+
+        async def slow_handle(*args, **kwargs):
+            # Simulate the window after claim_deferred succeeded but before runs exist.
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            return await orig_handle(*args, **kwargs)
+
+        sched.handle_new_message = slow_handle  # type: ignore[method-assign]
+        try:
+            msg = client.post(
+                f"/api/groups/{gid}/messages",
+                json={"content": "@agy 慢批", "auto_dispatch": True},
+            ).json()["message"]
+            assert entered.wait(timeout=2.0), "auto timer should have claimed and entered dispatch"
+
+            result: dict = {}
+
+            def fire_extend():
+                result["res"] = client.post(
+                    f"/api/groups/{gid}/goal/control",
+                    json={"action": "extend", "add_rounds": 5},
+                )
+
+            worker = threading.Thread(target=fire_extend)
+            worker.start()
+            time.sleep(0.2)  # extend must be waiting on the per-group dispatch lock here
+            release.set()
+            worker.join(timeout=4.0)
+            assert not worker.is_alive(), "extend request did not finish"
+            assert result["res"].status_code == 200, result["res"].text
+            time.sleep(0.3)
+            for_trigger = [r for r in store.list_runs(gid) if r.trigger_msg_id == msg["id"]]
+            assert len(for_trigger) == 1, (
+                "timer flush + extend must not double-dispatch: "
+                f"{[(r.member_id, r.chain_id) for r in for_trigger]}"
+            )
+            assert for_trigger[0].member_id == "agy"
+            assert for_trigger[0].chain_id.startswith("ch-"), \
+                "the single run must be the timer's dispatch, not an extra goalctl admin nudge"
+            assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0
+        finally:
+            release.set()
+            sched.handle_new_message = orig_handle  # type: ignore[method-assign]
 
 
 def test_cancel_queued_before_never_resurrects_a_cancelled_handle(tmp_path):
