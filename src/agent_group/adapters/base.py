@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import os
 import re
 import subprocess
 import time
@@ -120,6 +121,46 @@ class RunRequest:
     cancel_event: asyncio.Event | None = None
     budget_report: dict[str, Any] | None = None
     on_argv_built: Callable[[], None] | None = None
+
+
+_SAFE_CHILD_ENV = {
+    # Windows / OS basics required by CLI harnesses (case-insensitive matching below).
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "OS",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "COMPUTERNAME", "LOGONSERVER",
+    "USERNAME", "USERDOMAIN", "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH",
+    "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "PUBLIC", "ALLUSERSPROFILE",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+    "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432",
+    "SESSIONNAME", "DRIVERDATA", "PSMODULEPATH", "POWERSHELL_DISTRIBUTION_CHANNEL",
+    # Unix basics
+    "SHELL", "LOGNAME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "COLORTERM",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+    # Runtime toolchain config (non-secret paths)
+    "NVM_HOME", "NVM_SYMLINK", "PNPM_HOME", "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "PYTHONUTF8", "PYTHONIOENCODING",
+    # Proxy / CA configuration (no secrets; URLs may still carry tokens but host env already owns them)
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+}
+
+
+def build_child_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a minimal whitelisted child environment plus explicit capability vars.
+
+    Host secrets such as AGENT_GROUP_VAULT_ADMIN_TOKEN, OPENAI_API_KEY or arbitrary
+    unrelated env vars are never inherited by CLI harness subprocesses.
+    """
+    out: dict[str, str] = {}
+    for key, value in os.environ.items():
+        up = key.upper()
+        if up in _SAFE_CHILD_ENV or up.startswith("LC_") or up.startswith("XDG_"):
+            out[key] = value
+    for key, value in (extra_env or {}).items():
+        if not key or "\x00" in str(key) or "\x00" in str(value):
+            continue
+        out[str(key)] = str(value)
+    return out
 
 
 @dataclass(slots=True)
@@ -537,6 +578,8 @@ async def run_subprocess_async(
 ) -> tuple[int | None, str, str, bool, bool, int]:
     """Run subprocess asynchronously with streaming cancel + timeout + Windows tree kill."""
     t0 = time.monotonic()
+    if env is None:
+        env = build_child_env()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = await asyncio.create_subprocess_exec(
         *argv,
@@ -675,6 +718,8 @@ async def run_subprocess_streaming_async(
 
     def _touch() -> None:
         activity[0] = time.monotonic()
+    if env is None:
+        env = build_child_env()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = await asyncio.create_subprocess_exec(
         *argv,

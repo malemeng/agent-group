@@ -8,6 +8,7 @@ from .base import (
     HarnessAdapter,
     RunRequest,
     RunResult,
+    build_child_env,
     cap_prompt_for_windows_argv,
     emit_stream,
     run_subprocess_streaming_async,
@@ -67,7 +68,7 @@ class QoderCliAdapter(HarnessAdapter):
             timeout_sec=req.timeout_sec,
             on_pid=req.on_pid,
             cancel_event=req.cancel_event,
-            env=({**os.environ, **req.extra_env} if getattr(req, "extra_env", None) else None),
+            env=build_child_env(getattr(req, "extra_env", None)),
             timeout_meta=timeout_meta,
         )
         if cancelled:

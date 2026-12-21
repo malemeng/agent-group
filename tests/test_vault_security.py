@@ -511,6 +511,175 @@ async def test_stream_emitter_rolling_redaction_and_request_repr(tmp_path):
     assert secret not in shown and token not in shown
 
 
+def test_child_env_whitelist_hides_host_secrets_and_admin_token(monkeypatch):
+    from agent_group.adapters.base import build_child_env
+
+    monkeypatch.setenv("AGENT_GROUP_VAULT_ADMIN_TOKEN", "admin-secret-env-token")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-host-UNRELATED-SECRET")
+    monkeypatch.setenv("RANDOM_HOST_SECRET", "should-not-inherit")
+    monkeypatch.setenv("PATH", "C:\\Windows\\System32")
+    env = build_child_env({"AGENT_GROUP_RUN_TOKEN": "vrt_run_token_only"})
+    assert env["PATH"] == "C:\\Windows\\System32"
+    assert env["AGENT_GROUP_RUN_TOKEN"] == "vrt_run_token_only"
+    for bad in ("AGENT_GROUP_VAULT_ADMIN_TOKEN", "OPENAI_API_KEY", "RANDOM_HOST_SECRET"):
+        assert bad not in env
+    joined = json.dumps(env)
+    assert "admin-secret-env-token" not in joined
+    assert "sk-host-UNRELATED-SECRET" not in joined
+    assert "should-not-inherit" not in joined
+
+
+def test_redaction_failure_fails_closed_for_store_and_bus(tmp_path):
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        store = app.state.store
+        bus = app.state.bus
+        secret = "sk-should-never-leak-999"
+        boom_count = {"n": 0}
+
+        def broken_redactor(obj):
+            boom_count["n"] += 1
+            raise RuntimeError("redactor exploded")
+
+        # Direct store fail-closed with broken redactor: neither content nor metadata leak.
+        store.set_redactor(broken_redactor)
+        try:
+            gid = _group(client, "fail-closed-store")
+            msg = store.append_message(
+                group_id=gid, sender_id="agy", sender_type="agent", msg_type="chat",
+                content=f"leak {secret}", chain_id="c1", hop=0, metadata={"trace": [{"detail": secret}]},
+            )
+            assert secret not in msg.content and "[REDACTED]" in msg.content
+            assert secret not in json.dumps(msg.metadata)
+            rid = store.create_run(
+                group_id=gid, member_id="agy", trigger_msg_id=msg.id, chain_id="c1", hop=0,
+            ).id
+            updated = store.update_run(rid, error_summary=f"err {secret}", stdout_text=f"out {secret}")
+            assert secret not in (updated.error_summary or "")
+            assert secret not in (updated.stdout_text or "")
+        finally:
+            store.set_redactor(app.state.vault.redactor.redact_obj)
+
+        # Bus fail-closed with broken redactor: published event contains no raw secret.
+        bus.set_redactor(broken_redactor)
+        try:
+            # Use a fresh bus in a dedicated loop for deterministic in-test verification.
+            from agent_group.bus import EventBus
+            bus2 = EventBus()
+            bus2.set_redactor(broken_redactor)
+            async def run_bus():
+                agen = bus2.subscribe()
+                reader = asyncio.ensure_future(agen.__anext__())
+                await asyncio.sleep(0.01)
+                await bus2.publish("message", {"content": f"leak {secret}", "nested": {"x": secret}}, group_id="g1")
+                evt = await asyncio.wait_for(reader, timeout=1.0)
+                await agen.aclose()
+                return evt
+            evt = asyncio.run(run_bus())
+            dumped = json.dumps(evt.data)
+            assert secret not in dumped and "[REDACTED]" in dumped
+            assert boom_count["n"] >= 2
+        finally:
+            bus.set_redactor(app.state.vault.redactor.redact_obj)
+
+
+def test_token_expiry_and_concurrent_run_isolation(tmp_path):
+    with _http_server() as (base, _port, _seen):
+        app = _app(tmp_path)
+        with TestClient(app) as client:
+            g1 = _group(client, "并发A")
+            g2 = _group(client, "并发B")
+            _create_http_item(client, g1, "agy", base, alias="api-a")
+            _create_http_item(client, g2, "dsh", base, alias="api-b")
+            svc = app.state.vault
+            tok_a = svc.issue_run_token("run-a", g1, "agy")
+            tok_b = svc.issue_run_token("run-b", g2, "dsh")
+            assert tok_a != tok_b
+            hdr_a = {"X-Agent-Group-Run-Token": tok_a}
+            hdr_b = {"X-Agent-Group-Run-Token": tok_b}
+            # Each run may only call its own scoped alias.
+            assert client.post("/api/vault/http-call", headers=hdr_a,
+                               json={"alias": "api-a", "operation": "ok"}).status_code == 200
+            assert client.post("/api/vault/http-call", headers=hdr_b,
+                               json={"alias": "api-b", "operation": "ok"}).status_code == 200
+            assert client.post("/api/vault/http-call", headers=hdr_a,
+                               json={"alias": "api-b", "operation": "ok"}).status_code == 403
+            # Revoking run A does not affect run B.
+            svc.revoke_run("run-a")
+            assert client.post("/api/vault/http-call", headers=hdr_a,
+                               json={"alias": "api-a", "operation": "ok"}).status_code == 403
+            assert client.post("/api/vault/http-call", headers=hdr_b,
+                               json={"alias": "api-b", "operation": "ok"}).status_code == 200
+            # Expired token rejected immediately (simulate clock advancement).
+            rec = svc.authenticate_token(tok_b)
+            assert rec is not None
+            rec.expires_at = time.monotonic() - 1
+            assert svc.authenticate_token(tok_b) is None
+            assert client.post("/api/vault/http-call", headers=hdr_b,
+                               json={"alias": "api-b", "operation": "ok"}).status_code == 403
+
+
+def test_audit_never_stores_raw_openai_base_url_and_no_admin_token_file(tmp_path):
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        gid = _group(client, "审计不记URL")
+        base = "https://secret-host.internal.example/v1"
+        r = client.post("/api/vault/items", headers=_admin_headers(), json={
+            "alias": "K1", "kind": "api_key",
+            "scope": {"group_ids": [gid], "member_ids": ["agy"]},
+            "meta": {"description": "k", "allowed_api_bases": [base]},
+            "payload": {"value": "sk-audit-SECRET-1"},
+        })
+        assert r.status_code == 200
+        svc = app.state.vault
+        # Denied because wrong base: audit must not include raw requested URL.
+        bad_url = "https://raw-bad-url.example:8443/v1"
+        assert svc.resolve_openai_key("K1", gid, "agy", bad_url, run_id="r-x") == (None, "denied")
+        audit = client.get("/api/vault/audit", headers=_admin_headers()).json()["audit"]
+        audit_text = json.dumps(audit)
+        assert "raw-bad-url" not in audit_text and "secret-host.internal" not in audit_text
+        assert "endpoint_id" in audit_text
+        assert "sk-audit-SECRET-1" not in audit_text
+
+    # Default app (no explicit ADMIN token) must not write a management token file.
+    settings = AppSettings(data_dir=tmp_path / "default_data", web_dir=tmp_path / "web")
+    default_app = create_app(settings, adapters={})
+    token_file = settings.data_dir / "vault_admin.token"
+    assert not token_file.exists()
+    with TestClient(default_app) as client:
+        status = client.get("/api/vault/status").json()
+        assert status["admin_token_file"] == ""
+        # Management is locked unless configured via env/settings.
+        assert client.get("/api/vault/items").status_code == 403
+
+
+def test_scheduler_cancel_leaves_redacted_output(tmp_path):
+    secret = "sk-cancel-SECRET-31337"
+
+    async def handler(req: RunRequest) -> RunResult:
+        return RunResult(ok=False, cancelled=True, stdout_text=f"partial {secret}",
+                         stderr_text=f"err {secret}", duration_ms=1)
+
+    app = _app(tmp_path, handler=handler)
+    with TestClient(app) as client:
+        gid = _group(client, "取消脱敏")
+        app.state.vault.redactor.register(secret)
+        try:
+            store = app.state.store
+            client.post(f"/api/groups/{gid}/messages", json={"content": "@agy 测试取消"})
+            assert _wait_until(
+                lambda: any(r.status == "cancelled" for r in store.list_runs(gid)),
+                timeout=4.0,
+            )
+            run = next(r for r in store.list_runs(gid) if r.status == "cancelled")
+            assert secret not in (run.stdout_text or "")
+            assert secret not in (run.stderr_text or "")
+            sys_msgs = [m for m in store.list_messages(gid) if m.msg_type == "system"]
+            assert secret not in json.dumps([m.content for m in sys_msgs])
+        finally:
+            app.state.vault.redactor.unregister(secret)
+
+
 def test_vault_capabilities_boundaries_and_claim(tmp_path):
     app = _app(tmp_path)
     with TestClient(app) as client:

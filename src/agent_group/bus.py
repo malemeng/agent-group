@@ -7,6 +7,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
+from .vault import fail_closed_redact
+
 
 @dataclass(slots=True)
 class BusEvent:
@@ -36,7 +38,8 @@ class EventBus:
             try:
                 data = self._redactor(data)
             except Exception:
-                pass
+                # Fail closed: never broadcast raw content when redaction fails.
+                data = fail_closed_redact(data)
         evt = BusEvent(event=event, data=data, group_id=group_id)
         async with self._lock:
             targets = list(self._subscribers.items())

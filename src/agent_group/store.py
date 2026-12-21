@@ -352,7 +352,8 @@ class GroupStore:
         try:
             return self._redactor(value)
         except Exception:
-            return value
+            # Fail closed: replace text rather than persisting raw content.
+            return "[REDACTED]"
 
     def _redact_obj(self, value: Any) -> Any:
         if self._redactor is None:
@@ -360,7 +361,8 @@ class GroupStore:
         try:
             return self._redactor(value)
         except Exception:
-            return value
+            from .vault import fail_closed_redact
+            return fail_closed_redact(value)
 
     def _migrate_schema(self) -> None:
         """Safely add columns introduced in newer schema versions and backfill FTS if needed."""

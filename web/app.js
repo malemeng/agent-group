@@ -1735,10 +1735,12 @@
   function choiceGroupWaiting() {
     const g = state.currentGroup || {};
     if (g.goal_status === "waiting_user" || g.pause_reason === "waiting_user") return true;
+    // Goal finished (active_goal is kept for history): new owner-choice cards are actionable.
+    if (g.goal_status === "done") return true;
     // Non-goal chats can still ask the owner with [[CHOICES]]: keep those cards actionable
-    // instead of rendering disabled dead buttons. Active-goal groups require waiting_user.
+    // instead of rendering disabled dead buttons. Running/paused goals require waiting_user.
     if (g.active_goal) return false;
-    return ["idle", "done", ""].includes(g.goal_status || "");
+    return ["idle", ""].includes(g.goal_status || "");
   }
 
   function isChoiceLocked(msg) {
@@ -3112,11 +3114,11 @@
         <div class="vault-hint">铁律：Harness 有权「使用」凭证，不等于有权「读取」明文。列表永不回显密钥；Prompt 只放别名与用途。</div>
         <div class="vault-hint">边界：DPAPI 绑定当前 Windows 用户（漫游配置等跨机例外见微软说明）；SSH Profile 一期仅加密保存、不执行命令；常驻桌面 GUI MCP 一期不授予凭证调用权。</div>
         <div class="vault-row">
-          <input id="vaultAdminTokenInput" type="password" autocomplete="off" placeholder="${vaultAdminToken ? "管理令牌已在本页内存中" : "输入管理令牌（见下方 token 文件）"}">
+          <input id="vaultAdminTokenInput" type="password" autocomplete="off" placeholder="${vaultAdminToken ? "管理令牌已在本页内存中" : "输入管理令牌（AGENT_GROUP_VAULT_ADMIN_TOKEN）"}">
           <button id="vaultConnectBtn" type="button" class="mini-btn">${vaultAdminToken ? "刷新" : "连接"}</button>
           ${vaultAdminToken ? '<button id="vaultDisconnectBtn" type="button" class="mini-btn">断开</button>' : ""}
         </div>
-        <div class="vault-hint">DPAPI: ${status.dpapi_available ? "可用" : "不可用（非 Windows 将 fail-closed）"} · 条目数: ${status.item_count} · 管理令牌: ${status.admin_token_file ? `文件 <code>${esc(status.admin_token_file)}</code>` : (status.admin_token_source === "env" ? "由环境变量 <code>AGENT_GROUP_VAULT_ADMIN_TOKEN</code> 提供" : "当前进程内设置")}（前端仅保存在当前页面内存，不写 localStorage）</div>
+        <div class="vault-hint">DPAPI: ${status.dpapi_available ? "可用" : "不可用（非 Windows 将 fail-closed）"} · 条目数: ${status.item_count} · 管理令牌: ${status.admin_token_source === "env" ? "由环境变量 <code>AGENT_GROUP_VAULT_ADMIN_TOKEN</code> 提供" : "未配置（已锁定，请设置 <code>AGENT_GROUP_VAULT_ADMIN_TOKEN</code> 后重启；不落盘、不继承给子进程）"}（前端仅保存在当前页面内存，不写 localStorage）</div>
         <div class="vault-hint">可用能力：HTTP 绑定端点代理 ✔ · openai_compat 内存绑定 ✔ · SSH 执行 ✘（二期）</div>
       </div>
       <div id="vaultItemsPane"></div>

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import hmac
 import json
 import os
@@ -151,6 +152,19 @@ def decrypt_payload(item_id: str, cipher: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise VaultDecryptError("凭证内容格式异常")
     return payload
+
+
+def fail_closed_redact(obj: Any) -> Any:
+    """Last-resort redaction when the configured redactor itself raises: strip every string."""
+    if isinstance(obj, str):
+        return REDACTED
+    if isinstance(obj, dict):
+        return {k: fail_closed_redact(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [fail_closed_redact(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [fail_closed_redact(v) for v in obj]
+    return obj
 
 
 class SecretRedactor:
@@ -326,6 +340,12 @@ class CapabilityTokenManager:
 
 def normalize_base_url(value: object) -> str:
     return str(value or "").strip().rstrip("/")
+
+
+def endpoint_id(url: object) -> str:
+    """Non-reversible normalized endpoint identifier safe for audit logs (never the raw URL)."""
+    normalized = normalize_base_url(url)
+    return "ep_" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
 def _validate_base_url(value: object) -> str:
@@ -706,7 +726,7 @@ class VaultService:
         if not requested_base or not allowed_norm or requested_base not in allowed_norm:
             self._audit(row["id"], row["alias"], actor, "resolve_api_key", "denied", {
                 "reason": "api_base_not_allowed", "group_id": group_id, "member_id": member_id,
-                "api_base": requested_base,
+                "endpoint_id": endpoint_id(requested_base) if requested_base else "",
             })
             return None, "denied"
         secret = str(payload.get("value") or "").strip()
@@ -714,7 +734,8 @@ class VaultService:
             self._audit(row["id"], row["alias"], actor, "resolve_api_key", "denied", {"reason": "empty_secret"})
             return None, "denied"
         self._audit(row["id"], row["alias"], actor, "resolve_api_key", "allowed", {
-            "group_id": group_id, "member_id": member_id, "api_base": requested_base,
+            "group_id": group_id, "member_id": member_id,
+            "endpoint_id": endpoint_id(requested_base),
         })
         return secret, "ok"
 
@@ -758,7 +779,12 @@ class VaultService:
         method = str(op.get("method") or "GET").upper()
         path = str(op.get("path") or "")
         group = self.store.get_group(rec.group_id)
-        if group is not None and getattr(group, "access_mode", "readonly") == "readonly" and method not in _READONLY_METHODS:
+        if group is None:
+            self._audit(row["id"], row["alias"], actor, "http_call", "denied", {
+                "reason": "group_missing", "operation": op_name, "group_id": rec.group_id,
+            })
+            raise VaultAuthError("群聊不存在或已删除")
+        if getattr(group, "access_mode", "readonly") == "readonly" and method not in _READONLY_METHODS:
             self._audit(row["id"], row["alias"], actor, "http_call", "denied", {
                 "reason": "readonly_group", "operation": op_name, "method": method,
             })
@@ -830,27 +856,37 @@ class VaultService:
         try:
             # trust_env=False: never route a bound credential through ambient proxy env vars.
             async with httpx.AsyncClient(follow_redirects=False, timeout=20.0, trust_env=False) as client:
-                resp = await client.request(
+                async with client.stream(
                     method,
                     url,
                     params=query if query else None,
                     json=body if body is not None else None,
                     headers=headers,
-                )
-            if 300 <= resp.status_code < 400:
-                self._audit(row["id"], row["alias"], actor, "http_call", "denied", {
-                    "reason": "redirect_blocked", "operation": op_name, "status": resp.status_code,
-                })
-                raise VaultAuthError("目标端点重定向被拒绝")
-            raw = resp.content[:_MAX_RESPONSE_BYTES]
-            truncated = len(resp.content) > _MAX_RESPONSE_BYTES
-            text = raw.decode("utf-8", errors="replace")
+                ) as resp:
+                    status_code = resp.status_code
+                    if 300 <= status_code < 400:
+                        self._audit(row["id"], row["alias"], actor, "http_call", "denied", {
+                            "reason": "redirect_blocked", "operation": op_name, "status": status_code,
+                        })
+                        raise VaultAuthError("目标端点重定向被拒绝")
+                    buf = bytearray()
+                    truncated = False
+                    async for chunk in resp.aiter_bytes():
+                        if len(buf) >= _MAX_RESPONSE_BYTES:
+                            truncated = True
+                            break
+                        take = chunk[: _MAX_RESPONSE_BYTES - len(buf)]
+                        buf.extend(take)
+                        if len(take) < len(chunk):
+                            truncated = True
+                            break
+            text = bytes(buf).decode("utf-8", errors="replace")
             text = self.redactor.redact_text(text)
             self._audit(row["id"], row["alias"], actor, "http_call", "ok", {
-                "operation": op_name, "method": method, "status": resp.status_code,
+                "operation": op_name, "method": method, "status": status_code,
                 "group_id": rec.group_id, "member_id": rec.member_id, "run_id": rec.run_id,
             })
-            return {"status_code": resp.status_code, "body_text": text, "truncated": truncated}
+            return {"status_code": status_code, "body_text": text, "truncated": truncated}
         except VaultError:
             raise
         except Exception:

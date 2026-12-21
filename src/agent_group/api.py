@@ -8,11 +8,9 @@ import logging
 import io
 import json
 import mimetypes
-import os
 import secrets
 import time
 import uuid
-import contextlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -111,17 +109,10 @@ def create_app(
     vault_admin_token = (cfg.vault_admin_token or "").strip()
     vault_admin_token_file = ""
     if not vault_admin_token:
+        # Security default: never persist a management token to disk. Without an explicit
+        # AGENT_GROUP_VAULT_ADMIN_TOKEN the generated process-only token is unknown to the
+        # UI, so management stays effectively locked until the owner configures the env var.
         vault_admin_token = secrets.token_urlsafe(24)
-        try:
-            token_file = cfg.data_dir / "vault_admin.token"
-            token_file.write_text(vault_admin_token, encoding="utf-8")
-            with contextlib.suppress(OSError):
-                os.chmod(token_file, 0o600)
-            vault_admin_token_file = str(token_file)
-        except OSError:
-            pass
-    else:
-        vault_admin_token_file = ""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):

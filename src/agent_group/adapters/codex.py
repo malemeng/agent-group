@@ -13,6 +13,7 @@ from .base import (
     HarnessAdapter,
     RunRequest,
     RunResult,
+    build_child_env,
     emit_stream,
     image_attachment_paths,
     run_subprocess_async,
@@ -442,7 +443,7 @@ class CodexAdapter(HarnessAdapter):
             timeout_sec=req.timeout_sec,
             on_pid=req.on_pid,
             cancel_event=req.cancel_event,
-            env=({**os.environ, **req.extra_env} if getattr(req, "extra_env", None) else None),
+            env=build_child_env(getattr(req, "extra_env", None)),
             on_stdout_line=_on_stdout_line,
             timeout_meta=timeout_meta,
         )

@@ -248,6 +248,24 @@ def test_reply_metadata_choices_and_need_user_fallback_end_to_end(tmp_path):
         assert store.get_group(gid4).goal_status == "idle"
         assert store.get_group(gid4).paused is False
 
+        # 5) Completed goal retains active_goal: stray tags are stripped and choices remain usable.
+        gid5 = client.post("/api/groups", json={"name": "目标完成后的卡片"}).json()["id"]
+        client.patch(f"/api/groups/{gid5}", json={"trigger_mode": "mention"})
+        store.update_group(gid5, GroupUpdate(admin_member_id="agy"))
+        store.set_group_goal(gid5, "已完成的目标", max_rounds=5, admin_member_id="agy")
+        store.update_goal_state(gid5, goal_status="done", goal_round=1, paused=False)
+        holder["text"] = "后续还要做吗？\n[[NEED_USER]]\n[[CHOICES: 继续做 | 先归档]]"
+        client.post(f"/api/groups/{gid5}/messages", json={"content": "@agy 收尾确认"})
+        assert _wait_until(
+            lambda: any(m.sender_id == "agy" and m.metadata.get("choices") for m in store.list_messages(gid5)),
+            timeout=3.0,
+        )
+        msg5 = next(m for m in store.list_messages(gid5) if m.sender_id == "agy" and m.metadata.get("choices"))
+        assert "[[NEED_USER]]" not in msg5.content and "[[CHOICES" not in msg5.content
+        assert [c["label"] for c in msg5.metadata["choices"]] == ["继续做", "先归档"]
+        assert store.get_group(gid5).active_goal == "已完成的目标"
+        assert store.get_group(gid5).goal_status == "done"
+
 
 # ── Frontend harnesses ───────────────────────────────────────────────────────
 
@@ -328,7 +346,10 @@ assert.equal(activeChoiceMessage()?.id, 10);
 assert.equal(choiceTakeoverContext()?.id, 10);
 state.currentGroup = {goal_status:"idle", pause_reason:"none", active_goal:"已有目标"};
 assert.ok(renderChoiceCard(msgA).includes("disabled"), "active-goal idle group still locks stale cards");
-state.currentGroup.goal_status = "waiting_user"; state.currentGroup.pause_reason = "waiting_user";
+state.currentGroup = {goal_status:"done", pause_reason:"none", active_goal:"已完成但保留的目标"};
+assert.ok(!renderChoiceCard(msgA).includes("disabled"), "completed goal (active_goal kept) must unlock new cards");
+assert.equal(activeChoiceMessage()?.id, 10);
+state.currentGroup = {goal_status:"waiting_user", pause_reason:"waiting_user", active_goal:"进行中的目标"};
 
 // 3) Focus cycling: options + custom, circular.
 choiceFocus = null;

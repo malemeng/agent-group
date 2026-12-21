@@ -26,11 +26,12 @@ def run_conpty(
     *,
     cancel_event: threading.Event | None = None,
     on_pid: callable | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int | None, str, bool, bool]:
     """Run argv inside Windows ConPTY. Returns (exit_code, cleaned_text, timed_out, cancelled)."""
     from winpty import PtyProcess
 
-    proc = PtyProcess.spawn(argv, cwd=cwd, dimensions=(40, 240))
+    proc = PtyProcess.spawn(argv, cwd=cwd, env=env, dimensions=(40, 240))
     if on_pid and getattr(proc, "pid", None):
         with contextlib.suppress(Exception):
             on_pid(int(proc.pid))
