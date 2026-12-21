@@ -107,6 +107,12 @@ class RunRequest:
     access_mode: str = "readonly"
     api_base: str | None = None
     api_key_env: str | None = None
+    # Resolved vault credentials are held in memory only; never include them in repr/logs.
+    vault_api_key: str | None = field(default=None, repr=False)
+    vault_api_key_state: str = "legacy"  # legacy | ok | denied
+    vault_api_key_error: str = ""
+    # Non-secret capability env (AGENT_GROUP_RUN_TOKEN) for the run's child processes.
+    extra_env: dict[str, str] = field(default_factory=dict, repr=False)
     static_system_prompt: str = ""
     history_messages: list[dict[str, str]] = field(default_factory=list)
     on_pid: Callable[[int], None] | None = None

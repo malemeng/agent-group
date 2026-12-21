@@ -75,6 +75,9 @@ class AppSettings:
     default_max_relay_hops: int = 6
     max_upload_bytes: int = 50 * 1024 * 1024  # 50 MB
     max_extract_chars: int = 16000  # smart head/tail slice budget per file
+    vault_admin_token: str = field(
+        default_factory=lambda: os.environ.get("AGENT_GROUP_VAULT_ADMIN_TOKEN", "")
+    )
 
     @property
     def db_path(self) -> Path:

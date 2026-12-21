@@ -298,6 +298,30 @@ CREATE TABLE IF NOT EXISTS runs (
     FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_runs_group ON runs(group_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS vault_items (
+    id TEXT PRIMARY KEY,
+    alias TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    scope_json TEXT NOT NULL DEFAULT '{}',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    secret_cipher TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vault_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    item_id TEXT,
+    item_alias TEXT,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    result TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_vault_audit_ts ON vault_audit(id DESC);
 """
 
 
@@ -316,6 +340,27 @@ class GroupStore:
         self._conn.executescript(SCHEMA_SQL)
         self._migrate_schema()
         self._conn.commit()
+        self._redactor = None
+
+    def set_redactor(self, redactor: Any) -> None:
+        """Install a callable(obj) -> obj redactor applied before persisting text/metadata."""
+        self._redactor = redactor
+
+    def _redact_text(self, value: Any) -> Any:
+        if self._redactor is None or not isinstance(value, str):
+            return value
+        try:
+            return self._redactor(value)
+        except Exception:
+            return value
+
+    def _redact_obj(self, value: Any) -> Any:
+        if self._redactor is None:
+            return value
+        try:
+            return self._redactor(value)
+        except Exception:
+            return value
 
     def _migrate_schema(self) -> None:
         """Safely add columns introduced in newer schema versions and backfill FTS if needed."""
@@ -1649,6 +1694,8 @@ class GroupStore:
         created_at: str | None = None,
     ) -> Message:
         now = created_at or utc_now()
+        content = self._redact_text(content)
+        metadata = self._redact_obj(metadata)
         with self._tx() as conn:
             cur = conn.execute(
                 """
@@ -2272,6 +2319,10 @@ class GroupStore:
     ) -> RunRecord | None:
         fields: list[str] = []
         params: list[Any] = []
+        prompt_text = self._redact_text(prompt_text)
+        stdout_text = self._redact_text(stdout_text)
+        stderr_text = self._redact_text(stderr_text)
+        error_summary = self._redact_text(error_summary)
         mapping = {
             "status": status,
             "model_used": model_used,
@@ -2347,6 +2398,155 @@ class GroupStore:
             return [self._row_to_run(r) for r in rows]
 
     # ── Export / Import ──────────────────────────────────────────────────────
+
+    # ── Credential Vault (never included in group export bundles) ────────────
+
+    @staticmethod
+    def _vault_row_to_dict(row: sqlite3.Row, *, include_secret: bool = False) -> dict[str, Any]:
+        try:
+            scope = json.loads(row["scope_json"] or "{}")
+        except Exception:
+            scope = {}
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+        except Exception:
+            meta = {}
+        out: dict[str, Any] = {
+            "id": row["id"],
+            "alias": row["alias"],
+            "kind": row["kind"],
+            "scope": scope if isinstance(scope, dict) else {},
+            "meta": meta if isinstance(meta, dict) else {},
+            "enabled": bool(row["enabled"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if include_secret:
+            out["secret_cipher"] = row["secret_cipher"]
+        return out
+
+    def create_vault_item(
+        self,
+        *,
+        item_id: str,
+        alias: str,
+        kind: str,
+        scope: dict[str, Any],
+        meta: dict[str, Any],
+        secret_cipher: str,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO vault_items
+                    (id, alias, kind, scope_json, meta_json, secret_cipher, enabled, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_id, alias, kind, _json_dumps(scope), _json_dumps(meta),
+                    secret_cipher, 1 if enabled else 0, now, now,
+                ),
+            )
+        return self.get_vault_item(item_id) or {}
+
+    def get_vault_item(self, item_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM vault_items WHERE id = ?", (item_id,)
+            ).fetchone()
+        return self._vault_row_to_dict(row, include_secret=True) if row else None
+
+    def get_vault_item_by_alias(self, alias: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM vault_items WHERE alias = ?", (alias,)
+            ).fetchone()
+        return self._vault_row_to_dict(row, include_secret=True) if row else None
+
+    def list_vault_items(self, *, include_secret: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM vault_items ORDER BY alias").fetchall()
+        return [self._vault_row_to_dict(r, include_secret=include_secret) for r in rows]
+
+    def update_vault_item(self, item_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.get_vault_item(item_id):
+            return None
+        mapping: dict[str, Any] = {}
+        if "alias" in fields:
+            mapping["alias"] = str(fields["alias"])
+        if "kind" in fields:
+            mapping["kind"] = str(fields["kind"])
+        if "scope" in fields:
+            mapping["scope_json"] = _json_dumps(fields["scope"])
+        if "meta" in fields:
+            mapping["meta_json"] = _json_dumps(fields["meta"])
+        if "secret_cipher" in fields:
+            mapping["secret_cipher"] = str(fields["secret_cipher"])
+        if "enabled" in fields:
+            mapping["enabled"] = 1 if fields["enabled"] else 0
+        if not mapping:
+            return self.get_vault_item(item_id)
+        mapping["updated_at"] = utc_now()
+        sets = ", ".join(f"{k} = ?" for k in mapping)
+        params = list(mapping.values()) + [item_id]
+        with self._tx() as conn:
+            conn.execute(f"UPDATE vault_items SET {sets} WHERE id = ?", params)
+        return self.get_vault_item(item_id)
+
+    def delete_vault_item(self, item_id: str) -> bool:
+        with self._tx() as conn:
+            cur = conn.execute("DELETE FROM vault_items WHERE id = ?", (item_id,))
+            return cur.rowcount > 0
+
+    def append_vault_audit(
+        self,
+        *,
+        item_id: str | None,
+        item_alias: str | None,
+        actor: str,
+        action: str,
+        result: str,
+        detail: dict[str, Any] | None = None,
+        max_rows: int = 2000,
+    ) -> None:
+        now = utc_now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO vault_audit (ts, item_id, item_alias, actor, action, result, detail_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now, item_id, item_alias, actor, action, result, _json_dumps(detail or {})),
+            )
+            row = conn.execute("SELECT MAX(id) AS mx FROM vault_audit").fetchone()
+            max_id = int(row["mx"]) if row and row["mx"] is not None else 0
+            if max_id > max_rows:
+                conn.execute("DELETE FROM vault_audit WHERE id <= ?", (max_id - max_rows,))
+
+    def list_vault_audit(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM vault_audit ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                detail = json.loads(row["detail_json"] or "{}")
+            except Exception:
+                detail = {}
+            out.append({
+                "id": int(row["id"]),
+                "ts": row["ts"],
+                "item_id": row["item_id"],
+                "item_alias": row["item_alias"],
+                "actor": row["actor"],
+                "action": row["action"],
+                "result": row["result"],
+                "detail": detail if isinstance(detail, dict) else {},
+            })
+        return out
 
     def export_group_bundle(self, group_id: str) -> dict[str, Any] | None:
         group = self.get_group(group_id)

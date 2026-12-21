@@ -561,6 +561,16 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
   color: #fff; line-height: 1.5; flex-shrink: 0;
 }
 .choice-custom { border-style: dashed; }
+/* Credential vault settings panel */
+.vault-card { display: flex; flex-direction: column; gap: 8px; }
+.vault-hint { font-size: 12px; color: var(--text-muted); line-height: 1.55; }
+.vault-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.vault-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 6px; }
+.vault-grid input, .vault-grid select, .vault-row input { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-panel); color: var(--text); font-size: 12.5px; }
+.vault-json { width: 100%; min-height: 58px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-panel); color: var(--text); resize: vertical; }
+.vault-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.vault-table th, .vault-table td { border-bottom: 1px solid var(--border); padding: 4px 6px; text-align: left; vertical-align: top; word-break: break-all; }
+.vault-table code { font-size: 11px; color: var(--text-muted); }
 
 /* ── Chat Body & QQ Bubbles ────────────────────────────────────────────────── */
 .chat-body {

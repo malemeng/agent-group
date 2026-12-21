@@ -11,8 +11,14 @@ import httpx
 BASE_URL = os.environ.get("AGENT_GROUP_URL", "http://127.0.0.1:8787").rstrip("/")
 
 
-def _client() -> httpx.Client:
-    return httpx.Client(base_url=BASE_URL, timeout=30.0)
+def _client(extra_headers: dict[str, str] | None = None) -> httpx.Client:
+    headers = dict(extra_headers or {})
+    return httpx.Client(base_url=BASE_URL, timeout=30.0, headers=headers)
+
+
+def _run_token_headers() -> dict[str, str]:
+    token = (os.environ.get("AGENT_GROUP_RUN_TOKEN") or "").strip()
+    return {"X-Agent-Group-Run-Token": token} if token else {}
 
 
 def _load_mcp_server_class():
@@ -115,6 +121,36 @@ def create_mcp_server():
         """Pause or resume automatic @mention relay in a group."""
         with _client() as client:
             r = client.patch(f"/api/groups/{group_id}", json={"paused": paused})
+            r.raise_for_status()
+            return json.dumps(r.json(), ensure_ascii=False, indent=2)
+
+    @mcp.tool()
+    def vault_list() -> str:
+        """List credential aliases/operations available to the current run (never secret values)."""
+        with _client(_run_token_headers()) as client:
+            r = client.get("/api/vault/available")
+            r.raise_for_status()
+            return json.dumps(r.json(), ensure_ascii=False, indent=2)
+
+    @mcp.tool()
+    def vault_http_call(
+        alias: str,
+        operation: str,
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> str:
+        """Call a pre-bound HTTP endpoint operation via the backend vault proxy.
+
+        Identity is derived exclusively from AGENT_GROUP_RUN_TOKEN; no caller-supplied
+        group/member identity is accepted.
+        """
+        payload: dict[str, Any] = {"alias": alias, "operation": operation}
+        if query is not None:
+            payload["query"] = query
+        if body is not None:
+            payload["body"] = body
+        with _client(_run_token_headers()) as client:
+            r = client.post("/api/vault/http-call", json=payload)
             r.raise_for_status()
             return json.dumps(r.json(), ensure_ascii=False, indent=2)
 

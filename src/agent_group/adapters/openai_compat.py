@@ -152,8 +152,27 @@ class OpenAICompatAdapter(HarnessAdapter):
 
         url = _build_endpoint_url(raw_base)
         key_env_name = (req.api_key_env or "OPENAI_API_KEY").strip() or "OPENAI_API_KEY"
-        # Strictly read from environment; allow empty key for local Ollama / vLLM / AutoDL endpoints.
-        api_key = (os.environ.get(key_env_name) or "").strip()
+        key_state = getattr(req, "vault_api_key_state", "legacy") or "legacy"
+        if key_state == "denied":
+            return RunResult(
+                ok=False,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                error_summary="凭证授权失败：vault 绑定校验未通过，已拒绝回退宿主环境变量（"
+                              + (getattr(req, "vault_api_key_error", "") or "未授权") + "）",
+                trace=snapshot_trace(trace),
+            )
+        if key_state == "ok":
+            api_key = (getattr(req, "vault_api_key", None) or "").strip()
+            if not api_key:
+                return RunResult(
+                    ok=False,
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    error_summary="凭证授权失败：vault 凭据为空",
+                    trace=snapshot_trace(trace),
+                )
+        else:
+            # Legacy mode: no vault entry for this key name -> host env compatibility.
+            api_key = (os.environ.get(key_env_name) or "").strip()
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key:

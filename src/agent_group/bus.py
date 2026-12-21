@@ -25,8 +25,18 @@ class EventBus:
     def __init__(self) -> None:
         self._subscribers: dict[asyncio.Queue[BusEvent], str | None] = {}
         self._lock = asyncio.Lock()
+        self._redactor = None
+
+    def set_redactor(self, redactor: Any = None) -> None:
+        """Install a callable(obj) -> obj applied to every published event payload."""
+        self._redactor = redactor
 
     async def publish(self, event: str, data: dict[str, Any], group_id: str | None = None) -> None:
+        if self._redactor is not None:
+            try:
+                data = self._redactor(data)
+            except Exception:
+                pass
         evt = BusEvent(event=event, data=data, group_id=group_id)
         async with self._lock:
             targets = list(self._subscribers.items())

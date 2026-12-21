@@ -364,10 +364,13 @@ class GroupScheduler:
         store: GroupStore,
         bus: EventBus,
         adapters: dict[str, HarnessAdapter] | None = None,
+        *,
+        vault: Any | None = None,
     ):
         self.settings = settings
         self.store = store
         self.bus = bus
+        self.vault = vault
         self.adapters: dict[str, HarnessAdapter] = adapters or {
             "agy": AgyAdapter(),
             "dsh": DshAdapter(),
@@ -808,10 +811,27 @@ class GroupScheduler:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    def _redact_result(self, res: RunResult) -> RunResult:
+        if self.vault is None:
+            return res
+        try:
+            red = self.vault.redactor
+            res.text = red.redact_text(res.text)
+            res.stdout_text = red.redact_text(res.stdout_text)
+            res.stderr_text = red.redact_text(res.stderr_text)
+            if res.error_summary is not None:
+                res.error_summary = red.redact_text(res.error_summary)
+            if res.trace:
+                res.trace = red.redact_obj(res.trace)
+        except Exception:
+            pass
+        return res
+
     def _make_stream_emitter(self, run_id: str, group_id: str, member_id: str):
         """Return (on_stream_cb, emit_forced_cb) throttled to ~1 SSE event per 200ms.
 
         Always emits immediately when phase changes or any trace step starts/finishes/errors.
+        Draft/trace text is redacted with a rolling tail so split secrets never leak.
         """
         run_t0 = time.monotonic()
         last_emit_ts = 0.0
@@ -819,18 +839,39 @@ class GroupScheduler:
         last_draft = ""
         last_trace: list[dict[str, Any]] = []
         last_trace_sig: tuple[tuple[str, str], ...] = ()
+        stream_red = self.vault.redactor.stream_redactor() if self.vault is not None else None
+        raw_stream = ""
+        safe_stream = ""
 
         async def _emit(payload: dict[str, Any], *, force: bool = False) -> None:
             nonlocal last_emit_ts, last_phase, last_draft, last_trace, last_trace_sig
+            nonlocal raw_stream, safe_stream
             now = time.monotonic()
             phase = str(payload.get("phase") or last_phase or "")
             if "draft_text" in payload and payload.get("draft_text") is not None:
-                draft_text = str(payload["draft_text"])
+                new_draft = str(payload["draft_text"])
+                if stream_red is not None:
+                    if new_draft.startswith(raw_stream):
+                        delta = new_draft[len(raw_stream):]
+                        if delta:
+                            safe_stream += stream_red.feed(delta)
+                    else:
+                        stream_red.reset()
+                        raw_stream = ""
+                        safe_stream = stream_red.feed(new_draft) if new_draft else ""
+                    raw_stream = new_draft
+                    if payload.get("done"):
+                        safe_stream += stream_red.flush()
+                    draft_text = safe_stream
+                else:
+                    draft_text = new_draft
             else:
                 draft_text = last_draft
             incoming_trace = payload.get("trace")
             if isinstance(incoming_trace, list):
                 cur_trace = [dict(s) for s in incoming_trace if isinstance(s, dict)]
+                if self.vault is not None:
+                    cur_trace = self.vault.redactor.redact_obj(cur_trace)
                 cur_trace_sig = tuple((str(s.get("id") or ""), str(s.get("status") or "")) for s in cur_trace)
             else:
                 cur_trace = last_trace
@@ -1649,6 +1690,8 @@ class GroupScheduler:
         member_lock = self._get_member_lock(run.group_id, run.member_id)
         emit_forced = None
         stream_closed = False
+        vault_token: str | None = None
+        vault_secret_registered: str | None = None
         try:
             async with member_lock:
                 if handle.cancel_event.is_set():
@@ -1813,6 +1856,19 @@ class GroupScheduler:
                         )
                         prompt_log = prompt
 
+                    # Vault directory is alias-only (never secret values); never stored as a secret.
+                    vault_dir = self.vault.prompt_directory(group.id, member.id) if self.vault is not None else ""
+                    if vault_dir:
+                        if member.harness == "openai_compat":
+                            static_sys = (static_sys + "\n\n" + vault_dir).strip()
+                            prompt_log = (
+                                f"[SYSTEM]\n{static_sys}\n\n[HISTORY: {len(history_msgs)} blocks]\n\n"
+                                f"[USER]\n{prompt}"
+                            )
+                        else:
+                            prompt = prompt + "\n\n" + vault_dir
+                            prompt_log = prompt
+
                     # Collect attachments from the exact messages rendered into the prompt
                     # (resume delta vs rolling window), so native image flags stay aligned.
                     window_msgs = select_window_messages(messages, trigger_msg)
@@ -1877,9 +1933,37 @@ class GroupScheduler:
                         try:
                             if retry:
                                 save_meta("built")
-                            return await adapter.run(req)
+                            return self._redact_result(await adapter.run(req))
                         finally:
                             active = False
+
+                    vault_api_key = None
+                    vault_key_state = "legacy"
+                    vault_key_error = ""
+                    extra_env: dict[str, str] = {}
+                    if self.vault is not None:
+                        try:
+                            vault_token = self.vault.issue_run_token(
+                                run_id, group.id, member.id,
+                                ttl_sec=min(float(member.timeout_sec) + 60.0, 3600.0),
+                            )
+                            extra_env["AGENT_GROUP_RUN_TOKEN"] = vault_token
+                        except Exception:
+                            logger.exception("Failed to issue run capability token")
+                        if member.harness == "openai_compat":
+                            key_name = (getattr(member, "api_key_env", None) or "OPENAI_API_KEY").strip() or "OPENAI_API_KEY"
+                            vault_api_key, vault_key_state = self.vault.resolve_openai_key(
+                                key_name,
+                                group.id,
+                                member.id,
+                                getattr(member, "api_base", None),
+                                run_id=run_id,
+                            )
+                            if vault_key_state == "ok" and vault_api_key:
+                                self.vault.redactor.register(vault_api_key)
+                                vault_secret_registered = vault_api_key
+                            elif vault_key_state == "denied":
+                                vault_key_error = "未授权、解密失败或 api_base 不在绑定允许列表"
 
                     req = RunRequest(
                         run_id=run_id,
@@ -1896,6 +1980,10 @@ class GroupScheduler:
                         access_mode=getattr(group, "access_mode", "readonly") or "readonly",
                         api_base=getattr(member, "api_base", None),
                         api_key_env=getattr(member, "api_key_env", None),
+                        vault_api_key=vault_api_key,
+                        vault_api_key_state=vault_key_state,
+                        vault_api_key_error=vault_key_error,
+                        extra_env=extra_env,
                         static_system_prompt=static_sys,
                         history_messages=history_msgs,
                         on_stream=on_stream,
@@ -2461,6 +2549,11 @@ class GroupScheduler:
             logger.exception("Unhandled error in run %s", run_id)
             await self._record_error(run, f"调度异常: {type(exc).__name__}: {exc}")
         finally:
+            if self.vault is not None:
+                if vault_token:
+                    self.vault.revoke_run(run_id)
+                if vault_secret_registered:
+                    self.vault.redactor.unregister(vault_secret_registered)
             self._active_runs.pop(run_id, None)
             if run_id in self._member_runs.get((run.group_id, run.member_id), {}):
                 await self._finish_member_run(run.group_id, run.member_id, run_id, "idle")
@@ -3119,6 +3212,11 @@ class GroupScheduler:
         terminal_status = "idle"
         emit_forced = None
         stream_closed = False
+        vault_token = None
+        vault_secret = None
+        vault_api_key = None
+        vault_key_state = "legacy"
+        vault_key_error = ""
         try:
             async with self._get_member_lock(group_id, chosen.id):
                 if handle.cancel_event.is_set():
@@ -3132,6 +3230,21 @@ class GroupScheduler:
                     if handle.cancel_event.is_set():
                         await self._finish_cancelled(run)
                         raise RuntimeError("总结任务已取消")
+                    if self.vault is not None:
+                        vault_token = self.vault.issue_run_token(
+                            run.id, group_id, chosen.id,
+                            ttl_sec=min(float(chosen.timeout_sec) + 60.0, 3600.0),
+                        )
+                        if chosen.harness == "openai_compat":
+                            key_name = (getattr(chosen, "api_key_env", None) or "OPENAI_API_KEY").strip() or "OPENAI_API_KEY"
+                            vault_api_key, vault_key_state = self.vault.resolve_openai_key(
+                                key_name, group_id, chosen.id, getattr(chosen, "api_base", None), run_id=run.id,
+                            )
+                            if vault_key_state == "ok" and vault_api_key:
+                                self.vault.redactor.register(vault_api_key)
+                                vault_secret = vault_api_key
+                            elif vault_key_state == "denied":
+                                vault_key_error = "未授权、解密失败或 api_base 不在绑定允许列表"
 
                     current_group = self.store.get_group(group_id)
                     if not current_group:
@@ -3180,7 +3293,7 @@ class GroupScheduler:
                         if utf16_units(prompt) > 27000:
                             res = RunResult(ok=False, error_summary="单批纪要超出命令行预算，保留原摘要")
                             break
-                        res = await adapter.run(
+                        res = self._redact_result(await adapter.run(
                             RunRequest(
                                 run_id=run.id,
                                 group_id=group_id,
@@ -3193,6 +3306,10 @@ class GroupScheduler:
                                 access_mode="readonly",
                                 api_base=getattr(chosen, "api_base", None),
                                 api_key_env=getattr(chosen, "api_key_env", None),
+                                vault_api_key=vault_api_key,
+                                vault_api_key_state=vault_key_state,
+                                vault_api_key_error=vault_key_error,
+                                extra_env=({"AGENT_GROUP_RUN_TOKEN": vault_token} if vault_token else {}),
                                 static_system_prompt=(
                                     "你是群聊纪要助手，请严格按要求的 Markdown 结构输出简洁准确的会议纪要。"
                                     if chosen.harness == "openai_compat"
@@ -3202,7 +3319,7 @@ class GroupScheduler:
                                 on_stream=on_stream,
                                 cancel_event=handle.cancel_event,
                             )
-                        )
+                        ))
                         if handle.cancel_event.is_set():
                             res = RunResult(ok=False, cancelled=True)
                         if not res.ok or res.cancelled:
@@ -3322,6 +3439,11 @@ class GroupScheduler:
                 self.store.update_run(run.id, status="failed", error_summary=str(exc), finished_at=utc_now())
             raise
         finally:
+            if self.vault is not None:
+                if vault_token:
+                    self.vault.revoke_run(run.id)
+                if vault_secret:
+                    self.vault.redactor.unregister(vault_secret)
             if emit_forced is not None and not stream_closed:
                 await emit_forced("失败", draft_text="", done=True)
             self._active_runs.pop(run.id, None)

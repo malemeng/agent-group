@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import io
 import json
 import mimetypes
+import os
+import secrets
 import time
 import uuid
+import contextlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -43,6 +47,13 @@ from .models import (
 from .router import parse_mentions
 from .scheduler import GroupScheduler
 from .store import DuplicateMemberError, GroupStore
+from .vault import (
+    VaultAuthError,
+    VaultError,
+    VaultService,
+    VaultValidationError,
+    dpapi_available,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +104,24 @@ def create_app(
     store.ensure_default_group()
     bus = EventBus()
     file_pipe = FilePipeline(cfg)
-    scheduler = GroupScheduler(cfg, store, bus, adapters=adapters)
+    vault_service = VaultService(store)
+    store.set_redactor(vault_service.redactor.redact_obj)
+    bus.set_redactor(vault_service.redactor.redact_obj)
+    scheduler = GroupScheduler(cfg, store, bus, adapters=adapters, vault=vault_service)
+    vault_admin_token = (cfg.vault_admin_token or "").strip()
+    vault_admin_token_file = ""
+    if not vault_admin_token:
+        vault_admin_token = secrets.token_urlsafe(24)
+        try:
+            token_file = cfg.data_dir / "vault_admin.token"
+            token_file.write_text(vault_admin_token, encoding="utf-8")
+            with contextlib.suppress(OSError):
+                os.chmod(token_file, 0o600)
+            vault_admin_token_file = str(token_file)
+        except OSError:
+            pass
+    else:
+        vault_admin_token_file = ""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -157,6 +185,9 @@ def create_app(
     app.state.bus = bus
     app.state.files = file_pipe
     app.state.scheduler = scheduler
+    app.state.vault = vault_service
+    app.state.vault_admin_token = vault_admin_token
+    app.state.vault_admin_token_file = vault_admin_token_file
     app.include_router(local_files_router)
 
     custom_avatars_dir = cfg.data_dir / "avatars"
@@ -1188,6 +1219,110 @@ def create_app(
             return msg.model_dump()
         except Exception as exc:
             raise HTTPException(500, str(exc)) from exc
+
+    # ── Credential Vault (management is admin-token only; run calls use run tokens) ──
+    def _require_vault_admin(request: Request) -> None:
+        supplied = request.headers.get("x-vault-admin-token") or ""
+        expected = getattr(app.state, "vault_admin_token", "") or ""
+        if not supplied or not expected or not hmac.compare_digest(supplied, expected):
+            raise HTTPException(403, "需要凭证库管理令牌（X-Vault-Admin-Token）")
+
+    def _request_run_token(request: Request) -> str:
+        token = (request.headers.get("x-agent-group-run-token") or "").strip()
+        if not token:
+            auth = (request.headers.get("authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+        return token
+
+    @app.get("/api/vault/status")
+    async def vault_status():
+        return {
+            "dpapi_available": dpapi_available(),
+            "item_count": len(vault_service.list_public_items()),
+            "admin_token_file": getattr(app.state, "vault_admin_token_file", ""),
+            "admin_token_source": (
+                "env" if cfg.vault_admin_token else ("file" if getattr(app.state, "vault_admin_token_file", "") else "process")
+            ),
+            "capabilities": {
+                "http_proxy": True,
+                "openai_compat_inline": True,
+                "ssh_execute": False,
+                "persistent_mcp_vault_call": False,
+            },
+        }
+
+    @app.get("/api/vault/items")
+    async def list_vault_items(request: Request):
+        _require_vault_admin(request)
+        return {"items": vault_service.list_public_items()}
+
+    @app.post("/api/vault/items")
+    async def create_vault_item(request: Request, body: dict[str, Any] = Body(...)):
+        _require_vault_admin(request)
+        try:
+            item = vault_service.create_item(body)
+        except VaultValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except VaultError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"item": item}
+
+    @app.put("/api/vault/items/{item_id}")
+    async def update_vault_item(item_id: str, request: Request, body: dict[str, Any] = Body(...)):
+        _require_vault_admin(request)
+        try:
+            item = vault_service.update_item(item_id, body)
+        except VaultValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except VaultError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"item": item}
+
+    @app.delete("/api/vault/items/{item_id}")
+    async def delete_vault_item(item_id: str, request: Request):
+        _require_vault_admin(request)
+        if not vault_service.delete_item(item_id):
+            raise HTTPException(404, "凭证不存在")
+        return {"ok": True}
+
+    @app.get("/api/vault/audit")
+    async def list_vault_audit(request: Request, limit: int = Query(default=200, ge=1, le=1000)):
+        _require_vault_admin(request)
+        return {"audit": vault_service.list_audit(limit=limit)}
+
+    @app.get("/api/vault/available")
+    async def vault_available(request: Request):
+        token = _request_run_token(request)
+        try:
+            items = vault_service.available_for_run(token)
+        except VaultAuthError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        return {"items": items}
+
+    @app.post("/api/vault/http-call")
+    async def vault_http_call(request: Request, body: dict[str, Any] = Body(...)):
+        token = _request_run_token(request)
+        if not isinstance(body, dict):
+            raise HTTPException(400, "请求体必须是 JSON 对象")
+        allowed_fields = {"alias", "operation", "query", "body"}
+        if set(body.keys()) - allowed_fields:
+            raise HTTPException(400, "请求包含未授权字段（禁止自定义 URL/header/method）")
+        try:
+            result = await vault_service.run_http_call(
+                token,
+                str(body.get("alias") or ""),
+                str(body.get("operation") or ""),
+                query=body.get("query"),
+                body=body.get("body"),
+            )
+        except VaultAuthError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except VaultValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except VaultError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return result
 
     # ── Export / Import ──────────────────────────────────────────────────────
 

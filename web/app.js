@@ -2812,7 +2812,7 @@
     if (name === "contacts") loadAllMembers();
     if (name === "files") loadFiles();
     if (name === "runs") loadRuns();
-    if (name === "settings") { renderShortcutsPane(); loadAdaptersPane(); loadGlobalSettingsPane(); }
+    if (name === "settings") { renderShortcutsPane(); loadAdaptersPane(); loadGlobalSettingsPane(); loadVaultPane(); }
   }
 
   function renderContacts() {
@@ -3089,6 +3089,153 @@
         <div style="font-size:12.5px;color:var(--text-sub);margin:6px 0">将以下配置填入 Qoder CN / Antigravity / Codex 的 MCP 设置，即可让桌面活会话进群发言：</div>
         <pre>${esc(mcpSnippet)}</pre>
       </div>`;
+  }
+
+  // ── Credential Vault (write-only admin panel; never stores secrets in JS/localStorage) ──
+  let vaultAdminToken = "";
+
+  async function vaultAdminApi(url, opts = {}) {
+    return api(url, {
+      ...opts,
+      headers: { ...(opts.headers || {}), "X-Vault-Admin-Token": vaultAdminToken },
+    });
+  }
+
+  async function loadVaultPane() {
+    const pane = $("vaultPane");
+    if (!pane) return;
+    let status = { dpapi_available: true, item_count: 0, admin_token_file: "" };
+    try { status = await api("/api/vault/status"); } catch {}
+    pane.innerHTML = `
+      <div class="adapter-card vault-card">
+        <strong>🔐 凭证库（Vault）</strong>
+        <div class="vault-hint">铁律：Harness 有权「使用」凭证，不等于有权「读取」明文。列表永不回显密钥；Prompt 只放别名与用途。</div>
+        <div class="vault-hint">边界：DPAPI 绑定当前 Windows 用户（漫游配置等跨机例外见微软说明）；SSH Profile 一期仅加密保存、不执行命令；常驻桌面 GUI MCP 一期不授予凭证调用权。</div>
+        <div class="vault-row">
+          <input id="vaultAdminTokenInput" type="password" autocomplete="off" placeholder="${vaultAdminToken ? "管理令牌已在本页内存中" : "输入管理令牌（见下方 token 文件）"}">
+          <button id="vaultConnectBtn" type="button" class="mini-btn">${vaultAdminToken ? "刷新" : "连接"}</button>
+          ${vaultAdminToken ? '<button id="vaultDisconnectBtn" type="button" class="mini-btn">断开</button>' : ""}
+        </div>
+        <div class="vault-hint">DPAPI: ${status.dpapi_available ? "可用" : "不可用（非 Windows 将 fail-closed）"} · 条目数: ${status.item_count} · 管理令牌: ${status.admin_token_file ? `文件 <code>${esc(status.admin_token_file)}</code>` : (status.admin_token_source === "env" ? "由环境变量 <code>AGENT_GROUP_VAULT_ADMIN_TOKEN</code> 提供" : "当前进程内设置")}（前端仅保存在当前页面内存，不写 localStorage）</div>
+        <div class="vault-hint">可用能力：HTTP 绑定端点代理 ✔ · openai_compat 内存绑定 ✔ · SSH 执行 ✘（二期）</div>
+      </div>
+      <div id="vaultItemsPane"></div>
+      <div id="vaultAuditPane"></div>`;
+    const input = $("vaultAdminTokenInput");
+    $("vaultConnectBtn").onclick = async () => {
+      const val = (input.value || "").trim();
+      if (val) vaultAdminToken = val;
+      input.value = "";
+      if (!vaultAdminToken) { showToast("请输入凭证库管理令牌", "error"); return; }
+      await loadVaultPane();
+    };
+    const disc = $("vaultDisconnectBtn");
+    if (disc) disc.onclick = async () => { vaultAdminToken = ""; await loadVaultPane(); };
+    if (!vaultAdminToken) {
+      $("vaultItemsPane").innerHTML = '<div class="adapter-card vault-hint">连接后管理凭证（只写不读）、作用域与审计。</div>';
+      $("vaultAuditPane").innerHTML = "";
+      return;
+    }
+    let items = [];
+    let audit = [];
+    try {
+      const res = await vaultAdminApi("/api/vault/items");
+      items = res.items || [];
+      const aud = await vaultAdminApi("/api/vault/audit?limit=30");
+      audit = aud.audit || [];
+    } catch (err) {
+      $("vaultItemsPane").innerHTML = `<div class="adapter-card vault-hint">读取失败：${esc(err.message)}</div>`;
+      return;
+    }
+    const kindOpts = '<option value="api_key">API Key（openai_compat 内存绑定）</option><option value="http">HTTP 绑定端点（代理）</option><option value="ssh">SSH Profile（仅加密保存）</option>';
+    const rows = items.map(it => `
+      <tr>
+        <td>${esc(it.alias)}</td><td>${esc(it.kind)}</td>
+        <td>${esc((it.scope?.group_ids || []).join(","))} / ${esc((it.scope?.member_ids || []).join(","))}</td>
+        <td>${it.enabled ? "启用" : "停用"}</td>
+        <td>${esc(it.meta?.description || "")}</td>
+        <td><button type="button" class="mini-btn" data-vault-toggle="${esc(it.id)}" data-vault-enabled="${it.enabled ? "1" : "0"}">${it.enabled ? "停用" : "启用"}</button> <button type="button" class="mini-btn" data-vault-del="${esc(it.id)}">删除</button></td>
+      </tr>`).join("");
+    const auditRows = audit.map(a => `
+      <tr><td>${esc(a.ts)}</td><td>${esc(a.actor)}</td><td>${esc(a.action)}</td><td>${esc(a.result)}</td><td>${esc(a.item_alias || "")}</td><td><code>${esc(JSON.stringify(a.detail || {}))}</code></td></tr>
+    `).join("");
+    $("vaultItemsPane").innerHTML = `
+      <div class="adapter-card vault-card">
+        <strong>新增凭证（只写不读）</strong>
+        <div class="vault-grid">
+          <input id="vaultAliasInput" placeholder="别名，例如 MIMO_API_KEY / github-api / prod-web">
+          <select id="vaultKindInput">${kindOpts}</select>
+          <input id="vaultGroupsInput" placeholder="授权群 ID（逗号分隔，必填）">
+          <input id="vaultMembersInput" placeholder="授权成员 ID（逗号分隔，必填）">
+          <input id="vaultDescInput" placeholder="用途说明（会进入 Prompt 目录）">
+        </div>
+        <textarea id="vaultPayloadInput" class="vault-json" placeholder='密钥载荷 JSON（只写不读，保存后不再显示）：api_key={"value":"..."} http={"base_url":"https://api.example.com","secret":"..."} ssh={"host":"...","port":22,"username":"root","private_key":"..."}'></textarea>
+        <textarea id="vaultMetaInput" class="vault-json" placeholder='非密钥配置 JSON：api_key={"description":"…","allowed_api_bases":["https://api.example.com/v1"]}；http={"description":"…","operations":{"get_user":{"method":"GET","path":"/user","query_keys":[]}}}'></textarea>
+        <div class="vault-row"><label><input id="vaultEnabledInput" type="checkbox" checked> 启用</label><button type="button" class="mini-btn" id="vaultCreateBtn">保存凭证</button></div>
+      </div>
+      <div class="adapter-card vault-card">
+        <strong>已保存条目（不回显明文）</strong>
+        <table class="vault-table"><thead><tr><th>别名</th><th>类型</th><th>群 / 成员</th><th>状态</th><th>说明</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="vault-hint">暂无条目</td></tr>'}</tbody></table>
+      </div>`;
+    $("vaultAuditPane").innerHTML = `
+      <div class="adapter-card vault-card">
+        <strong>审计记录（最近 30 条，不含密钥/query/header）</strong>
+        <table class="vault-table"><thead><tr><th>时间</th><th>主体</th><th>动作</th><th>结果</th><th>别名</th><th>详情</th></tr></thead><tbody>${auditRows || '<tr><td colspan="6" class="vault-hint">暂无审计</td></tr>'}</tbody></table>
+      </div>`;
+    $("vaultCreateBtn").onclick = async () => {
+      const parseJson = (id, label, required) => {
+        const raw = ($(id).value || "").trim();
+        if (!raw) {
+          if (required) throw new Error(label + " 不能为空");
+          return {};
+        }
+        try { return JSON.parse(raw); } catch { throw new Error(label + " 不是合法 JSON"); }
+      };
+      try {
+        const payload = parseJson("vaultPayloadInput", "载荷", true);
+        const meta = parseJson("vaultMetaInput", "配置", false);
+        const alias = ($("vaultAliasInput").value || "").trim();
+        if (!alias) throw new Error("别名不能为空");
+        const splitIds = (raw) => raw.split(",").map(x => x.trim()).filter(Boolean);
+        const body = {
+          alias,
+          kind: $("vaultKindInput").value,
+          scope: {
+            group_ids: splitIds($("vaultGroupsInput").value || ""),
+            member_ids: splitIds($("vaultMembersInput").value || ""),
+          },
+          meta: { ...meta, description: ($("vaultDescInput").value || "").trim() },
+          payload,
+          enabled: $("vaultEnabledInput").checked,
+        };
+        await vaultAdminApi("/api/vault/items", { method: "POST", body: JSON.stringify(body) });
+        showToast("凭证已保存（明文不会回显）", "success");
+        await loadVaultPane();
+      } catch (err) {
+        showToast("保存失败：" + err.message, "error");
+      }
+    };
+    pane.querySelectorAll("[data-vault-toggle]").forEach(btn => {
+      btn.onclick = async () => {
+        try {
+          await vaultAdminApi(`/api/vault/items/${encodeURIComponent(btn.dataset.vaultToggle)}`, {
+            method: "PUT",
+            body: JSON.stringify({ enabled: btn.dataset.vaultEnabled !== "1" }),
+          });
+          await loadVaultPane();
+        } catch (err) { showToast("更新失败：" + err.message, "error"); }
+      };
+    });
+    pane.querySelectorAll("[data-vault-del]").forEach(btn => {
+      btn.onclick = async () => {
+        if (!confirm("确认删除该凭证？")) return;
+        try {
+          await vaultAdminApi(`/api/vault/items/${encodeURIComponent(btn.dataset.vaultDel)}`, { method: "DELETE" });
+          showToast("已删除", "success");
+          await loadVaultPane();
+        } catch (err) { showToast("删除失败：" + err.message, "error"); }
+      };
+    });
   }
 
   // ── Modals ─────────────────────────────────────────────────────────────────
