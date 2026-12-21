@@ -297,6 +297,7 @@ let callbacks = {};
 const es = {addEventListener:(name, cb) => { callbacks[name] = cb; }};
 const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
 const runsStatus = new Map([["A", "ready"]]);
+const runEventGen = new Map();
 let pendingGroupId = null, loadedGroupId = "A";
 const locks = new Set();
 const actions = [], notices = [], loads = [], renders = [];
@@ -349,6 +350,7 @@ let pendingGroupId = null, loadedGroupId = "A";
 const locks = new Set();
 let runsSeq = 0;
 const runsStatus = new Map();
+const runEventGen = new Map();
 let runsInFlight = null;
 const actions = [], notices = [], renders = [];
 const pendingRequests = [];
@@ -439,6 +441,77 @@ const renderRuns = () => renders.push("runs");
     subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
 
 
+def test_k4_stale_get_cannot_overwrite_sse_run_event():
+    src = _app_js()
+    run_handler = _section(src, '    es.addEventListener("run_updated", (e) => {', '    es.addEventListener("file_added"')
+    load_block = _section(src, "  function loadRuns() {", "  // ── Natural conversation")
+    smart_handler = _section(src, "  const handleSmartStopOrRelay = async () => {", "  const saveShortcuts = () => {")
+    program = r"""
+const assert = require("node:assert/strict");
+const nodes = {};
+const $ = id => nodes[id] ??= {hidden:true, disabled:false, textContent:"",
+  classList:{contains:(c)=>c==="active" && id==="view-runs"}};
+$("workList").hidden = true;
+let callbacks = {};
+const es = {addEventListener:(name, cb) => { callbacks[name] = cb; }};
+const state = {currentGroupId:"A", currentGroup:{pause_reason:"none", paused:false}, runs:[]};
+let pendingGroupId = null, loadedGroupId = "A";
+const locks = new Set();
+let runsSeq = 0;
+const runsStatus = new Map();
+const runEventGen = new Map();
+let runsInFlight = null;
+const actions = [], notices = [], renders = [];
+const pendingRequests = [];
+const api = (url) => new Promise((resolve, reject) => pendingRequests.push({url, resolve, reject}));
+const groupAction = (path, body) => actions.push([path, body]);
+const showToast = (...a) => notices.push(a);
+const renderWork = () => renders.push("work");
+const renderRuns = () => renders.push("runs");
+const removeDraft = () => {};
+const stopping = new Set();
+const TERMINAL_RUN_STATUSES = new Set(["succeeded","failed","timeout","cancelled"]);
+function registerHandlers() {
+""" + run_handler + r"""
+}
+""" + load_block + smart_handler + r"""
+registerHandlers();
+(async () => {
+  // K4 arrives after a group switch with the run list unknown; its GET (seq 1) is in flight.
+  state.runs = [];
+  runsStatus.set("A", "loading");
+  const oldGet = loadRuns();
+  const press = handleSmartStopOrRelay();   // waiting on the old GET
+  assert.equal(pendingRequests.length, 1);
+
+  // A live SSE running event arrives while the old GET is still pending. It must bump the
+  // generation and start a fresh calibration GET instead of reusing the stale in-flight one.
+  callbacks.run_updated({data: JSON.stringify({id:"r1", group_id:"A", member_id:"agy", status:"running"})});
+  assert.equal(state.runs.length, 1);
+  assert.equal(state.runs[0].status, "running");
+  assert.equal(pendingRequests.length, 2, "live event must trigger a fresh runs query");
+  assert.deepEqual(actions, [], "no action yet while calibration pending");
+
+  // The OLD GET now answers with an empty array (stale snapshot). It must NOT overwrite the
+  // SSE-merged running task, nor make K4 mistake the group for idle/paused.
+  pendingRequests[0].resolve([]);
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  assert.equal(state.runs.length, 1, "stale old GET must not overwrite SSE merged run");
+  assert.equal(state.runs[0].status, "running");
+  assert.notEqual(runsStatus.get("A"), "ready", "stale old GET must not mark ready");
+  assert.deepEqual(actions, [], "stale old GET must not trigger PATCH paused");
+
+  // The fresh calibration GET returns the authoritative running list -> K4 cancels.
+  pendingRequests[1].resolve([{id:"r1", group_id:"A", member_id:"agy", status:"running"}]);
+  assert.equal(await oldGet, true, "old waiter joins fresh calibration and sees success");
+  await press;
+  assert.equal(runsStatus.get("A"), "ready");
+  assert.deepEqual(actions, [["/cancel-active", undefined]], "K4 must cancel once fresh state is ready");
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+    subprocess.run(["node", "-"], input=program, encoding="utf8", check=True, timeout=20)
+
+
 def test_k4_static_contract():
     root = Path(__file__).parents[1] / "web"
     src = (root / "app.js").read_text("utf8")
@@ -453,5 +526,6 @@ def test_k4_static_contract():
     select_body = _section(src, "  async function selectGroup(", "  async function loadFiles(")
     assert 'if ($("view-runs").classList.contains("active")) loadRuns();' not in select_body
     assert 'if (!Array.isArray(rows)) throw new Error("任务列表响应异常");' in src
-    assert "if (runsInFlight && runsInFlight.groupId === groupId) return runsInFlight.promise;" in src
+    assert "if (runsInFlight && runsInFlight.groupId === groupId && runsInFlight.version === version) return runsInFlight.promise;" in src
+    assert "runEventGen.set(state.currentGroupId, (runEventGen.get(state.currentGroupId) || 0) + 1);" in src
     assert "shortcutMigrationNotice" in src

@@ -617,7 +617,8 @@
 
   let searchSeq = 0;
   const runsStatus = new Map(); // groupId -> "loading" | "ready" | "error" (task state readiness)
-  let runsInFlight = null; // { groupId, seq, promise } so K4 can await an already-running load
+  const runEventGen = new Map(); // groupId -> generation bumped by each live run_updated event
+  let runsInFlight = null; // { groupId, seq, version, promise } so K4 can await an in-flight load
   function resizeComposer() {
     if (globalThis.CSS?.supports?.("field-sizing", "content")) return;
     const input = $("composerInput");
@@ -874,13 +875,19 @@
   function loadRuns() {
     if (!state.currentGroupId) return Promise.resolve(false);
     const groupId = state.currentGroupId;
-    if (runsInFlight && runsInFlight.groupId === groupId) return runsInFlight.promise;
+    const version = runEventGen.get(groupId) || 0;
+    if (runsInFlight && runsInFlight.groupId === groupId && runsInFlight.version === version) return runsInFlight.promise;
     const seq = ++runsSeq;
     runsStatus.set(groupId, "loading");
     const promise = (async () => {
       try {
         const rows = await api(`/api/groups/${groupId}/runs`);
-        if (seq !== runsSeq || state.currentGroupId !== groupId) return false;
+        if (state.currentGroupId !== groupId) return false;
+        if (seq !== runsSeq || version !== (runEventGen.get(groupId) || 0)) {
+          // Superseded by a newer query or a live SSE event while this GET was in flight:
+          // never overwrite newer state with this stale snapshot; join/re-run calibration.
+          return await loadRuns();
+        }
         if (!Array.isArray(rows)) throw new Error("任务列表响应异常");
         state.runs = rows;
         runsStatus.set(groupId, "ready");
@@ -888,16 +895,18 @@
         renderRuns();
         return true;
       } catch (err) {
-        if (seq === runsSeq && state.currentGroupId === groupId) {
-          runsStatus.set(groupId, "error");
-          showToast(err.message, "error");
+        if (state.currentGroupId !== groupId) return false;
+        if (seq !== runsSeq || version !== (runEventGen.get(groupId) || 0)) {
+          return await loadRuns();
         }
+        runsStatus.set(groupId, "error");
+        showToast(err.message, "error");
         return false;
       } finally {
         if (runsInFlight && runsInFlight.seq === seq) runsInFlight = null;
       }
     })();
-    runsInFlight = { groupId, seq, promise };
+    runsInFlight = { groupId, seq, version, promise };
     return promise;
   }
 
@@ -1208,6 +1217,9 @@
       } catch {}
       if (!r || !r.id || !state.currentGroupId) return;
       if (r.group_id && r.group_id !== state.currentGroupId) return;
+      // Bump the per-group generation before merging: any GET that started earlier is now
+      // stale and must not overwrite this live event with an older snapshot.
+      runEventGen.set(state.currentGroupId, (runEventGen.get(state.currentGroupId) || 0) + 1);
       // Keep task state fresh even while the right "工作" tab is hidden: K4 smart
       // stop/relay and cancel probes depend on state.runs, not on pane visibility.
       const idx = state.runs.findIndex(x => x.id === r.id);
