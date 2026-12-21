@@ -1010,27 +1010,21 @@ class GroupStore:
                 return None
             return int(row["paused_trigger_msg_id"])
 
-    def consume_relay_pause(self, group_id: str, add_hops: int) -> tuple[Group | None, int | None, bool]:
+    def consume_relay_pause(self, group_id: str, add_hops: int) -> tuple[Group | None, int | None]:
         """Atomically bump relay offset, unpause, and return/clear paused_trigger_msg_id.
 
-        The third value reports whether this was a genuine hop-limit auto-pause
-        (paused + trigger marker + goal not waiting/paused) BEFORE the update, so callers
-        never replay old trigger messages on repeated clicks or unpaused groups.
+        Legacy generic behaviour kept for existing callers/tests; reservation-style
+        continue-relay should use ``consume_hop_limit_pause`` for idempotent consumption.
         """
         now = utc_now()
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT paused, paused_trigger_msg_id, goal_status FROM groups WHERE id = ?",
+                "SELECT paused_trigger_msg_id FROM groups WHERE id = ?",
                 (group_id,),
             ).fetchone()
             if not row:
-                return None, None, False
+                return None, None
             trigger_id = int(row["paused_trigger_msg_id"]) if row["paused_trigger_msg_id"] is not None else None
-            was_hop_limit_pause = bool(
-                row["paused"]
-                and trigger_id is not None
-                and row["goal_status"] not in ("waiting_user", "paused")
-            )
             conn.execute(
                 """
                 UPDATE groups
@@ -1039,10 +1033,46 @@ class GroupStore:
                 """,
                 (add_hops, now, group_id),
             )
-        return self.get_group(group_id), trigger_id, was_hop_limit_pause
+        return self.get_group(group_id), trigger_id
+
+    def consume_hop_limit_pause(self, group_id: str, add_hops: int) -> tuple[Group | None, int | None, bool]:
+        """Idempotently consume a genuine hop-limit pause in one transaction.
+
+        Only when ``paused=1`` with a trigger marker and the goal is not waiting_user /
+        goal_paused do we bump ``relay_hop_offset``, unpause and clear the marker.
+        Repeated clicks or any other state return ``consumed=False`` with no mutation.
+        """
+        now = utc_now()
+        consumed = False
+        consumed_trigger: int | None = None
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT paused, paused_trigger_msg_id, goal_status FROM groups WHERE id = ?",
+                (group_id,),
+            ).fetchone()
+            if not row:
+                return None, None, False
+            trigger_id = int(row["paused_trigger_msg_id"]) if row["paused_trigger_msg_id"] is not None else None
+            if (
+                row["paused"]
+                and trigger_id is not None
+                and row["goal_status"] not in ("waiting_user", "paused")
+            ):
+                conn.execute(
+                    """
+                    UPDATE groups
+                    SET relay_hop_offset = relay_hop_offset + ?, paused = 0,
+                        paused_trigger_msg_id = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (add_hops, now, group_id),
+                )
+                consumed = True
+                consumed_trigger = trigger_id
+        return self.get_group(group_id), consumed_trigger, consumed
 
     def bump_relay_offset(self, group_id: str, add_hops: int) -> Group | None:
-        group, _trigger, _was_hop = self.consume_relay_pause(group_id, add_hops)
+        group, _trigger = self.consume_relay_pause(group_id, add_hops)
         return group
 
     def reset_relay_offset(self, group_id: str) -> None:

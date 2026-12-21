@@ -53,6 +53,13 @@ _CHOICE_FALLBACK_MAX = 6
 _CHOICE_MAX_LABEL = 60
 
 
+class _AutoFlushError:
+    """Sentinel: claim_deferred raised (distinct from empty/blocked None)."""
+
+
+AUTO_FLUSH_ERROR = _AutoFlushError()
+
+
 def _blank_line(line: str) -> str:
     return "".join("\r" if ch == "\r" else "\n" if ch == "\n" else " " for ch in line)
 
@@ -1269,18 +1276,19 @@ class GroupScheduler:
         async with self._auto_group_lock(group_id):
             return await self._flush_auto_locked(group_id)
 
-    async def _flush_auto_locked(self, group_id: str) -> list[RunRecord] | None:
+    async def _flush_auto_locked(self, group_id: str) -> list[RunRecord] | None | _AutoFlushError:
         """Claim auto-flagged pending messages and dispatch them as one batch.
 
         Caller must hold `_auto_group_lock(group_id)`. Returns None when nothing was
-        claimed (empty/blocked/error), otherwise the dispatches created for the batch
+        claimed (empty or blocked), AUTO_FLUSH_ERROR when claiming failed (callers must
+        not treat that as idle), otherwise the dispatches created for the batch
         (possibly empty if routing matched nobody).
         """
         try:
             claimed, blocked = self.store.claim_deferred(group_id, auto_only=True)
         except Exception:
             logger.exception("Auto batch claim failed for group %s", group_id)
-            return None
+            return AUTO_FLUSH_ERROR
         if blocked or not claimed:
             # Paused groups keep the batch pending; a later resume/unpause re-arms the flush.
             return None
@@ -1387,14 +1395,18 @@ class GroupScheduler:
         *,
         source: str,
         trigger_msg_id: int | None = None,
+        gen_before: int | None = None,
     ) -> list[RunRecord]:
         """Continue a chain after a real pause→resume transition.
 
         Serialised with auto-batch timers and goal control via the per-group auto lock:
         flush pending once, replay a hop-limit trigger (continue-relay only), and only if
         nothing dispatched, fall back to a single admin nudge for eligible groups.
+        ``gen_before`` must be sampled BEFORE the state change/publish when supplied so a
+        timer that wins during event publishing is detected.
         """
-        gen_before = self._auto_flush_gen.get(group_id, 0)
+        if gen_before is None:
+            gen_before = self.auto_flush_gen(group_id)
         async with self._auto_group_lock(group_id):
             return await self._resume_after_unpause_locked(
                 group_id,
@@ -1402,6 +1414,9 @@ class GroupScheduler:
                 trigger_msg_id=trigger_msg_id,
                 gen_before=gen_before,
             )
+
+    def auto_flush_gen(self, group_id: str) -> int:
+        return int(self._auto_flush_gen.get(group_id, 0) or 0)
 
     async def _resume_after_unpause_locked(
         self,
@@ -1418,6 +1433,9 @@ class GroupScheduler:
         # before flushing, matching control_goal resume/extend.
         self.cancel_auto_timer(group_id)
         flushed = await self._flush_auto_locked(group_id)
+        if flushed is AUTO_FLUSH_ERROR:
+            # Claim failed: state is unknown, never replay or fall back as if idle.
+            return []
         if flushed:
             return list(flushed)
         if flushed is None and self._auto_flush_gen.get(group_id, 0) != gen_before:
@@ -2683,9 +2701,13 @@ class GroupScheduler:
         await self.bus.publish("message", sys_msg.model_dump(), group_id=group_id)
 
         flushed = await self._flush_auto_locked(group_id) if action in ("resume", "extend") else None
+        flush_failed = flushed is AUTO_FLUSH_ERROR
+        if flush_failed:
+            flushed = None
         flushed_members = {r.member_id for r in (flushed or [])}
         if (
             action in ("resume", "extend")
+            and not flush_failed
             and flushed is None
             and self._auto_flush_gen.get(group_id, 0) != gen_before
         ):
@@ -2697,7 +2719,7 @@ class GroupScheduler:
         # Any actual dispatch (even without the admin) satisfies the resume; only when nobody
         # was woken at all (no pending, or mention-mode batch with no @) do we fall back to
         # the admin nudge — exactly once, never duplicating an existing dispatch.
-        if action in ("resume", "extend") and updated.admin_member_id and not flushed_members:
+        if action in ("resume", "extend") and not flush_failed and updated.admin_member_id and not flushed_members:
             recent = self.store.list_messages(group_id, limit=60)
             trigger_msg = next(
                 (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),

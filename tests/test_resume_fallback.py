@@ -280,11 +280,17 @@ def test_continue_relay_empty_replay_falls_back_and_double_click_is_ignored(tmp_
         assert run.trigger_msg_id == trigger.id
         hint = run.admin_review_hint or ""
         assert "恢复" in hint and "接力" in hint
+        assert store.get_group(gid).relay_hop_offset == 6
 
         total = len(store.list_runs(gid))
-        # Second click: no longer a hop-limit pause -> no history replay, no fallback.
+        # Second click: no longer a hop-limit pause -> no offset bump (+12), no history
+        # replay, no admin fallback.
         r2 = client.post(f"/api/groups/{gid}/continue-relay?add_hops=6")
         assert r2.status_code == 200 and r2.json()["dispatched_runs"] == []
+        assert store.get_group(gid).relay_hop_offset == 6, "double click must not stack +12"
+        g_again, trig_again, consumed_again = store.consume_hop_limit_pause(gid, 6)
+        assert consumed_again is False and trig_again is None
+        assert g_again.relay_hop_offset == 6
         time.sleep(0.2)
         assert len(store.list_runs(gid)) == total
 
@@ -354,3 +360,92 @@ def test_continue_relay_flushes_pending_under_lock_and_skips_replay(tmp_path):
         assert len(runs) == 1, "pending flush dispatches once; old paused trigger is not replayed"
         time.sleep(0.25)
         assert len(store.list_runs(gid)) == 1, "cancelled timer must not double flush"
+
+
+def test_publish_window_timer_winning_is_detected_and_not_duplicated(tmp_path):
+    app = _app(tmp_path, auto_debounce_ms=150, auto_max_wait_ms=1000)
+    with TestClient(app) as client:
+        store = app.state.store
+        bus = app.state.bus
+        gid = _group(client, "发布窗口竞态")
+        url = f"/api/groups/{gid}"
+
+        client.patch(url, json={"paused": True})
+        pending = client.post(
+            f"/api/groups/{gid}/messages",
+            json={"content": "@agy 定时器抢跑", "auto_dispatch": True},
+        ).json()
+        assert pending["deferred"] is True and store.list_runs(gid) == []
+        msg_id = pending["message"]["id"]
+
+        # Hold the unpause event publish long enough for the debounce timer to fire and
+        # finish its batch after state commit but BEFORE resume_after_unpause enters.
+        original_publish = bus.publish
+        delayed = {"done": False}
+
+        async def slow_publish(event, data, group_id=None):
+            if event == "group_updated" and not delayed["done"] and data.get("paused") is False:
+                delayed["done"] = True
+                await asyncio.sleep(0.45)
+            await original_publish(event, data, group_id=group_id)
+
+        bus.publish = slow_publish
+        gen_before_probe = app.state.scheduler.auto_flush_gen(gid)
+        r = client.patch(url, json={"paused": False})
+        assert r.status_code == 200
+        assert delayed["done"] is True
+
+        # The timer had already dispatched while publish was yielding; helper must recognise
+        # the generation change and NOT treat the empty claim as idle (no admin fallback).
+        runs = store.list_runs(gid)
+        assert len(runs) == 1, runs
+        assert runs[0].member_id == "agy" and runs[0].trigger_msg_id == msg_id
+        assert runs[0].admin_review_hint is None, "timer batch satisfied resume; no fallback nudge"
+        assert app.state.scheduler.auto_flush_gen(gid) > gen_before_probe
+        assert client.get(f"/api/groups/{gid}/pending-dispatch").json()["count"] == 0
+        time.sleep(0.25)
+        assert len(store.list_runs(gid)) == 1, "late helper must not duplicate the timer batch"
+
+
+def test_claim_deferred_exception_blocks_replay_and_admin_fallback(tmp_path):
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        store = app.state.store
+        # continue-relay path: mention trigger would normally replay to codex, proactive admin
+        # would normally be fallback — neither may happen when claim_deferred raises.
+        gid = _group(client, "claim失败-继续接力")
+        trigger = store.append_message(
+            group_id=gid,
+            sender_id="user",
+            sender_type="human",
+            msg_type="chat",
+            content="@codex 不该重放",
+            mentions=["codex"],
+            chain_id="c-claim-err",
+            hop=0,
+        )
+        assert store.pause_group_for_hop_limit(gid, trigger.id) is True
+
+        # Manual-resume path too.
+        gid2 = _group(client, "claim失败-手动恢复")
+        _chat(client, gid2)
+        client.patch(f"/api/groups/{gid2}", json={"paused": True})
+
+        original_claim = store.claim_deferred
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("claim boom")
+
+        store.claim_deferred = boom
+        try:
+            r = client.post(f"/api/groups/{gid}/continue-relay?add_hops=6")
+            assert r.status_code == 200
+            assert r.json()["dispatched_runs"] == []
+            assert store.list_runs(gid) == [], "claim error must not replay old trigger or nudge admin"
+            assert store.get_group(gid).paused is False
+
+            r2 = client.patch(f"/api/groups/{gid2}", json={"paused": False})
+            assert r2.status_code == 200
+            assert store.list_runs(gid2) == [], "claim error must block admin fallback on manual resume"
+        finally:
+            store.claim_deferred = original_claim
