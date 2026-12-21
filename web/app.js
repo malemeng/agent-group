@@ -1079,6 +1079,7 @@
         setGroupTitle(g);
         const prevAdmin = state.currentGroup?.admin_member_id || null;
         const prevMode = state.currentGroup?.admin_mode || "proactive";
+        const prevGoalStatus = state.currentGroup?.goal_status;
         const prevPause = state.currentGroup?.pause_reason;
         const prevBlocked = prevPause === "manual" || prevPause === "goal_paused";
         state.currentGroup = g;
@@ -1087,7 +1088,12 @@
         renderGroupHeader();
         renderGoalBanner();
         renderDecisionBanner();
-        if (prevAdmin !== (g.admin_member_id || null) || prevMode !== (g.admin_mode || "proactive")) {
+        if (
+          prevAdmin !== (g.admin_member_id || null) ||
+          prevMode !== (g.admin_mode || "proactive") ||
+          prevGoalStatus !== g.goal_status ||
+          prevPause !== g.pause_reason
+        ) {
           renderMembers();
           renderMessages(false);
           renderDrafts(false);
@@ -1658,6 +1664,7 @@
             ${renderMarkdown(msg.content)}
             ${msg.deleted ? "" : renderAttachmentsHtml(msg.attachments)}
             ${goalSignalHtml}
+            ${msg.deleted ? "" : renderChoiceCard(msg)}
             ${errActions}
           </div>
           ${quoteHtml}
@@ -1665,10 +1672,186 @@
       </div>`;
   }
 
+  // ── Owner decision cards ([[CHOICES]]) + 4KMCH knob/wheel takeover ────────
+  const choiceSelected = new Map();
+  const choiceSkipped = new Set();
+  const choiceSubmitting = new Set();
+  let choiceFocus = null;
+
+  function normalizeChoices(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      const label = typeof item === "string" ? item : String(item?.label ?? item?.reply ?? "");
+      const reply = typeof item === "string" ? item : String(item?.reply ?? item?.label ?? "");
+      if (label.trim() && reply.trim()) {
+        out.push({ label: label.trim().slice(0, 60), reply: reply.trim().slice(0, 60) });
+      }
+      if (out.length >= 8) break;
+    }
+    return out;
+  }
+
+  function choiceGroupWaiting() {
+    const g = state.currentGroup || {};
+    return g.goal_status === "waiting_user" || g.pause_reason === "waiting_user";
+  }
+
+  function isChoiceLocked(msg) {
+    if (choiceSelected.has(msg.id)) return true;
+    if (!choiceGroupWaiting()) return true;
+    return (state.messages || []).some(x => !x.deleted && x.sender_type === "human" && x.id > msg.id);
+  }
+
+  function activeChoiceMessage() {
+    if (!state.currentGroupId || pendingGroupId || loadedGroupId !== state.currentGroupId) return null;
+    if (!choiceGroupWaiting()) return null;
+    const msgs = state.messages || [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m.deleted || !normalizeChoices(m.metadata?.choices).length) continue;
+      if (msgs.some(x => !x.deleted && x.sender_type === "human" && x.id > m.id)) return null;
+      if (choiceSelected.has(m.id) || choiceSkipped.has(m.id)) return null;
+      return m;
+    }
+    return null;
+  }
+
+  function renderChoiceCard(msg) {
+    if (msg.deleted) return "";
+    const choices = normalizeChoices(msg.metadata?.choices);
+    if (!choices.length) return "";
+    const selectedIdx = choiceSelected.has(msg.id) ? choiceSelected.get(msg.id) : -1;
+    const locked = isChoiceLocked(msg);
+    const openMsg = activeChoiceMessage();
+    const isOpen = !!openMsg && openMsg.id === msg.id;
+    const activeIdx = !locked && isOpen
+      ? (choiceFocus && choiceFocus.msgId === msg.id ? choiceFocus.index : 0)
+      : -1;
+    const buttons = choices.map((c, idx) => {
+      const active = idx === activeIdx;
+      const chosen = selectedIdx === idx;
+      return `<button type="button" class="choice-btn${idx === 0 ? " is-recommended" : ""}${active ? " is-active" : ""}${chosen ? " is-chosen" : ""}" data-choice-msg="${msg.id}" data-choice-idx="${idx}" role="option" aria-selected="${active}" ${locked ? "disabled" : ""}><span class="choice-label">${chosen ? "✓ 已选 · " : ""}${esc(c.label)}</span>${idx === 0 ? '<span class="choice-rec">推荐</span>' : ""}</button>`;
+    }).join("");
+    const customActive = activeIdx === choices.length;
+    const custom = `<button type="button" class="choice-btn choice-custom${customActive ? " is-active" : ""}" data-choice-custom="${msg.id}" role="option" aria-selected="${customActive}" ${locked ? "disabled" : ""}>✏️ 自定义输入…</button>`;
+    return `<div class="choice-card${locked ? " is-locked" : ""}" data-choice-card="${msg.id}" role="listbox" aria-label="群主拍板选项">${buttons}${custom}</div>`;
+  }
+
+  function ensureChoiceFocus() {
+    const msg = activeChoiceMessage();
+    if (!msg) { choiceFocus = null; return null; }
+    const total = normalizeChoices(msg.metadata.choices).length + 1; // options + custom input
+    if (!choiceFocus || choiceFocus.msgId !== msg.id || choiceFocus.groupId !== state.currentGroupId) {
+      choiceFocus = { groupId: state.currentGroupId, msgId: msg.id, index: 0 };
+    }
+    choiceFocus.index = ((choiceFocus.index % total) + total) % total;
+    return { msg, focus: choiceFocus, total };
+  }
+
+  function applyChoiceHighlight() {
+    const info = ensureChoiceFocus();
+    if (typeof document === "undefined" || !document.querySelectorAll) return;
+    for (const card of document.querySelectorAll(".choice-card")) {
+      const mid = Number(card.dataset?.choiceCard);
+      const buttons = card.querySelectorAll("[data-choice-idx],[data-choice-custom]");
+      buttons.forEach((btn, idx) => {
+        const on = !!info && info.msg.id === mid && idx === info.focus.index && !btn.disabled;
+        btn.classList?.toggle("is-active", on);
+        btn.setAttribute?.("aria-selected", on ? "true" : "false");
+      });
+    }
+  }
+
+  function choiceTakeoverContext() {
+    if (!state.currentGroupId || pendingGroupId || loadedGroupId !== state.currentGroupId) return null;
+    const view = $("view-chat");
+    if (view && !view.classList.contains("active")) return null;
+    if ($("modalBackdrop") && !$("modalBackdrop").hidden) return null;
+    if ($("inGroupSearchStrip") && !$("inGroupSearchStrip").hidden) return null;
+    if (pickerState && pickerState.open) return null;
+    const msg = activeChoiceMessage();
+    if (!msg) return null;
+    const input = $("composerInput");
+    if (input && String(input.value || "").trim()) return null; // draft wins over takeover
+    return msg;
+  }
+
+  function moveChoiceFocus(delta) {
+    const info = ensureChoiceFocus();
+    if (!info) return;
+    info.focus.index = (info.focus.index + delta + info.total) % info.total;
+    applyChoiceHighlight();
+  }
+
+  async function selectChoice(msgId, idx) {
+    const msg = (state.messages || []).find(m => m.id === msgId);
+    if (!msg || msg.deleted) return;
+    const choices = normalizeChoices(msg.metadata?.choices);
+    const choice = choices[idx];
+    if (!choice) return;
+    if (choiceSelected.has(msgId) || choiceSubmitting.has(msgId) || isChoiceLocked(msg)) return;
+    const gid = state.currentGroupId;
+    if (!gid) return;
+    choiceSubmitting.add(msgId);
+    try {
+      const res = await api(`/api/groups/${gid}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ sender_id: "user", sender_type: "human", content: choice.reply, reply_to_id: msgId }),
+      });
+      choiceSelected.set(msgId, idx);
+      choiceSkipped.delete(msgId);
+      if (choiceFocus && choiceFocus.msgId === msgId) choiceFocus = null;
+      reportPostWarning(res);
+      lockChoiceCardDom(msgId, idx);
+      applyChoiceHighlight();
+    } catch (err) {
+      showToast("发送选项失败：" + err.message, "error");
+    } finally {
+      choiceSubmitting.delete(msgId);
+    }
+  }
+
+  function lockChoiceCardDom(msgId, idx) {
+    if (typeof document === "undefined" || !document.querySelector) return;
+    const card = document.querySelector(`.choice-card[data-choice-card="${msgId}"]`);
+    if (!card) return;
+    card.classList?.add("is-locked");
+    card.querySelectorAll(".choice-btn").forEach((btn, i) => {
+      btn.disabled = true;
+      btn.classList?.remove("is-active");
+      btn.setAttribute?.("aria-selected", "false");
+      if (i === idx) {
+        btn.classList?.add("is-chosen");
+        const labelEl = btn.querySelector?.(".choice-label");
+        if (labelEl) {
+          labelEl.textContent = "✓ 已选 · " + String(labelEl.textContent || "").replace(/^✓ 已选 · /, "");
+        }
+      }
+    });
+  }
+
+  function activateChoiceFocus() {
+    const info = ensureChoiceFocus();
+    if (!info) return;
+    const { msg, focus } = info;
+    const choices = normalizeChoices(msg.metadata.choices);
+    if (focus.index >= choices.length) {
+      // "自定义输入…" selected: exit takeover (knob returns to group switching) and focus composer.
+      choiceSkipped.add(msg.id);
+      choiceFocus = null;
+      applyChoiceHighlight();
+      focusGroupComposer();
+      return;
+    }
+    selectChoice(msg.id, focus.index);
+  }
+
   function renderMessages(scrollBottom) {
     renderPinnedStrip();
     $("messageStream").innerHTML = state.messages.map((msg, i) =>
       dividerHtml(msg, state.messages[i - 1]) + messageHtml(msg)).join("");
+    applyChoiceHighlight();
     if (scrollBottom) scrollChatBottom();
   }
 
@@ -1692,6 +1875,7 @@
     }
     syncDivider(index);
     syncDivider(index + 1);
+    applyChoiceHighlight();
   }
 
   function replaceMessageRow(index) {
@@ -1699,6 +1883,7 @@
     $("msg-" + msg.id).outerHTML = messageHtml(msg);
     syncDivider(index);
     syncDivider(index + 1);
+    applyChoiceHighlight();
   }
 
   function bindMessageStream() {
@@ -1734,7 +1919,7 @@
       img.replaceWith(link);
     }, true);
     stream.addEventListener("click", async e => {
-      const el = e.target.closest("[data-owner-profile],[data-profile],[data-jump],[data-retry],[data-view-run],[data-open-path],[data-reveal-path],[data-reveal-att],.att-card,.att-img-only,.md-img,.copy-code-btn");
+      const el = e.target.closest("[data-owner-profile],[data-profile],[data-jump],[data-retry],[data-view-run],[data-open-path],[data-reveal-path],[data-reveal-att],.att-card,.att-img-only,.md-img,.copy-code-btn,[data-choice-custom],.choice-btn[data-choice-idx]");
       if (!el) return;
       const data = el.dataset;
       if (data.ownerProfile) openOwnerProfileModal();
@@ -1745,6 +1930,20 @@
       else if (data.openPath) openLocal({ path: data.openPath });
       else if (data.revealPath) revealLocal({ path: data.revealPath });
       else if (data.revealAtt) revealLocal({ att_id: data.revealAtt });
+      else if (el.matches("[data-choice-custom]")) {
+        if (!el.disabled) {
+          const mid = Number(el.dataset.choiceCustom);
+          const msg = (state.messages || []).find(m => m.id === mid);
+          if (msg && !isChoiceLocked(msg)) {
+            choiceFocus = null;
+            applyChoiceHighlight();
+            focusGroupComposer();
+          }
+        }
+      }
+      else if (el.matches(".choice-btn[data-choice-idx]")) {
+        if (!el.disabled) await selectChoice(Number(el.dataset.choiceMsg), Number(el.dataset.choiceIdx));
+      }
       else if (el.matches(".md-img")) {
         $("lightboxImg").src = data.mdImg;
         $("lightbox").hidden = false;
@@ -1761,6 +1960,14 @@
         } catch (err) { showToast(err.message, "error"); }
       }
     });
+    stream.addEventListener("wheel", (e) => {
+      const card = e.target && e.target.closest ? e.target.closest(".choice-card") : null;
+      if (!card) return;
+      const openMsg = choiceTakeoverContext();
+      if (!openMsg || openMsg.id !== Number(card.dataset.choiceCard)) return;
+      e.preventDefault();
+      moveChoiceFocus((e.deltaY || 0) >= 0 ? 1 : -1);
+    }, { passive: false });
   }
 
   // ── Live Streaming Draft Bubbles ───────────────────────────────────────────
@@ -2435,6 +2642,7 @@
           <button class="mini-btn" id="resetShortcutsBtn" type="button">恢复默认</button>
         </div>
         ${shortcutHint ? `<div class="shortcuts-hint">${esc(shortcutHint)}</div>` : ""}
+        <div class="shortcuts-hint">4KMCH：出现「等待群主拍板」选项卡片时，旋钮左/右或卡片滚轮切换选项，旋钮按下/K2 确认，Esc 暂跳过；输入框有草稿时优先按原逻辑处理草稿。</div>
         <div class="shortcuts-list">
           ${SHORTCUT_DEFS.map((d) => {
             const b = shortcuts[d.id];
@@ -4708,7 +4916,33 @@
       }
       const action = matchAction(e);
       if (!$("modalBackdrop").hidden && ["openPicker", "prevGroup", "nextGroup"].includes(action)) return;
+      // 4KMCH knob / wheel takeover while an owner decision card is waiting (no draft).
+      const choiceMsg = choiceTakeoverContext();
+      if (choiceMsg) {
+        if (e.key === "Escape" && $("modalBackdrop").hidden && !isSearchOpen()) {
+          e.preventDefault(); e.stopPropagation();
+          choiceSkipped.add(choiceMsg.id);
+          choiceFocus = null;
+          applyChoiceHighlight();
+          return;
+        }
+        const activeTag = String(document.activeElement?.tagName || "").toLowerCase();
+        const editing = ["input", "textarea", "select"].includes(activeTag);
+        if (
+          !editing && !e.ctrlKey && !e.altKey && !e.metaKey &&
+          ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)
+        ) {
+          e.preventDefault(); e.stopPropagation();
+          moveChoiceFocus((e.key === "ArrowUp" || e.key === "ArrowLeft") ? -1 : 1);
+          return;
+        }
+      }
       if (action === "openPicker") { e.preventDefault(); e.stopPropagation(); openGroupPicker(); return; }
+      if (choiceMsg && (action === "prevGroup" || action === "nextGroup")) {
+        e.preventDefault(); e.stopPropagation();
+        moveChoiceFocus(action === "prevGroup" ? -1 : 1);
+        return;
+      }
       if (action === "prevGroup") { e.preventDefault(); e.stopPropagation(); cycleGroup(-1); return; }
       if (action === "nextGroup") { e.preventDefault(); e.stopPropagation(); cycleGroup(1); return; }
       if (action === "newGroup") {
@@ -4724,12 +4958,14 @@
           if (isSearchOpen()) {
             closeGroupSearch();
           }
+          if (choiceMsg) { activateChoiceFocus(); return; }
           focusGroupComposer();
           return;
         }
         if (action === "sendMessage") {
           e.preventDefault(); e.stopPropagation();
           if (isSearchOpen()) return;
+          if (choiceMsg) { activateChoiceFocus(); return; }
           sendMessage();
           return;
         }

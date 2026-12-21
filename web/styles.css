@@ -541,6 +541,26 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 [data-theme="dark"] .goal-signal-badge.need_user {
   background: rgba(251, 191, 36, 0.2); color: #fcd34d; border-color: rgba(251, 191, 36, 0.38);
 }
+/* Owner decision cards ([[CHOICES]]) */
+.choice-card { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.choice-btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg-panel); color: var(--text);
+  font-size: 12.5px; cursor: pointer; text-align: left; max-width: 100%;
+}
+.choice-btn:hover:not(:disabled) { border-color: var(--qq-blue); color: var(--qq-blue); }
+.choice-btn.is-recommended { border-color: rgba(0, 153, 255, 0.45); background: var(--qq-blue-soft); }
+[data-theme="dark"] .choice-btn.is-recommended { background: rgba(0, 153, 255, 0.18); }
+.choice-btn.is-active { outline: 2px solid var(--qq-blue); outline-offset: 1px; }
+.choice-btn.is-chosen { background: rgba(0, 180, 42, 0.12); border-color: rgba(0, 180, 42, 0.4); color: #097e29; }
+[data-theme="dark"] .choice-btn.is-chosen { color: #67e888; }
+.choice-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.choice-card.is-locked .choice-btn { opacity: 0.6; }
+.choice-rec {
+  font-size: 10.5px; padding: 0 5px; border-radius: 999px; background: var(--qq-blue);
+  color: #fff; line-height: 1.5; flex-shrink: 0;
+}
+.choice-custom { border-style: dashed; }
 
 /* ── Chat Body & QQ Bubbles ────────────────────────────────────────────────── */
 .chat-body {

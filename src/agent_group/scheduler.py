@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import re
 import time
@@ -42,20 +43,188 @@ logger = logging.getLogger(__name__)
 _GOAL_SIGNAL_RE = re.compile(r"\[\[(GOAL_DONE|NEED_USER)\]\]")
 _GOAL_START_RE = re.compile(r"\[\[GOAL_START:\s*(.*?)\s*\]\]", re.DOTALL)
 _GOAL_PREFIX_RE = re.compile(r"^\s*(?:目标\s*[：:]|/goal(?:\s+|$))\s*(.+?)\s*$", re.IGNORECASE | re.DOTALL)
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_CHOICES_OPEN_RE = re.compile(r"\[\[CHOICES\s*[:：]", re.IGNORECASE)
+_CHOICE_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(选项\s*[A-Ha-h]|[A-Ha-h]\s*[.、:：)）]|\d+\s*[.、:：)）])\s*[:：]?\s*(.+?)\s*$"
+)
+_CHOICE_MAX_ITEMS = 8
+_CHOICE_FALLBACK_MAX = 6
+_CHOICE_MAX_LABEL = 60
+
+
+def _mask_code_spans(text: str) -> str:
+    """Blank out fenced/inline code spans (same length) so control tags inside code are inert."""
+    def blank(match: re.Match[str]) -> str:
+        return " " * len(match.group(0))
+
+    masked = _FENCED_CODE_RE.sub(blank, text)
+    return _INLINE_CODE_RE.sub(blank, masked)
+
+
+def _strip_spans(raw: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return raw
+    pieces: list[str] = []
+    pos = 0
+    for start, end in sorted(spans):
+        if start < pos:
+            continue
+        pieces.append(raw[pos:start])
+        pos = end
+    pieces.append(raw[pos:])
+    cleaned = "".join(pieces)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
 
 
 def extract_goal_signal(text: str) -> tuple[str, Literal["done", "need_user"] | None]:
-    """Strip [[GOAL_DONE]] / [[NEED_USER]] control tags and return (cleaned_text, signal)."""
+    """Strip [[GOAL_DONE]] / [[NEED_USER]] control tags and return (cleaned_text, signal).
+
+    Tags mentioned inside fenced code blocks or inline code are ignored (so agents can
+    discuss the tag syntax without accidentally pausing the goal).
+    """
     raw = text or ""
-    matches = list(_GOAL_SIGNAL_RE.finditer(raw))
+    masked = _mask_code_spans(raw)
+    matches = list(_GOAL_SIGNAL_RE.finditer(masked))
     if not matches:
         return raw, None
     last_token = matches[-1].group(1)
     signal: Literal["done", "need_user"] = "done" if last_token == "GOAL_DONE" else "need_user"
-    cleaned = _GOAL_SIGNAL_RE.sub("", raw)
-    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    cleaned = _strip_spans(raw, [(m.start(), m.end()) for m in matches])
     return cleaned, signal
+
+
+def _clean_choice_text(value: object) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if len(text) > _CHOICE_MAX_LABEL:
+        text = text[:_CHOICE_MAX_LABEL].rstrip()
+    return text
+
+
+def _normalize_choices(raw_items: list[object], *, limit: int) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        if isinstance(raw, dict):
+            label = _clean_choice_text(raw.get("label") or raw.get("text") or raw.get("title"))
+            reply = _clean_choice_text(raw.get("reply") or raw.get("value") or raw.get("content") or label)
+        else:
+            label = _clean_choice_text(raw)
+            reply = label
+        if not label or not reply or label in seen:
+            continue
+        seen.add(label)
+        items.append({"label": label, "reply": reply})
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _fallback_choices(text: str) -> list[dict[str, str]]:
+    """Extract explicit option A/B/C or numbered 1./2./3. lines (only for [[NEED_USER]])."""
+    masked = _mask_code_spans(text)
+    letter_entries: list[tuple[str, str]] = []
+    number_entries: list[tuple[int, str]] = []
+    for line in masked.splitlines():
+        m = _CHOICE_LINE_RE.match(line)
+        if not m:
+            continue
+        prefix, body = m.group(1).strip(), m.group(2).strip()
+        body = _clean_choice_text(body)
+        if not body:
+            continue
+        if prefix.startswith("选项"):
+            letter_entries.append((prefix[-1].upper(), body))
+        elif re.match(r"^[A-Ha-h]", prefix):
+            letter_entries.append((prefix[0].upper(), body))
+        else:
+            num = re.match(r"^(\d+)", prefix)
+            if num:
+                number_entries.append((int(num.group(1)), body))
+
+    def sequence(entries: list[tuple[object, str]], keys: list[object]) -> list[dict[str, str]]:
+        by_key: dict[object, str] = {}
+        for key, body in entries:
+            by_key.setdefault(key, body)
+        out: list[dict[str, str]] = []
+        for key in keys:
+            if key not in by_key:
+                break
+            out.append({"label": by_key[key], "reply": by_key[key]})
+            if len(out) >= _CHOICE_FALLBACK_MAX:
+                break
+        return out if len(out) >= 2 else []
+
+    letters = sequence(letter_entries, [chr(ord("A") + i) for i in range(_CHOICE_FALLBACK_MAX)])
+    numbers = sequence(number_entries, list(range(1, _CHOICE_FALLBACK_MAX + 1)))
+    return letters if len(letters) >= len(numbers) else numbers
+
+
+def _locate_choices_tags(raw: str, masked: str) -> list[tuple[int, int, str]]:
+    """Locate [[CHOICES: ...]] tags; JSON arrays may themselves contain nested brackets."""
+    tags: list[tuple[int, int, str]] = []
+    cursor = 0
+    for m in _CHOICES_OPEN_RE.finditer(masked):
+        if m.start() < cursor:
+            continue
+        pos = m.end()
+        j = pos
+        while j < len(raw) and raw[j] in " \t\r\n":
+            j += 1
+        if j < len(raw) and raw[j] == "[":
+            try:
+                loaded, consumed = json.JSONDecoder().raw_decode(raw[j:])
+            except ValueError:
+                loaded, consumed = None, 0
+            if isinstance(loaded, list) and consumed:
+                k = j + consumed
+                while k < len(raw) and raw[k] in " \t\r\n":
+                    k += 1
+                if raw.startswith("]]", k):
+                    tags.append((m.start(), k + 2, raw[j:k]))
+                    cursor = k + 2
+                    continue
+        close = raw.find("]]", pos)
+        if close == -1:
+            continue
+        tags.append((m.start(), close + 2, raw[pos:close]))
+        cursor = close + 2
+    return tags
+
+
+def extract_choices(text: str, *, goal_signal: str | None = None) -> tuple[str, list[dict[str, str]]]:
+    """Parse [[CHOICES: ...]] into clickable owner choices and strip the control tag.
+
+    Supports vertical-bar separated labels or a JSON array; falls back to explicit
+    option/numbered lists only when the reply carried [[NEED_USER]].
+    """
+    raw = text or ""
+    masked = _mask_code_spans(raw)
+    tags = _locate_choices_tags(raw, masked)
+    if tags:
+        cleaned = _strip_spans(raw, [(start, end) for start, end, _ in tags])
+        content = tags[-1][2].strip()
+        raw_items: list[object] | None = None
+        if content.startswith("["):
+            try:
+                loaded = json.loads(content)
+                if isinstance(loaded, list):
+                    raw_items = list(loaded)
+            except (ValueError, TypeError):
+                raw_items = None
+        if raw_items is None:
+            raw_items = re.split(r"[|｜]", content)
+        items = _normalize_choices(raw_items, limit=_CHOICE_MAX_ITEMS)
+        if len(items) < 2:
+            items = []
+        return cleaned, items
+    if goal_signal == "need_user":
+        items = _normalize_choices(list(_fallback_choices(raw)), limit=_CHOICE_FALLBACK_MAX)
+        return raw, items if len(items) >= 2 else []
+    return raw, []
 
 
 def extract_goal_start(text: str) -> tuple[str, str | None]:
@@ -426,6 +595,12 @@ class GroupScheduler:
         group = self.store.get_group(group_id)
         if not group:
             return None
+        if hint and "[[CHOICES" not in hint.upper():
+            hint = (
+                hint
+                + "\n如需群主拍板：末尾附 [[NEED_USER]]，并紧跟一行 [[CHOICES: 推荐项 | 备选项 | ...]]"
+                "（2–8 个短标签，推荐项放第 1；系统会渲染为可点选按钮）。"
+            )
         admin_member, reason = self._resolve_usable_admin(group)
         if admin_member is None:
             await self._notify_admin_unavailable(group, reason or "管理员不可用")
@@ -1708,6 +1883,10 @@ class GroupScheduler:
                     if not reply_content and extracted_actions:
                         reply_content = "好的，已提交操作指令。"
 
+                    reply_content, reply_choices = extract_choices(reply_content, goal_signal=goal_signal)
+                    if reply_choices and goal_signal is not None:
+                        clean_goal_text, _ = extract_choices(clean_goal_text, goal_signal=None)
+
                     mentions = parse_mentions(reply_content)
                     reply_meta: dict[str, Any] = {
                         "run_id": run_id,
@@ -1720,6 +1899,8 @@ class GroupScheduler:
                         reply_meta["goal_signal"] = goal_signal
                     elif goal_started_title is not None:
                         reply_meta["goal_signal"] = "started"
+                    if reply_choices:
+                        reply_meta["choices"] = reply_choices
                     if res.cache_read_tokens is not None:
                         reply_meta["cache_read_tokens"] = res.cache_read_tokens
                         hit_rate = self._compute_cache_hit_rate(res.input_tokens, res.cache_read_tokens)
