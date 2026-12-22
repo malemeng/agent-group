@@ -672,17 +672,6 @@ class AgyAdapter(HarnessAdapter):
             if _is_agy_noise_line(s):
                 return
             collector.unknown_activity = True
-            return
-            if phase or delta:
-                await emit_stream(
-                    req.on_stream,
-                    {
-                        "phase": phase or "思考与生成中…",
-                        "text_delta": delta,
-                        "draft_text": collector.draft_text,
-                        "trace": snapshot_trace(collector.trace),
-                    },
-                )
 
         await emit_stream(req.on_stream, {"phase": "思考与生成中…", "text_delta": "", "draft_text": ""})
         timeout_meta: dict[str, Any] = {}
@@ -714,10 +703,15 @@ class AgyAdapter(HarnessAdapter):
             )
 
         # Windows ConPTY fallback only when direct stdout AND stderr explain nothing (never on denied_actions / permission errors)
+        pre_conpty_kind, _ = _classify_agy_failure(stderr_s, stdout_s, collector)
+        auth_explicit = bool(_AGY_AUTH_FAIL_RE.search(stderr_s or ""))
         err_low = (stderr_s or "").lower()
         has_explicit_err = (
             bool(collector.denied_actions)
             or bool(collector.result_error)
+            or auth_explicit
+            or pre_conpty_kind != "other"
+            or bool(stderr_s.strip())
             or any(k in err_low for k in ("no output produced", "permission", "auto-denied", "denied", "error:"))
         )
         used_conpty = False
@@ -791,11 +785,18 @@ class AgyAdapter(HarnessAdapter):
         )
         kind, retryable_startup = _classify_agy_failure(stderr_s, stdout_s, collector)
         retry_blocked = not retryable_startup
-        combined_err = (stderr_s + "\n" + stdout_s).lower()
+        auth_blocked = kind == "auth"
+        combined_raw = f"{stderr_s}\n{stdout_s}"
+        combined_err = combined_raw.lower()
+        # Distinguish a genuine stale-session error from auth/permission failures that merely
+        # mention "session not found" (e.g. "401 Unauthorized: session not found").
         session_invalid = bool(
             req.session_id
             and rc not in (0, None)
             and not retryable_startup
+            and not auth_blocked
+            and not _AGY_AUTH_FAIL_RE.search(combined_raw)
+            and not execution_started
             and any(p in combined_err for p in _SESSION_INVALID_PATTERNS)
         )
         if rc not in (0, None):
@@ -811,6 +812,7 @@ class AgyAdapter(HarnessAdapter):
                 retryable_startup=retryable_startup,
                 retry_blocked=retry_blocked,
                 execution_started=execution_started,
+                auth_blocked=auth_blocked,
             )
 
         reply = parsed["reply"]
@@ -821,11 +823,13 @@ class AgyAdapter(HarnessAdapter):
                 stdout_text=stdout_s,
                 stderr_text=stderr_s,
                 duration_ms=duration_ms,
+                session_invalid=session_invalid,
                 error_summary=_format_agy_failure_summary(base_summary, kind, "agy 未返回有效文本"),
                 trace=final_trace,
                 retryable_startup=retryable_startup,
                 retry_blocked=retry_blocked,
                 execution_started=execution_started,
+                auth_blocked=auth_blocked,
             )
         return RunResult(
             ok=True,

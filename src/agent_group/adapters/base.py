@@ -182,6 +182,7 @@ class RunResult:
     retryable_startup: bool = False
     retry_blocked: bool = False
     execution_started: bool = False
+    auth_blocked: bool = False
     trace: list[dict[str, Any]] = field(default_factory=list)
 
 

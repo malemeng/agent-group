@@ -302,6 +302,57 @@ def test_agy_noise_filter_preserves_structured_step_update_with_noise_text(tmp_p
     assert tool_line in (res.stdout_text or "")
 
 
+def test_agy_auth_with_session_not_found_is_blocked_from_session_fallback(tmp_path, monkeypatch):
+    _patch_agy_process(
+        monkeypatch,
+        (1, "", "401 Unauthorized: session not found", False, False, 8),
+    )
+    req = _agy_req(tmp_path)
+    req.session_id = "old-session"
+    res = asyncio.run(AgyAdapter().run(req))
+    assert not res.ok
+    assert res.auth_blocked is True and res.retry_blocked is True
+    assert res.session_invalid is False, "auth error must not masquerade as stale-session fallback"
+    assert "请重新登录 agy" in (res.error_summary or "")
+
+    # Scheduler must also refuse session-invalid fallback when the result is auth-blocked.
+    adapter = FakeAdapter(lambda req, n: res)
+    adapter.supports_session_resume = True
+    app = _app(tmp_path / "auth_session", adapter)
+    with TestClient(app) as client:
+        gid = _make_group(client, "鉴权会话组合")
+        client.post(f"/api/groups/{gid}/messages", json={"content": "seed"})
+        seed_id = app.state.store.list_messages(gid)[-1].id
+        app.state.store.advance_cursor(
+            gid, "agy", last_seen_msg_id=int(seed_id), native_session_id="old-session",
+            context_mode="resume", harness="agy",
+        )
+        client.post(f"/api/groups/{gid}/messages", json={"content": "@agy 鉴权加会话"})
+        assert _wait_until(lambda: any(r.status == "failed" for r in app.state.store.list_runs(gid)), timeout=3.0)
+        assert adapter.calls == 1
+
+
+def test_agy_conpty_blocked_for_403_with_empty_stdout_rc_zero(tmp_path, monkeypatch):
+    called = {"conpty": 0}
+    monkeypatch.setattr(agy_mod, "discover_agy_exe", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_mod.os, "name", "nt")
+
+    async def fake_streaming(*args, **kwargs):
+        return (0, "", "403 Forbidden", False, False, 10)
+
+    def fake_conpty(*args, **kwargs):
+        called["conpty"] += 1
+        raise AssertionError("ConPTY fallback must not run for 403 even with rc=0/empty stdout")
+
+    monkeypatch.setattr(agy_mod, "run_subprocess_streaming_async", fake_streaming)
+    monkeypatch.setattr(agy_mod, "run_conpty", fake_conpty)
+    res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
+    assert called["conpty"] == 0
+    assert not res.ok
+    assert res.auth_blocked is True and res.retry_blocked is True
+    assert "请重新登录 agy" in (res.error_summary or "")
+
+
 def test_agy_conpty_fallback_blocked_after_execution_started(tmp_path, monkeypatch):
     step_line = json.dumps({"event": "step_update", "step_update": {
         "step_type": "tool", "tool_name": "read_file", "state": "ACTIVE", "step_index": 1,

@@ -2149,6 +2149,7 @@ class GroupScheduler:
                         and use_resume
                         and not res.cancelled
                         and not getattr(res, "execution_started", False)
+                        and not getattr(res, "auth_blocked", False)
                     ):
                         cur_ws = self.store.get_worker_session(group.id, member.id)
                         cur_epoch = int(getattr(cur_ws, "session_epoch", 0) or 0) if cur_ws else 0
