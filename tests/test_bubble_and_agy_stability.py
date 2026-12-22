@@ -214,6 +214,71 @@ def test_agy_startup_eof_is_retryable_and_noise_filtered(tmp_path, monkeypatch):
     assert "--mode auto" not in (res.error_summary or "")
 
 
+EMPTY_STARTUP_RESULT = (
+    '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"",'
+    '"error":"Eligibility check failed: Post \\"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\\": EOF",'
+    '"duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,'
+    '"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}'
+)
+
+
+def test_agy_empty_startup_error_result_event_is_retryable(tmp_path, monkeypatch):
+    payload = json.loads(EMPTY_STARTUP_RESULT)
+    c = AgyStreamCollector()
+    c.process_event(payload)
+    assert c.saw_result_event is True
+    assert c.execution_started is False
+    assert c.result_status == "ERROR"
+    assert c.result_conversation_id == ""
+    assert c.result_num_turns == 0
+    assert c.result_usage.get("total_tokens") == 0
+    kind, retryable = agy_mod._classify_agy_failure("", EMPTY_STARTUP_RESULT, c)
+    assert kind == "startup_transient" and retryable is True
+
+    _patch_agy_process(
+        monkeypatch,
+        (1, EMPTY_STARTUP_RESULT,
+         'error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n',
+         False, False, 12),
+    )
+    res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
+    assert not res.ok
+    assert res.retryable_startup is True and res.retry_blocked is False
+    assert res.execution_started is False
+    assert "启动检查" in (res.error_summary or "")
+
+
+@pytest.mark.parametrize("label,mutate", [
+    ("num_turns", lambda r: r.__setitem__("num_turns", 1)),
+    ("conversation_id", lambda r: r.__setitem__("conversation_id", "conv-1")),
+    ("usage_input", lambda r: r.__setitem__("usage", {**r["usage"], "input_tokens": 1, "total_tokens": 1})),
+    ("usage_output", lambda r: r.__setitem__("usage", {**r["usage"], "output_tokens": 2, "total_tokens": 2})),
+    ("usage_thinking", lambda r: r.__setitem__("usage", {**r["usage"], "thinking_tokens": 1})),
+    ("usage_missing", lambda r: r.pop("usage", None)),
+    ("auth_401", lambda r: r.__setitem__("error", "401 Unauthorized: loadCodeAssist EOF")),
+    ("auth_403", lambda r: r.__setitem__("error", "403 Forbidden: loadCodeAssist EOF")),
+    ("response_text", lambda r: r.__setitem__("response", "已经生成的正文")),
+    ("status_success", lambda r: r.__setitem__("status", "SUCCESS")),
+])
+def test_agy_empty_startup_error_negative_variants_remain_blocked(tmp_path, monkeypatch, label, mutate):
+    payload = json.loads(EMPTY_STARTUP_RESULT)
+    mutate(payload["result"])
+    line = json.dumps(payload, ensure_ascii=False)
+    _patch_agy_process(monkeypatch, (1, line, "", False, False, 10))
+    res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
+    assert not res.ok, label
+    assert res.retryable_startup is False and res.retry_blocked is True, label
+
+
+def test_agy_empty_startup_error_with_draft_text_stays_blocked():
+    c = AgyStreamCollector()
+    c.draft_text = "半截正文"
+    c.process_event(json.loads(EMPTY_STARTUP_RESULT))
+    assert c.execution_started is True
+    kind, retryable = agy_mod._classify_agy_failure("", EMPTY_STARTUP_RESULT, c)
+    assert retryable is False and kind != "startup_transient"
+
+
 def test_agy_fetch_models_eof_unknown_model_is_startup_retryable(tmp_path, monkeypatch):
     _patch_agy_process(
         monkeypatch,

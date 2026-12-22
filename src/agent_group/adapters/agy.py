@@ -95,18 +95,50 @@ def _filter_agy_noise(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _agy_usage_all_zero(usage: Any) -> bool:
+    if not isinstance(usage, dict) or not usage:
+        return False
+    # Required zero-work counters must be present and zero (sample CLI result payload).
+    core = {}
+    for snake, camel in (
+        ("input_tokens", "inputTokens"),
+        ("output_tokens", "outputTokens"),
+        ("total_tokens", "totalTokens"),
+    ):
+        val = usage.get(snake) if snake in usage else usage.get(camel)
+        if val is None:
+            return False
+        core[snake] = val
+    for val in usage.values():
+        if isinstance(val, bool):
+            return False
+        if isinstance(val, (int, float)):
+            if int(val) != 0:
+                return False
+        elif isinstance(val, str):
+            try:
+                if int(val.strip()) != 0:
+                    return False
+            except ValueError:
+                return False
+        elif val is None:
+            continue
+        else:
+            return False
+    return all(int(v) == 0 for v in core.values())
+
+
 def _classify_agy_failure(
     stderr_clean: str,
     stdout_s: str,
     collector: "AgyStreamCollector",
 ) -> tuple[str, bool]:
     """Return (kind, retryable_startup). Only pre-execution startup network errors retry."""
-    combined = f"{stderr_clean}\n{stdout_s}"
+    combined = f"{stderr_clean}\n{stdout_s}\n{collector.result_error or ''}"
     if _AGY_AUTH_FAIL_RE.search(combined):
         return "auth", False
     execution_started = bool(
         collector.execution_started
-        or collector.saw_result_event
         or collector.response_text
         or collector.draft_text.strip()
         or collector.denied_actions
@@ -119,6 +151,20 @@ def _classify_agy_failure(
     # Require explicit transient network evidence; bare "FetchAvailableModels failed"
     # (including 401/403 already excluded above) is not enough to replay.
     if startup_hint and _AGY_TRANSIENT_NET_RE.search(combined):
+        if collector.saw_result_event:
+            # agy wraps pre-execution loadCodeAssist/FetchAvailableModels EOF inside a
+            # zero-work ERROR result event. Only that exact empty shape may retry.
+            empty_startup_result = (
+                collector.result_status == "ERROR"
+                and not collector.result_conversation_id
+                and collector.result_num_turns == 0
+                and _agy_usage_all_zero(collector.result_usage)
+                and not collector.response_text
+                and not collector.draft_text.strip()
+                and not collector.denied_actions
+                and not collector.unknown_activity
+            )
+            return ("startup_transient", True) if empty_startup_result else ("other", False)
         return "startup_transient", True
     if _AGY_UNKNOWN_MODEL_RE.search(combined):
         return "model_missing", False
@@ -226,6 +272,10 @@ class AgyStreamCollector:
         self.saw_stream_event: bool = False
         self.saw_result_event: bool = False
         self.saw_init_event: bool = False
+        self.result_status: str = ""
+        self.result_conversation_id: str = ""
+        self.result_num_turns: int | None = None
+        self.result_usage: dict[str, Any] = {}
         # Once any step/tool/text/result/unknown activity appears, replay is forbidden.
         self.execution_started: bool = False
         self.unknown_activity: bool = False
@@ -411,11 +461,20 @@ class AgyStreamCollector:
         if event_type == "result":
             self.saw_stream_event = True
             self.saw_result_event = True
-            self.execution_started = True
             res = obj.get("result") if isinstance(obj.get("result"), dict) else obj
             cid = res.get("conversation_id") or res.get("conversationId") or obj.get("conversation_id")
+            self.result_conversation_id = str(cid) if cid else ""
             if cid:
                 self.conversation_id = str(cid)
+            res_status = str(res.get("status") or "").strip().upper()
+            self.result_status = res_status
+            raw_turns = res.get("num_turns") if res.get("num_turns") is not None else obj.get("num_turns")
+            try:
+                self.result_num_turns = int(raw_turns) if raw_turns is not None else None
+            except (TypeError, ValueError):
+                self.result_num_turns = None
+            raw_usage = res.get("usage") if res.get("usage") is not None else obj.get("usage")
+            self.result_usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
             resp = (
                 res.get("response")
                 if res.get("response") is not None
@@ -432,7 +491,6 @@ class AgyStreamCollector:
             denied_raw = res.get("denied_actions") if "denied_actions" in res else obj.get("denied_actions")
             denied_summary = self._record_denied_actions(denied_raw) if denied_raw else None
 
-            res_status = str(res.get("status") or "").strip().upper()
             res_err = res.get("error") or obj.get("error")
             if res_err:
                 self.result_error = truncate_trace_detail(res_err)
@@ -454,6 +512,23 @@ class AgyStreamCollector:
                     detail=self.result_error,
                     status="error",
                 )
+
+            err_text = str(res_err or "")
+            empty_startup_error_result = bool(
+                res_status == "ERROR"
+                and not self.result_conversation_id
+                and self.result_num_turns == 0
+                and _agy_usage_all_zero(self.result_usage)
+                and not self.response_text
+                and not self.draft_text.strip()
+                and not denied_summary
+                and not self.unknown_activity
+                and _AGY_STARTUP_HINT_RE.search(err_text)
+                and _AGY_TRANSIENT_NET_RE.search(err_text)
+                and not _AGY_AUTH_FAIL_RE.search(err_text)
+            )
+            if not empty_startup_error_result:
+                self.execution_started = True
 
             if not self.response_text and denied_summary:
                 return f"权限被拒：{denied_summary[:40]}", ""
@@ -688,6 +763,21 @@ class AgyAdapter(HarnessAdapter):
         live_trace = snapshot_trace(collector.trace)
         stdout_s = _filter_agy_noise(stdout_s)
         stderr_s = _filter_agy_noise(stderr_s)
+        # If the subprocess output was collected without line callbacks (or via ConPTY),
+        # replay structured NDJSON lines through the collector so result/step guards apply.
+        if not collector.saw_stream_event and stdout_s.strip():
+            for raw_line in stdout_s.splitlines():
+                s = raw_line.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict) and obj.get("event"):
+                    collector.process_event(obj)
+            if collector.saw_stream_event:
+                live_trace = snapshot_trace(collector.trace)
         if cancelled:
             return RunResult(
                 ok=False, cancelled=True, stdout_text=stdout_s, stderr_text=stderr_s,
@@ -776,7 +866,6 @@ class AgyAdapter(HarnessAdapter):
 
         execution_started = bool(
             collector.execution_started
-            or collector.saw_result_event
             or collector.response_text
             or collector.draft_text.strip()
             or collector.denied_actions
