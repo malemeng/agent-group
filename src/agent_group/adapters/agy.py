@@ -95,37 +95,49 @@ def _filter_agy_noise(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _agy_strict_zero(value: Any) -> bool:
+    """True only for numeric zero (reject bool/None/non-numeric and nonzero fractions)."""
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value == 0
+    return False
+
+
 def _agy_usage_all_zero(usage: Any) -> bool:
     if not isinstance(usage, dict) or not usage:
         return False
-    # Required zero-work counters must be present and zero (sample CLI result payload).
-    core = {}
+    # Required zero-work counters must be present and strictly zero.
     for snake, camel in (
         ("input_tokens", "inputTokens"),
         ("output_tokens", "outputTokens"),
         ("total_tokens", "totalTokens"),
     ):
         val = usage.get(snake) if snake in usage else usage.get(camel)
-        if val is None:
+        if not _agy_strict_zero(val):
             return False
-        core[snake] = val
-    for val in usage.values():
-        if isinstance(val, bool):
-            return False
-        if isinstance(val, (int, float)):
-            if int(val) != 0:
-                return False
-        elif isinstance(val, str):
-            try:
-                if int(val.strip()) != 0:
-                    return False
-            except ValueError:
-                return False
-        elif val is None:
-            continue
-        else:
-            return False
-    return all(int(v) == 0 for v in core.values())
+    return all(_agy_strict_zero(val) for val in usage.values())
+
+
+def _agy_result_is_empty_error(collector: "AgyStreamCollector") -> bool:
+    """Structural check only: zero-work ERROR result with no execution/response evidence.
+
+    Network/auth/startup classification is intentionally separate in _classify_agy_failure so
+    the merged stderr + stdout text decides whether this empty result is retryable.
+    """
+    return bool(
+        collector.saw_result_event
+        and collector.result_status == "ERROR"
+        and not collector.result_conversation_id
+        and _agy_strict_zero(collector.result_num_turns)
+        and _agy_usage_all_zero(collector.result_usage)
+        and _agy_strict_zero(collector.result_duration_seconds)
+        and str(collector.result_finished_reason or "").strip().lower() == "error"
+        and not collector.response_text
+        and not collector.draft_text.strip()
+        and not collector.denied_actions
+        and not collector.unknown_activity
+    )
 
 
 def _classify_agy_failure(
@@ -153,18 +165,9 @@ def _classify_agy_failure(
     if startup_hint and _AGY_TRANSIENT_NET_RE.search(combined):
         if collector.saw_result_event:
             # agy wraps pre-execution loadCodeAssist/FetchAvailableModels EOF inside a
-            # zero-work ERROR result event. Only that exact empty shape may retry.
-            empty_startup_result = (
-                collector.result_status == "ERROR"
-                and not collector.result_conversation_id
-                and collector.result_num_turns == 0
-                and _agy_usage_all_zero(collector.result_usage)
-                and not collector.response_text
-                and not collector.draft_text.strip()
-                and not collector.denied_actions
-                and not collector.unknown_activity
-            )
-            return ("startup_transient", True) if empty_startup_result else ("other", False)
+            # zero-work ERROR result event. Only that exact empty shape may retry; the
+            # startup/network evidence must come from merged stderr + stdout.
+            return ("startup_transient", True) if _agy_result_is_empty_error(collector) else ("other", False)
         return "startup_transient", True
     if _AGY_UNKNOWN_MODEL_RE.search(combined):
         return "model_missing", False
@@ -274,8 +277,10 @@ class AgyStreamCollector:
         self.saw_init_event: bool = False
         self.result_status: str = ""
         self.result_conversation_id: str = ""
-        self.result_num_turns: int | None = None
+        self.result_num_turns: Any = None
         self.result_usage: dict[str, Any] = {}
+        self.result_duration_seconds: Any = None
+        self.result_finished_reason: str = ""
         # Once any step/tool/text/result/unknown activity appears, replay is forbidden.
         self.execution_started: bool = False
         self.unknown_activity: bool = False
@@ -468,13 +473,14 @@ class AgyStreamCollector:
                 self.conversation_id = str(cid)
             res_status = str(res.get("status") or "").strip().upper()
             self.result_status = res_status
-            raw_turns = res.get("num_turns") if res.get("num_turns") is not None else obj.get("num_turns")
-            try:
-                self.result_num_turns = int(raw_turns) if raw_turns is not None else None
-            except (TypeError, ValueError):
-                self.result_num_turns = None
-            raw_usage = res.get("usage") if res.get("usage") is not None else obj.get("usage")
+            raw_turns = res.get("num_turns") if "num_turns" in res else obj.get("num_turns")
+            self.result_num_turns = raw_turns
+            raw_usage = res.get("usage") if "usage" in res else obj.get("usage")
             self.result_usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+            raw_duration = res.get("duration_seconds") if "duration_seconds" in res else obj.get("duration_seconds")
+            self.result_duration_seconds = raw_duration
+            raw_finished = res.get("finished_reason") if "finished_reason" in res else obj.get("finished_reason")
+            self.result_finished_reason = str(raw_finished or "").strip()
             resp = (
                 res.get("response")
                 if res.get("response") is not None
@@ -513,21 +519,7 @@ class AgyStreamCollector:
                     status="error",
                 )
 
-            err_text = str(res_err or "")
-            empty_startup_error_result = bool(
-                res_status == "ERROR"
-                and not self.result_conversation_id
-                and self.result_num_turns == 0
-                and _agy_usage_all_zero(self.result_usage)
-                and not self.response_text
-                and not self.draft_text.strip()
-                and not denied_summary
-                and not self.unknown_activity
-                and _AGY_STARTUP_HINT_RE.search(err_text)
-                and _AGY_TRANSIENT_NET_RE.search(err_text)
-                and not _AGY_AUTH_FAIL_RE.search(err_text)
-            )
-            if not empty_startup_error_result:
+            if not _agy_result_is_empty_error(self):
                 self.execution_started = True
 
             if not self.response_text and denied_summary:
@@ -873,6 +865,9 @@ class AgyAdapter(HarnessAdapter):
             or (stdout_s.strip() and not collector.saw_stream_event)
         )
         kind, retryable_startup = _classify_agy_failure(stderr_s, stdout_s, collector)
+        if collector.saw_result_event and not retryable_startup:
+            # Non-retryable result events remain fail-closed even if structurally empty.
+            execution_started = True
         retry_blocked = not retryable_startup
         auth_blocked = kind == "auth"
         combined_raw = f"{stderr_s}\n{stdout_s}"

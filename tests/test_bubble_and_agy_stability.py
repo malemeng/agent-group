@@ -248,15 +248,55 @@ def test_agy_empty_startup_error_result_event_is_retryable(tmp_path, monkeypatch
     assert "启动检查" in (res.error_summary or "")
 
 
+@pytest.mark.parametrize("label,error_text,stderr_text,expected_kind", [
+    ("loadCodeAssist", "Eligibility check failed: Post \\\"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\\\": EOF",
+     'error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF', "startup_transient"),
+    ("userinfo", "Eligibility check failed: Get \\\"https://www.googleapis.com/oauth2/v2/userinfo\\\": EOF",
+     "error: Eligibility check failed: Get oauth2/v2/userinfo: EOF", "startup_transient"),
+    ("fetchUserInfo", "Eligibility check failed: Post \\\"https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo\\\": EOF",
+     "FetchAvailableModels failed: EOF", "startup_transient"),
+    ("invalid_model_chain",
+     "invalid model selection (--model \\\"gemini-helium-high\\\" --effort \\\"\\\"): model gemini-helium-high is not recognized",
+     "FetchAvailableModels failed: Post \\\"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\\\": EOF", "startup_transient"),
+])
+def test_agy_all_historical_v1_empty_result_variants_are_retryable(
+    tmp_path, monkeypatch, label, error_text, stderr_text, expected_kind,
+):
+    payload = json.loads(EMPTY_STARTUP_RESULT)
+    # error_text is JSON-escaped in the parametrization above; decode if double-escaped.
+    payload["result"]["error"] = error_text.replace('\\"', '"')
+    line = json.dumps(payload, ensure_ascii=False)
+    c = AgyStreamCollector()
+    c.process_event(json.loads(line))
+    kind, retryable = agy_mod._classify_agy_failure(stderr_text, line, c)
+    assert kind == expected_kind and retryable is True, label
+    _patch_agy_process(monkeypatch, (1, line, stderr_text, False, False, 12))
+    res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
+    assert not res.ok, label
+    assert res.retryable_startup is True and res.retry_blocked is False, label
+    assert res.execution_started is False, label
+    assert "启动检查" in (res.error_summary or ""), label
+
+
 @pytest.mark.parametrize("label,mutate", [
     ("num_turns", lambda r: r.__setitem__("num_turns", 1)),
+    ("num_turns_fraction", lambda r: r.__setitem__("num_turns", 0.5)),
     ("conversation_id", lambda r: r.__setitem__("conversation_id", "conv-1")),
+    ("duration_nonzero", lambda r: r.__setitem__("duration_seconds", 1)),
+    ("duration_fraction", lambda r: r.__setitem__("duration_seconds", 0.5)),
+    ("duration_missing", lambda r: r.pop("duration_seconds", None)),
+    ("finished_reason_stop", lambda r: r.__setitem__("finished_reason", "stop")),
+    ("finished_reason_missing", lambda r: r.pop("finished_reason", None)),
     ("usage_input", lambda r: r.__setitem__("usage", {**r["usage"], "input_tokens": 1, "total_tokens": 1})),
     ("usage_output", lambda r: r.__setitem__("usage", {**r["usage"], "output_tokens": 2, "total_tokens": 2})),
     ("usage_thinking", lambda r: r.__setitem__("usage", {**r["usage"], "thinking_tokens": 1})),
+    ("usage_cache", lambda r: r.__setitem__("usage", {**r["usage"], "cache_read_tokens": 1})),
+    ("usage_fraction", lambda r: r.__setitem__("usage", {**r["usage"], "input_tokens": 0.5, "total_tokens": 0.5})),
+    ("usage_string", lambda r: r.__setitem__("usage", {**r["usage"], "input_tokens": "0"})),
     ("usage_missing", lambda r: r.pop("usage", None)),
     ("auth_401", lambda r: r.__setitem__("error", "401 Unauthorized: loadCodeAssist EOF")),
     ("auth_403", lambda r: r.__setitem__("error", "403 Forbidden: loadCodeAssist EOF")),
+    ("auth_invalid_grant", lambda r: r.__setitem__("error", "Eligibility check failed: oauth2/v2/userinfo: invalid_grant")),
     ("response_text", lambda r: r.__setitem__("response", "已经生成的正文")),
     ("status_success", lambda r: r.__setitem__("status", "SUCCESS")),
 ])
@@ -268,6 +308,41 @@ def test_agy_empty_startup_error_negative_variants_remain_blocked(tmp_path, monk
     res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
     assert not res.ok, label
     assert res.retryable_startup is False and res.retry_blocked is True, label
+
+
+def test_agy_pure_invalid_model_selection_without_network_is_model_missing(tmp_path, monkeypatch):
+    payload = json.loads(EMPTY_STARTUP_RESULT)
+    payload["result"]["error"] = (
+        'invalid model selection (--model "gemini-helium-high" --effort ""): '
+        'model gemini-helium-high is not recognized'
+    )
+    line = json.dumps(payload, ensure_ascii=False)
+    c = AgyStreamCollector()
+    c.process_event(json.loads(line))
+    kind, retryable = agy_mod._classify_agy_failure("", line, c)
+    assert kind == "model_missing" and retryable is False
+    _patch_agy_process(monkeypatch, (1, line, "--mode auto is not available on this system", False, False, 10))
+    res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
+    assert not res.ok
+    assert res.retryable_startup is False and res.retry_blocked is True
+    assert "模型不可用" in (res.error_summary or "")
+
+
+def test_agy_oauth_userinfo_401_is_auth_not_retryable(tmp_path, monkeypatch):
+    payload = json.loads(EMPTY_STARTUP_RESULT)
+    payload["result"]["error"] = (
+        'Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": 401 Unauthorized'
+    )
+    line = json.dumps(payload, ensure_ascii=False)
+    c = AgyStreamCollector()
+    c.process_event(json.loads(line))
+    kind, retryable = agy_mod._classify_agy_failure("", line, c)
+    assert kind == "auth" and retryable is False
+    _patch_agy_process(monkeypatch, (1, line, line, False, False, 10))
+    res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
+    assert not res.ok and res.auth_blocked is True
+    assert res.retryable_startup is False and res.retry_blocked is True
+    assert "请重新登录 agy" in (res.error_summary or "")
 
 
 def test_agy_empty_startup_error_with_draft_text_stays_blocked():
