@@ -238,6 +238,128 @@ def test_agy_auth_failure_is_human_and_never_retried(tmp_path, monkeypatch):
     assert "--mode auto" not in (res.stderr_text or "")
 
 
+def test_agy_fetch_models_401_403_are_auth_not_retryable(tmp_path, monkeypatch):
+    for label in ("401 Unauthorized", "403 Forbidden"):
+        _patch_agy_process(
+            monkeypatch,
+            (1, "", f"FetchAvailableModels failed: {label}", False, False, 7),
+        )
+        res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
+        assert not res.ok
+        assert res.retryable_startup is False and res.retry_blocked is True, label
+        assert "请重新登录 agy" in (res.error_summary or "")
+        sched = GroupScheduler(
+            AppSettings(data_dir=tmp_path / "d"),
+            store=SimpleNamespace(get_setting=lambda k: None),
+            bus=SimpleNamespace(), adapters={}, vault=None,
+        )
+        assert sched._is_recoverable_failure(res) is False
+
+
+def test_agy_fetch_models_503_is_startup_retryable(tmp_path, monkeypatch):
+    _patch_agy_process(
+        monkeypatch,
+        (1, "", "FetchAvailableModels failed: 503 Service Unavailable", False, False, 7),
+    )
+    res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
+    assert not res.ok and res.retryable_startup is True and res.retry_blocked is False
+
+
+def test_agy_noise_filter_preserves_structured_step_update_with_noise_text(tmp_path, monkeypatch):
+    # A valid step_update whose JSON payload itself contains "--mode auto is not available"
+    # must not be dropped as a diagnostic line.
+    tool_line = json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "step_type": "tool", "tool_name": "read_file", "state": "DONE", "step_index": 1,
+            "tool_info": {"name": "read_file", "note": "--mode auto is not available"},
+        },
+    })
+    result_line = json.dumps({"event": "result", "result": {"response": "结构化事件保留成功"}})
+    lines = [tool_line, "--mode auto is not available on this system", result_line]
+    phases: list[str] = []
+
+    async def on_stream(evt):
+        if evt.get("phase"):
+            phases.append(str(evt["phase"]))
+
+    monkeypatch.setattr(agy_mod, "discover_agy_exe", lambda: "C:/fake/agy.exe")
+
+    async def fake_streaming(*args, **kwargs):
+        cb = kwargs.get("on_stdout_line")
+        if cb:
+            for ln in lines:
+                await cb(ln)
+        return (0, "\n".join(lines), "--mode auto is not available", False, False, 11)
+
+    monkeypatch.setattr(agy_mod, "run_subprocess_streaming_async", fake_streaming)
+    req = _agy_req(tmp_path)
+    req.on_stream = on_stream
+    res = asyncio.run(AgyAdapter().run(req))
+    assert res.ok and "结构化事件保留成功" in res.text
+    assert any("工具" in p for p in phases), phases
+    assert "--mode auto" not in (res.stderr_text or "")
+    assert tool_line in (res.stdout_text or "")
+
+
+def test_agy_conpty_fallback_blocked_after_execution_started(tmp_path, monkeypatch):
+    step_line = json.dumps({"event": "step_update", "step_update": {
+        "step_type": "tool", "tool_name": "read_file", "state": "ACTIVE", "step_index": 1,
+    }})
+    called = {"conpty": 0}
+
+    monkeypatch.setattr(agy_mod, "discover_agy_exe", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_mod.os, "name", "nt")
+
+    async def fake_streaming(*args, **kwargs):
+        cb = kwargs.get("on_stdout_line")
+        if cb:
+            await cb(step_line)
+        # Simulate truncated/empty collected stdout after execution started.
+        return (0, "", "", False, False, 12)
+
+    def fake_conpty(*args, **kwargs):
+        called["conpty"] += 1
+        raise AssertionError("ConPTY fallback must be blocked after execution started")
+
+    monkeypatch.setattr(agy_mod, "run_subprocess_streaming_async", fake_streaming)
+    monkeypatch.setattr(agy_mod, "run_conpty", fake_conpty)
+    res = asyncio.run(AgyAdapter().run(_agy_req(tmp_path)))
+    assert called["conpty"] == 0
+    assert not res.ok
+    assert res.execution_started is True
+    assert res.retryable_startup is False and res.retry_blocked is True
+
+
+def test_session_invalid_fallback_blocked_after_tool_execution(tmp_path):
+    seen_sessions: list[str | None] = []
+
+    def handler(req, n):
+        seen_sessions.append(req.session_id)
+        return RunResult(
+            ok=False, session_invalid=True, execution_started=True, retry_blocked=True,
+            error_summary="session not found after tool execution",
+            stderr_text="conversation not found",
+        )
+
+    adapter = FakeAdapter(handler)
+    adapter.supports_session_resume = True
+    app = _app(tmp_path / "session_bypass", adapter)
+    with TestClient(app) as client:
+        gid = _make_group(client, "会话旁路")
+        client.post(f"/api/groups/{gid}/messages", json={"content": "seed"})
+        seed_msgs = app.state.store.list_messages(gid)
+        seed_id = seed_msgs[-1].id
+        app.state.store.advance_cursor(
+            gid, "agy", last_seen_msg_id=int(seed_id), native_session_id="old-session",
+            context_mode="resume", harness="agy",
+        )
+        client.post(f"/api/groups/{gid}/messages", json={"content": "@agy 工具后会话失效"})
+        assert _wait_until(lambda: any(r.status == "failed" for r in app.state.store.list_runs(gid)), timeout=3.0)
+        assert adapter.calls == 1, "session-invalid fallback must not replay after execution started"
+        assert seen_sessions == ["old-session"], f"resume path must be active for this regression: {seen_sessions}"
+
+
 def test_agy_real_model_missing_is_not_retried(tmp_path, monkeypatch):
     _patch_agy_process(
         monkeypatch,

@@ -51,6 +51,8 @@ _AGY_MODE_AUTO_NOISE_RE = re.compile(
 )
 _AGY_AUTH_FAIL_RE = re.compile(
     r"authentication failed|failed to authenticate|not authenticated|"
+    r"\bunauthorized\b|\bforbidden\b|\b(?:401|403)\b|"
+    r"permission\s+denied|access\s+denied|"
     r"auth(?:entication)?\s+(?:failed|expired|required|error|timed out)|"
     r"please\s+(?:login|log in|re-?login|authenticate)|re-?login|invalid_grant|"
     r"oauth\s*(?:token)?\s*(?:expired|invalid|failed)|登录.{0,12}(?:失效|过期)|重新登录",
@@ -80,7 +82,16 @@ def _is_agy_noise_line(line: str) -> bool:
 
 
 def _filter_agy_noise(text: str) -> str:
-    lines = [ln for ln in (text or "").splitlines() if not _is_agy_noise_line(ln)]
+    """Drop only standalone diagnostic lines; never strip structured JSON events."""
+    lines: list[str] = []
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if s.startswith("{") or s.startswith("["):
+            lines.append(ln)
+            continue
+        if _is_agy_noise_line(ln):
+            continue
+        lines.append(ln)
     return "\n".join(lines).strip()
 
 
@@ -105,13 +116,9 @@ def _classify_agy_failure(
     if execution_started:
         return "other", False
     startup_hint = bool(_AGY_STARTUP_HINT_RE.search(combined))
-    fetch_fail = bool(re.search(
-        r"fetchavailablemodels[^\n]{0,240}(?:failed|error|eof|timeout|not recognized|unavailable)"
-        r"|(?:failed|error|eof|timeout|unavailable)[^\n]{0,240}fetchavailablemodels",
-        combined,
-        re.IGNORECASE,
-    ))
-    if startup_hint and (fetch_fail or _AGY_TRANSIENT_NET_RE.search(combined)):
+    # Require explicit transient network evidence; bare "FetchAvailableModels failed"
+    # (including 401/403 already excluded above) is not enough to replay.
+    if startup_hint and _AGY_TRANSIENT_NET_RE.search(combined):
         return "startup_transient", True
     if _AGY_UNKNOWN_MODEL_RE.search(combined):
         return "model_missing", False
@@ -635,20 +642,37 @@ class AgyAdapter(HarnessAdapter):
             s = line.strip()
             if not s:
                 return
+            # Parse structured JSON first: a legitimate event payload may itself contain
+            # diagnostic-looking text such as "--mode auto is not available".
+            if s.startswith("{"):
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    if _is_agy_noise_line(s):
+                        return
+                    collector.unknown_activity = True
+                    return
+                if not isinstance(obj, dict):
+                    if _is_agy_noise_line(s):
+                        return
+                    collector.unknown_activity = True
+                    return
+                phase, delta = collector.process_event(obj)
+                if phase or delta:
+                    await emit_stream(
+                        req.on_stream,
+                        {
+                            "phase": phase or "思考与生成中…",
+                            "text_delta": delta,
+                            "draft_text": collector.draft_text,
+                            "trace": snapshot_trace(collector.trace),
+                        },
+                    )
+                return
             if _is_agy_noise_line(s):
                 return
-            if not s.startswith("{"):
-                collector.unknown_activity = True
-                return
-            try:
-                obj = json.loads(s)
-            except json.JSONDecodeError:
-                collector.unknown_activity = True
-                return
-            if not isinstance(obj, dict):
-                collector.unknown_activity = True
-                return
-            phase, delta = collector.process_event(obj)
+            collector.unknown_activity = True
+            return
             if phase or delta:
                 await emit_stream(
                     req.on_stream,
@@ -697,7 +721,14 @@ class AgyAdapter(HarnessAdapter):
             or any(k in err_low for k in ("no output produced", "permission", "auto-denied", "denied", "error:"))
         )
         used_conpty = False
-        if os.name == "nt" and not stdout_s.strip() and not has_explicit_err and (rc in (0, None)):
+        if (
+            os.name == "nt"
+            and not stdout_s.strip()
+            and not has_explicit_err
+            and (rc in (0, None))
+            and not collector.execution_started
+            and not collector.unknown_activity
+        ):
             used_conpty = True
             await emit_stream(req.on_stream, {"phase": "回退终端模式生成中…", "text_delta": "", "draft_text": "", "trace": live_trace})
             cancel_flag = threading.Event()
