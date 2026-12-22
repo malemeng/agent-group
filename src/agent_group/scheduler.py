@@ -456,11 +456,13 @@ class GroupScheduler:
         adapters: dict[str, HarnessAdapter] | None = None,
         *,
         vault: Any | None = None,
+        file_pipe: Any | None = None,
     ):
         self.settings = settings
         self.store = store
         self.bus = bus
         self.vault = vault
+        self.file_pipe = file_pipe
         self.adapters: dict[str, HarnessAdapter] = adapters or {
             "agy": AgyAdapter(),
             "dsh": DshAdapter(),
@@ -1840,6 +1842,7 @@ class GroupScheduler:
         stream_closed = False
         vault_token: str | None = None
         vault_secret_registered: str | None = None
+        image_out_dir: Any | None = None
         try:
             async with member_lock:
                 if handle.cancel_event.is_set():
@@ -1970,6 +1973,15 @@ class GroupScheduler:
                     report = {}
                     static_sys = ""
                     history_msgs: list[dict[str, str]] = []
+                    image_out_dir = None
+                    if (getattr(group, "access_mode", "readonly") or "readonly") != "readonly":
+                        from .run_images import create_run_image_dir
+                        try:
+                            image_out_dir = create_run_image_dir(self.settings.data_dir, run_id)
+                        except Exception:
+                            logger.exception("Failed to create run image output directory")
+                            image_out_dir = None
+                    image_output_dir = str(image_out_dir) if image_out_dir is not None else None
                     if member.harness == "openai_compat":
                         static_sys, history_msgs, user_turn = build_stateless_chat_payload(
                             group=group,
@@ -1982,6 +1994,7 @@ class GroupScheduler:
                             is_admin=is_admin,
                             admin_mode=admin_mode,
                             admin_review_hint=admin_review_hint,
+                            image_output_dir=image_output_dir,
                         )
                         prompt = user_turn
                         prompt_log = f"[SYSTEM]\n{static_sys}\n\n[HISTORY: {len(history_msgs)} blocks]\n\n[USER]\n{user_turn}"
@@ -2001,6 +2014,7 @@ class GroupScheduler:
                             admin_mode=admin_mode,
                             admin_review_hint=admin_review_hint,
                             context_gap_note=context_gap_note,
+                            image_output_dir=image_output_dir,
                         )
                         prompt_log = prompt
 
@@ -2212,6 +2226,7 @@ class GroupScheduler:
                             admin_mode=admin_mode,
                             admin_review_hint=admin_review_hint,
                             context_gap_note=fallback_gap_note,
+                            image_output_dir=(str(image_out_dir) if image_out_dir is not None else None),
                         )
                         req.session_id = None
                         req.prompt = fallback_prompt
@@ -2427,6 +2442,46 @@ class GroupScheduler:
                             duration_ms=res.duration_ms, trace=res.trace,
                         )
                         return
+                    new_image_attachments: list[Any] = []
+                    if image_out_dir is not None and reply_content:
+                        from .run_images import process_run_images
+                        if self.file_pipe is None:
+                            from .files import FilePipeline
+                            self.file_pipe = FilePipeline(self.settings)
+                        try:
+                            reply_content, new_image_attachments, _img_warnings = await asyncio.to_thread(
+                                process_run_images,
+                                store=self.store,
+                                file_pipe=self.file_pipe,
+                                group_id=group.id,
+                                run_dir=image_out_dir,
+                                reply_text=reply_content,
+                                cancel_check=handle.cancel_event.is_set,
+                            )
+                        except Exception:
+                            logger.exception("Run image processing failed")
+                            new_image_attachments = []
+                    if new_image_attachments or image_out_dir is not None:
+                        await asyncio.sleep(0)
+                    if handle.cancel_event.is_set():
+                        # Cancelled after image ingestion but before commit: drop orphan files.
+                        for att in new_image_attachments:
+                            try:
+                                self.file_pipe.remove_thumb_if_exists(att.thumb_path)
+                                p = Path(att.storage_path)
+                                root = self.settings.files_dir.resolve()
+                                if p.is_file() and root in p.resolve().parents:
+                                    p.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                        stream_closed = True
+                        await emit_forced("已取消", draft_text="", done=True, trace=res.trace or None)
+                        await self._finish_cancelled(
+                            run, stdout_text=res.stdout_text, stderr_text=res.stderr_text,
+                            duration_ms=res.duration_ms, trace=res.trace,
+                        )
+                        return
+                    mentions = parse_mentions(reply_content)
                     reply_msg = self.store.append_message(
                         group_id=group.id,
                         sender_id=member.id,
@@ -2437,6 +2492,7 @@ class GroupScheduler:
                         reply_to_id=trigger_msg.id,
                         chain_id=run.chain_id,
                         hop=run.hop,
+                        new_attachments=new_image_attachments,
                         metadata=reply_meta,
                     )
                     stream_closed = True
@@ -2704,6 +2760,12 @@ class GroupScheduler:
             logger.exception("Unhandled error in run %s", run_id)
             await self._record_error(run, f"调度异常: {type(exc).__name__}: {exc}")
         finally:
+            if image_out_dir is not None:
+                try:
+                    from .run_images import cleanup_run_image_dir
+                    cleanup_run_image_dir(image_out_dir, self.settings.data_dir)
+                except Exception:
+                    pass
             if self.vault is not None:
                 if vault_token:
                     self.vault.revoke_run(run_id)

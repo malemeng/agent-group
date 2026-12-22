@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import Attachment, Group, MemberView, Message, WorkerSession
+from .run_images import build_image_protocol
 from .workspace_index import (
     _MAX_MATCH_FILES,
     _MAX_TREE_DEPTH,
@@ -501,6 +502,7 @@ def build_member_prompt(
     context_gap_note: str | None = None,
     max_prompt_chars: int | None = DEFAULT_PROMPT_MAX_CHARS,
     budget_report: dict[str, Any] | None = None,
+    image_output_dir: str | None = None,
 ) -> str:
     """Build either cache-friendly incremental delta prompt (resume) or rolling window prompt.
 
@@ -616,6 +618,10 @@ def build_member_prompt(
     if admin_review_hint and admin_review_hint.strip():
         segments.append(_prompt_seg(f"【群管理员主持】\n{admin_review_hint.strip()}", "hint", pinned=True))
 
+    # Dynamic per-run image output protocol (never folded into static cached system header).
+    if image_output_dir:
+        segments.append(_prompt_seg("\n" + build_image_protocol(Path(image_output_dir)), "image", pinned=True))
+
     segments.append(
         _prompt_seg(
             f"\n请针对 #{trigger_msg.id}（来自 {trigger_msg.sender_id}）作出你的群内回复：",
@@ -640,6 +646,7 @@ def build_stateless_chat_payload(
     admin_review_hint: str | None = None,
     block_size: int = 10,
     max_blocks: int = 6,
+    image_output_dir: str | None = None,
 ) -> tuple[str, list[dict[str, str]], str]:
     """Build (static_system, history_messages, user_turn) optimized for API prompt caching.
 
@@ -709,6 +716,8 @@ def build_stateless_chat_payload(
         user_parts.append(f"【圆桌互评】\n{roundtable_hint.strip()}")
     if admin_review_hint and admin_review_hint.strip():
         user_parts.append(f"【群管理员主持】\n{admin_review_hint.strip()}")
+    if image_output_dir:
+        user_parts.append(build_image_protocol(Path(image_output_dir)))
     user_parts.append(f"请针对 #{trigger_msg.id}（来自 {trigger_msg.sender_id}）作出你的群内回复：")
     user_turn = "\n\n".join(user_parts)
     return static_system, history_messages, user_turn

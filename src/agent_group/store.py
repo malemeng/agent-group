@@ -1692,6 +1692,7 @@ class GroupStore:
         mentions: list[str] | None = None,
         reply_to_id: int | None = None,
         attachment_ids: list[str] | None = None,
+        new_attachments: list[Attachment] | None = None,
         metadata: dict[str, Any] | None = None,
         created_at: str | None = None,
     ) -> Message:
@@ -1721,12 +1722,36 @@ class GroupStore:
                 ),
             )
             msg_id = int(cur.lastrowid)
+            # Same transaction: insert newly produced attachments already bound to this message.
+            for att in (new_attachments or []):
+                if att.group_id != group_id:
+                    raise ValueError("附件不属于当前群聊")
+                conn.execute(
+                    """
+                    INSERT INTO attachments
+                        (id, group_id, message_id, source_type, sha256, original_name,
+                         mime_type, size_bytes, storage_path, thumb_path, parse_status,
+                         parser_used, extracted_text, extracted_meta_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        att.id, group_id, msg_id, att.source_type, att.sha256,
+                        att.original_name, att.mime_type, att.size_bytes,
+                        att.storage_path, att.thumb_path, att.parse_status,
+                        att.parser_used, att.extracted_text,
+                        _json_dumps(att.extracted_meta), att.created_at,
+                    ),
+                )
             if attachment_ids:
                 for aid in attachment_ids:
-                    conn.execute(
-                        "UPDATE attachments SET message_id = ? WHERE id = ? AND group_id = ?",
+                    upd = conn.execute(
+                        "UPDATE attachments SET message_id = ? "
+                        "WHERE id = ? AND group_id = ? AND message_id IS NULL",
                         (msg_id, aid, group_id),
                     )
+                    if upd.rowcount != 1:
+                        # Cross-group, missing, or already-bound attachment: roll back message+new rows.
+                        raise ValueError("附件不存在、跨群或已绑定，消息未保存")
             conn.execute("UPDATE groups SET updated_at = ? WHERE id = ?", (now, group_id))
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
             return self._hydrate_messages(conn, [row])[0]

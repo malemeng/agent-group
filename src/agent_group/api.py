@@ -42,6 +42,7 @@ from .models import (
     OwnerProfileUpdate,
     SettingsUpdate,
 )
+from .remote_auth import COOKIE_NAME, RemoteAuthManager, is_local_request
 from .router import parse_mentions
 from .scheduler import GroupScheduler
 from .store import DuplicateMemberError, GroupStore
@@ -102,10 +103,11 @@ def create_app(
     store.ensure_default_group()
     bus = EventBus()
     file_pipe = FilePipeline(cfg)
+    remote_auth = RemoteAuthManager()
     vault_service = VaultService(store)
     store.set_redactor(vault_service.redactor.redact_obj)
     bus.set_redactor(vault_service.redactor.redact_obj)
-    scheduler = GroupScheduler(cfg, store, bus, adapters=adapters, vault=vault_service)
+    scheduler = GroupScheduler(cfg, store, bus, adapters=adapters, vault=vault_service, file_pipe=file_pipe)
     vault_admin_token = (cfg.vault_admin_token or "").strip()
     vault_admin_token_file = ""
     if not vault_admin_token:
@@ -181,7 +183,36 @@ def create_app(
     app.state.vault = vault_service
     app.state.vault_admin_token = vault_admin_token
     app.state.vault_admin_token_file = vault_admin_token_file
+    app.state.remote_auth = remote_auth
     app.include_router(local_files_router)
+
+    def _remote_session(request: Request):
+        token = request.cookies.get(COOKIE_NAME)
+        return request.app.state.remote_auth.resolve(token)
+
+    def _require_group_access(request: Request, group_id: str, *, write: bool = False):
+        """Local loopback keeps existing access; remote needs a paired group-scoped session."""
+        if is_local_request(request):
+            return None
+        sess = _remote_session(request)
+        if sess is None or group_id not in sess.group_ids:
+            raise HTTPException(404, "群聊不存在")
+        if write:
+            raise HTTPException(403, "远端配对会话仅允许只读查看")
+        return sess
+
+    def _require_attachment_access(request: Request, att_id: str, *, write: bool = False):
+        att = store.get_attachment(att_id)
+        if not att:
+            raise HTTPException(404, "附件不存在")
+        if is_local_request(request):
+            return att
+        sess = _remote_session(request)
+        if sess is None or att.group_id not in sess.group_ids or att.source_type == "local_ref":
+            raise HTTPException(404, "附件不存在")
+        if write:
+            raise HTTPException(403, "远端配对会话仅允许只读查看")
+        return att
 
     custom_avatars_dir = cfg.data_dir / "avatars"
     custom_avatars_dir.mkdir(parents=True, exist_ok=True)
@@ -283,9 +314,78 @@ def create_app(
 
     # ── Groups ───────────────────────────────────────────────────────────────
 
+    # ── Remote attachment-view pairing (loopback-issued, short-lived, group-scoped cookie) ──
+    @app.post("/api/remote-auth/pair")
+    async def create_remote_pairing(request: Request, body: dict[str, Any] = Body(default_factory=dict)):
+        if not is_local_request(request):
+            raise HTTPException(403, "仅本机可生成配对码")
+        raw_ids = body.get("group_ids")
+        if raw_ids is None:
+            group_ids = [g.id for g in store.list_groups()]
+        elif isinstance(raw_ids, list):
+            group_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+        else:
+            raise HTTPException(400, "group_ids 必须是列表")
+        group_ids = [gid for gid in group_ids if store.get_group(gid)]
+        if not group_ids:
+            raise HTTPException(400, "至少需要一个存在的群")
+        try:
+            pairing = request.app.state.remote_auth.create_pairing(group_ids)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {
+            "code": pairing.code,
+            "group_ids": sorted(pairing.group_ids),
+            "expires_in": int(request.app.state.remote_auth.pairing_ttl_sec),
+        }
+
+    @app.post("/api/remote-auth/exchange")
+    async def exchange_remote_pairing(request: Request, body: dict[str, Any] = Body(default_factory=dict)):
+        session = request.app.state.remote_auth.exchange(str(body.get("code") or ""))
+        if session is None:
+            raise HTTPException(403, "配对码无效或已过期")
+        response = JSONResponse({
+            "ok": True,
+            "group_ids": sorted(session.group_ids),
+            "expires_in": int(request.app.state.remote_auth.session_ttl_sec),
+        })
+        response.set_cookie(
+            COOKIE_NAME,
+            session.token,
+            max_age=int(request.app.state.remote_auth.session_ttl_sec),
+            httponly=True,
+            samesite="lax",
+            secure=(request.url.scheme == "https"),
+            path="/",
+        )
+        return response
+
+    @app.post("/api/remote-auth/logout")
+    async def logout_remote_session(request: Request):
+        token = request.cookies.get(COOKIE_NAME)
+        request.app.state.remote_auth.revoke(token)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(COOKIE_NAME, path="/")
+        return response
+
+    @app.get("/api/remote-auth/status")
+    async def remote_auth_status(request: Request):
+        local = is_local_request(request)
+        if local:
+            return {"local": True, "authenticated": True, "group_ids": None, "expires_at": None}
+        info = request.app.state.remote_auth.info(request.cookies.get(COOKIE_NAME))
+        if info is None:
+            return {"local": False, "authenticated": False, "group_ids": [], "expires_at": None}
+        return {"local": False, "authenticated": True, **info}
+
     @app.get("/api/groups")
-    async def list_groups():
+    async def list_groups(request: Request):
         groups = store.list_groups()
+        if not is_local_request(request):
+            sess = _remote_session(request)
+            if sess is None:
+                raise HTTPException(404, "群聊不存在")
+            groups = [g for g in groups if g.id in sess.group_ids]
         out = []
         for g in groups:
             msgs = store.list_messages(g.id, limit=1)
@@ -309,17 +409,19 @@ def create_app(
         return group.model_dump()
 
     @app.get("/api/groups/{group_id}")
-    async def get_group(group_id: str):
+    async def get_group(group_id: str, request: Request):
         g = store.get_group(group_id)
         if not g:
             raise HTTPException(404, "群聊不存在")
+        _require_group_access(request, group_id)
         return g.model_dump()
 
     @app.patch("/api/groups/{group_id}")
-    async def update_group(group_id: str, patch: GroupUpdate):
+    async def update_group(group_id: str, patch: GroupUpdate, request: Request):
         prev = store.get_group(group_id)
         if not prev:
             raise HTTPException(404, "群聊不存在")
+        _require_group_access(request, group_id, write=True)
         prev_paused = prev.paused
         prev_trigger_id = prev.paused_trigger_msg_id
         # Sample before the state write AND event publish: a batch timer that wins while
@@ -674,9 +776,10 @@ def create_app(
         return m.model_dump()
 
     @app.get("/api/groups/{group_id}/members")
-    async def list_group_members(group_id: str):
+    async def list_group_members(group_id: str, request: Request):
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
+        _require_group_access(request, group_id)
         views = scheduler.enrich_member_views(group_id, store.list_group_members(group_id))
         return [v.model_dump() for v in views]
 
@@ -889,9 +992,10 @@ def create_app(
     # ── Files & Attachments ──────────────────────────────────────────────────
 
     @app.post("/api/groups/{group_id}/files")
-    async def upload_file(group_id: str, file: UploadFile = File(...)):
+    async def upload_file(group_id: str, request: Request, file: UploadFile = File(...)):
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
+        _require_group_access(request, group_id, write=True)
         max_bytes = cfg.max_upload_bytes
         chunks: list[bytes] = []
         total = 0
@@ -920,9 +1024,10 @@ def create_app(
         return att.model_dump()
 
     @app.post("/api/groups/{group_id}/files/local-ref")
-    async def attach_local_path(group_id: str, body: dict[str, Any]):
+    async def attach_local_path(group_id: str, body: dict[str, Any], request: Request):
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
+        _require_group_access(request, group_id, write=True)
         raw_path = str(body.get("path", "")).strip()
         if not raw_path:
             raise HTTPException(400, "缺少 path")
@@ -932,14 +1037,19 @@ def create_app(
         return att.model_dump()
 
     @app.get("/api/groups/{group_id}/files")
-    async def list_group_files(group_id: str):
+    async def list_group_files(group_id: str, request: Request):
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
-        return [a.model_dump() for a in store.list_group_attachments(group_id)]
+        sess = _require_group_access(request, group_id)
+        local = is_local_request(request)
+        atts = store.list_group_attachments(group_id)
+        if not local:
+            atts = [a for a in atts if a.source_type != "local_ref"]
+        return [a.model_dump() for a in atts]
 
     @app.get("/api/files/{att_id}/download")
-    async def download_file(att_id: str):
-        att = store.get_attachment(att_id)
+    async def download_file(att_id: str, request: Request):
+        att = _require_attachment_access(request, att_id)
         if not att or not att.storage_path:
             raise HTTPException(404, "原文件已不存在")
         p = Path(att.storage_path)
@@ -948,8 +1058,8 @@ def create_app(
         return FileResponse(str(p), filename=att.original_name, media_type=att.mime_type)
 
     @app.get("/api/files/{att_id}/thumb")
-    async def file_thumb(att_id: str):
-        att = store.get_attachment(att_id)
+    async def file_thumb(att_id: str, request: Request):
+        att = _require_attachment_access(request, att_id)
         if not att or not att.thumb_path:
             raise HTTPException(404, "缩略图不存在")
         p = Path(att.thumb_path)
@@ -958,15 +1068,15 @@ def create_app(
         return FileResponse(str(p), media_type="image/jpeg")
 
     @app.get("/api/files/{att_id}/preview")
-    async def file_preview(att_id: str):
-        att = store.get_attachment(att_id)
+    async def file_preview(att_id: str, request: Request):
+        att = _require_attachment_access(request, att_id)
         if not att:
             raise HTTPException(404, "附件不存在")
         return att.model_dump()
 
     @app.post("/api/files/{att_id}/reparse")
-    async def reparse_file(att_id: str):
-        att = store.get_attachment(att_id)
+    async def reparse_file(att_id: str, request: Request):
+        att = _require_attachment_access(request, att_id, write=True)
         if not att:
             raise HTTPException(404, "附件不存在")
         status, parser_used, extracted, meta, thumb = await asyncio.to_thread(file_pipe.reparse, att)
@@ -981,8 +1091,8 @@ def create_app(
         return updated.model_dump() if updated else {"ok": False}
 
     @app.delete("/api/files/{att_id}")
-    async def delete_file(att_id: str):
-        att = store.get_attachment(att_id)
+    async def delete_file(att_id: str, request: Request):
+        att = _require_attachment_access(request, att_id, write=True)
         if not att:
             raise HTTPException(404, "附件不存在")
         file_pipe.remove_thumb_if_exists(att.thumb_path)
@@ -992,17 +1102,19 @@ def create_app(
     # ── Messages & Search ────────────────────────────────────────────────────
 
     @app.get("/api/groups/{group_id}/messages")
-    async def list_messages(group_id: str, limit: int = 200, before_id: int | None = None, after_id: int | None = None):
+    async def list_messages(group_id: str, request: Request, limit: int = 200, before_id: int | None = None, after_id: int | None = None):
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
+        _require_group_access(request, group_id)
         msgs = store.list_messages(group_id, limit=limit, before_id=before_id, after_id=after_id)
         return [m.model_dump() for m in msgs]
 
     @app.post("/api/groups/{group_id}/messages")
-    async def post_message(group_id: str, payload: MessageCreate):
+    async def post_message(group_id: str, payload: MessageCreate, request: Request):
         group = store.get_group(group_id)
         if not group:
             raise HTTPException(404, "群聊不存在")
+        _require_group_access(request, group_id, write=True)
 
         att_ids = list(payload.attachment_ids)
         # Ingest explicit local file paths + auto-detected existing paths in text
@@ -1141,7 +1253,8 @@ def create_app(
     # ── Runs & Summary ───────────────────────────────────────────────────────
 
     @app.get("/api/groups/{group_id}/runs")
-    async def list_runs(group_id: str, limit: int = 80):
+    async def list_runs(group_id: str, request: Request, limit: int = 80):
+        _require_group_access(request, group_id)
         return [_run_summary(r, stats=True) for r in store.list_runs(group_id, limit=limit)]
 
     @app.get("/api/runs/{run_id}")
@@ -1320,7 +1433,8 @@ def create_app(
     # ── Export / Import ──────────────────────────────────────────────────────
 
     @app.get("/api/groups/{group_id}/export")
-    async def export_group(group_id: str, format: str = Query(default="md", pattern="^(md|json|html)$")):
+    async def export_group(group_id: str, request: Request, format: str = Query(default="md", pattern="^(md|json|html)$")):
+        _require_group_access(request, group_id)
         bundle = store.export_group_bundle(group_id)
         if not bundle:
             raise HTTPException(404, "群聊不存在")
@@ -1354,11 +1468,25 @@ def create_app(
 
     @app.get("/api/events")
     async def sse_events(request: Request, group_id: str | None = None):
+        allowed_groups = None
+        if not is_local_request(request):
+            sess = _remote_session(request)
+            if sess is None:
+                raise HTTPException(404, "群聊不存在")
+            if group_id is not None and group_id not in sess.group_ids:
+                raise HTTPException(404, "群聊不存在")
+            if group_id is not None:
+                allowed_groups = {group_id}
+            else:
+                allowed_groups = set(sess.group_ids)
+
         async def gen():
             yield "event: connected\ndata: {}\n\n"
             async for evt in bus.subscribe(group_id=group_id):
                 if await request.is_disconnected():
                     break
+                if allowed_groups is not None and evt.group_id not in allowed_groups:
+                    continue
                 yield evt.to_sse()
 
         return StreamingResponse(
