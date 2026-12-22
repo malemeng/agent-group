@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .adapters.models_catalog import get_full_model_catalog
-from .bus import EventBus
+from .bus import BusEvent, EventBus
 from .config import AppSettings, load_default_members
 from .exporter import export_html, export_json, export_markdown
 from .files import FilePipeline, detect_local_paths_in_text
@@ -213,6 +213,53 @@ def create_app(
         if write:
             raise HTTPException(403, "远端配对会话仅允许只读查看")
         return att
+
+    def _remote_safe_attachment(att_dict: dict[str, Any]) -> dict[str, Any] | None:
+        """Strip local_ref entries and server filesystem paths for remote clients."""
+        if att_dict.get("source_type") == "local_ref":
+            return None
+        safe = dict(att_dict)
+        safe.pop("storage_path", None)
+        if safe.get("thumb_path"):
+            safe["thumb_path"] = f"/api/files/{safe.get('id')}/thumb"
+        return safe
+
+    def _serialize_message_for_client(msg, request: Request) -> dict[str, Any]:
+        data = msg.model_dump()
+        if not is_local_request(request):
+            clean_atts = []
+            for att in data.get("attachments", []):
+                safe = _remote_safe_attachment(att)
+                if safe is not None:
+                    clean_atts.append(safe)
+            data["attachments"] = clean_atts
+        return data
+
+    def _sanitize_remote_payload(value: Any) -> Any:
+        if isinstance(value, list):
+            out = []
+            for item in value:
+                safe = _sanitize_remote_payload(item)
+                if safe is not None:
+                    out.append(safe)
+            return out
+        if isinstance(value, dict):
+            if "source_type" in value and ("storage_path" in value or "original_name" in value):
+                att = _remote_safe_attachment(value)
+                if att is None:
+                    return None
+                # Also strip any embedded extraction content / local metadata paths.
+                att.pop("extracted_text", None)
+                att.pop("extracted_meta", None)
+                return att
+            out_dict: dict[str, Any] = {}
+            for k, v in value.items():
+                if k in ("storage_path", "thumb_path") and isinstance(v, str):
+                    out_dict[k] = ""
+                else:
+                    out_dict[k] = _sanitize_remote_payload(v)
+            return out_dict
+        return value
 
     custom_avatars_dir = cfg.data_dir / "avatars"
     custom_avatars_dir.mkdir(parents=True, exist_ok=True)
@@ -1110,7 +1157,7 @@ def create_app(
             raise HTTPException(404, "群聊不存在")
         _require_group_access(request, group_id)
         msgs = store.list_messages(group_id, limit=limit, before_id=before_id, after_id=after_id)
-        return [m.model_dump() for m in msgs]
+        return [_serialize_message_for_client(m, request) for m in msgs]
 
     @app.post("/api/groups/{group_id}/messages")
     async def post_message(group_id: str, payload: MessageCreate, request: Request):
@@ -1210,7 +1257,11 @@ def create_app(
         return result
 
     @app.patch("/api/messages/{message_id}")
-    async def edit_message(message_id: int, patch: MessageUpdate):
+    async def edit_message(message_id: int, patch: MessageUpdate, request: Request):
+        existing = store.get_message(message_id)
+        if not existing:
+            raise HTTPException(404, "消息不存在")
+        _require_group_access(request, existing.group_id, write=True)
         mentions = parse_mentions(patch.content)
         msg = store.update_message_content(message_id, patch.content, mentions=mentions)
         if not msg:
@@ -1219,7 +1270,11 @@ def create_app(
         return msg.model_dump()
 
     @app.delete("/api/messages/{message_id}")
-    async def recall_message(message_id: int):
+    async def recall_message(message_id: int, request: Request):
+        existing = store.get_message(message_id)
+        if not existing:
+            raise HTTPException(404, "消息不存在")
+        _require_group_access(request, existing.group_id, write=True)
         msg = store.soft_delete_message(message_id)
         if not msg:
             raise HTTPException(404, "消息不存在")
@@ -1227,7 +1282,11 @@ def create_app(
         return msg.model_dump()
 
     @app.post("/api/messages/{message_id}/pin")
-    async def pin_message(message_id: int, body: dict[str, Any]):
+    async def pin_message(message_id: int, body: dict[str, Any], request: Request):
+        existing = store.get_message(message_id)
+        if not existing:
+            raise HTTPException(404, "消息不存在")
+        _require_group_access(request, existing.group_id, write=True)
         pinned = bool(body.get("pinned", True))
         msg = store.set_message_pinned(message_id, pinned)
         if not msg:
@@ -1236,22 +1295,31 @@ def create_app(
         return msg.model_dump()
 
     @app.post("/api/messages/{message_id}/rerun")
-    async def rerun_message(message_id: int):
+    async def rerun_message(message_id: int, request: Request):
         msg = store.get_message(message_id)
         if not msg:
             raise HTTPException(404, "消息不存在")
+        _require_group_access(request, msg.group_id, write=True)
         runs = await scheduler.handle_new_message(msg, force_relay=True)
         return {"dispatched_runs": [_run_summary(r) for r in runs]}
 
     @app.get("/api/groups/{group_id}/search")
-    async def search_group(group_id: str, q: str = Query(default=""), limit: int = 50):
+    async def search_group(group_id: str, request: Request, q: str = Query(default=""), limit: int = 50):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        _require_group_access(request, group_id)
         msgs = store.search_messages(group_id, q, limit=limit)
-        return [m.model_dump() for m in msgs]
+        return [_serialize_message_for_client(m, request) for m in msgs]
 
     @app.get("/api/search")
-    async def search_all(q: str = Query(default=""), limit: int = 50):
+    async def search_all(request: Request, q: str = Query(default=""), limit: int = 50):
         msgs = store.search_messages(None, q, limit=limit)
-        return [m.model_dump() for m in msgs]
+        if not is_local_request(request):
+            sess = _remote_session(request)
+            if sess is None:
+                raise HTTPException(404, "群聊不存在")
+            msgs = [m for m in msgs if m.group_id in sess.group_ids]
+        return [_serialize_message_for_client(m, request) for m in msgs]
 
     # ── Runs & Summary ───────────────────────────────────────────────────────
 
@@ -1441,6 +1509,11 @@ def create_app(
         bundle = store.export_group_bundle(group_id)
         if not bundle:
             raise HTTPException(404, "群聊不存在")
+        if not is_local_request(request):
+            bundle = dict(bundle)
+            grp = dict(bundle.get("group") or {})
+            grp["workspace_path"] = ""
+            bundle["group"] = grp
         safe_name = bundle["group"]["id"]
         if format == "json":
             return PlainTextResponse(
@@ -1498,6 +1571,9 @@ def create_app(
                         live_groups = set(live.group_ids)
                     if evt.group_id not in live_groups:
                         continue
+                    safe_data = _sanitize_remote_payload(evt.data)
+                    yield BusEvent(evt.event, safe_data, evt.group_id).to_sse()
+                    continue
                 yield evt.to_sse()
 
         return StreamingResponse(

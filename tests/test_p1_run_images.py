@@ -186,6 +186,25 @@ def test_run_dir_trust_chain_and_cleanup_refuse_outside_root(tmp_path):
     assert (outside / "a.png").exists(), "cleanup must never delete outside trusted run-images root"
 
 
+def test_failed_decode_consumes_raw_budget_before_next_image(tmp_path, monkeypatch):
+    import agent_group.run_images as ri
+    settings = _settings(tmp_path)
+    pipe = FilePipeline(settings)
+    run_dir = create_run_image_dir(settings.data_dir, "run-budget")
+    (run_dir / "bad.png").write_bytes(b"NOT-AN-IMAGE" * 9)  # 108 bytes, read+decode fails
+    good = _png_bytes(size=(64, 64))
+    (run_dir / "good.png").write_bytes(good)
+    monkeypatch.setattr(ri, "MAX_TOTAL_BYTES", 150)
+    content, atts, warnings = process_run_images(
+        store=None, file_pipe=pipe, group_id="g1", run_dir=run_dir,
+        reply_text="[[IMAGE: bad.png]]\n[[IMAGE: good.png]]",
+    )
+    assert atts == [], "failed decode must still consume cumulative raw read budget"
+    assert any("bad.png" in w and "解码" in w for w in warnings)
+    assert any("累计" in w and "上限" in w for w in warnings)
+    cleanup_run_image_dir(run_dir, settings.data_dir)
+
+
 def test_image_limits_four_per_message(tmp_path):
     settings = _settings(tmp_path)
     pipe = FilePipeline(settings)
@@ -431,9 +450,17 @@ async def test_sse_revalidates_remote_session_on_every_event_and_exchange_rate_l
     assert "event: connected" in first
     pending = asyncio.create_task(it.__anext__())
     await asyncio.sleep(0.02)
-    await app.state.bus.publish("message", {"id": 1, "content": "allowed"}, group_id=gid)
+    await app.state.bus.publish("message", {
+        "id": 1, "content": "allowed",
+        "attachments": [
+            {"id": "ref1", "source_type": "local_ref", "original_name": "secret-local", "storage_path": "C:\\secret-local.png"},
+            {"id": "a1", "source_type": "upload", "original_name": "ok.png", "storage_path": "C:\\files\\ok.png", "thumb_path": "C:\\files\\ok_thumb.png"},
+        ],
+    }, group_id=gid)
     chunk = await asyncio.wait_for(pending, timeout=1.0)
     assert "allowed" in chunk
+    assert "secret-local" not in chunk and "C:\\\\secret-local" not in chunk
+    assert "/api/files/a1/thumb" in chunk and "C:\\\\files" not in chunk
 
     # Revoke session: next event must terminate the old SSE stream (no further pushes).
     mgr.revoke(token)
@@ -461,10 +488,21 @@ def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path
     a2 = pipe.ingest_upload(g2, "other.png", _png_bytes((9, 9, 9)))
     store.create_attachment(a2)
     msg1 = store.append_message(
-        group_id=g1, sender_id="agy", sender_type="agent", content="g1", chain_id="c1", hop=0,
+        group_id=g1, sender_id="agy", sender_type="agent",
+        content="g1 跨群搜索令牌alpha", chain_id="c1", hop=0,
+        attachment_ids=[a1.id, ref.id],
     )
     msg2 = store.append_message(
-        group_id=g2, sender_id="agy", sender_type="agent", content="g2", chain_id="c2", hop=0,
+        group_id=g2, sender_id="agy", sender_type="agent",
+        content="g2 跨群搜索令牌alpha", chain_id="c2", hop=0,
+        attachment_ids=[a2.id],
+    )
+    txt_secret = pipe.ingest_upload(g1, "secret.txt", "SECRET-EXTRACTED-TEXT".encode("utf-8"), "text/plain")
+    store.create_attachment(txt_secret)
+    store.append_message(
+        group_id=g1, sender_id="agy", sender_type="agent",
+        content="secret export 跨群搜索令牌alpha", chain_id="c3", hop=0,
+        attachment_ids=[txt_secret.id],
     )
 
     with TestClient(app) as local:
@@ -494,8 +532,27 @@ def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path
         assert len(remote.get("/api/groups").json()) == 1
         assert remote.get(f"/api/groups/{g1}").status_code == 200
         assert remote.get(f"/api/groups/{g1}/members").status_code == 200
+        # Search endpoints enforce remote group scope (group search + global search).
+        hit_group = remote.get(f"/api/groups/{g1}/search", params={"q": "跨群搜索令牌alpha"})
+        assert hit_group.status_code == 200
+        assert hit_group.json() and all(m["group_id"] == g1 for m in hit_group.json())
+        assert remote.get(f"/api/groups/{g2}/search", params={"q": "跨群搜索令牌alpha"}).status_code == 404
+        hit_all = remote.get("/api/search", params={"q": "跨群搜索令牌alpha"})
+        assert hit_all.status_code == 200
+        assert hit_all.json() and all(m["group_id"] == g1 for m in hit_all.json())
+        local_all = local.get("/api/search", params={"q": "跨群搜索令牌alpha"}).json()
+        assert {m["group_id"] for m in local_all} == {g1, g2}
         assert remote.get(f"/api/groups/{g1}/messages").status_code == 200
+        history = remote.get(f"/api/groups/{g1}/messages").json()
+        hist_msg = next(m for m in history if m["id"] == msg1.id)
+        assert [a["id"] for a in hist_msg["attachments"]] == [a1.id], "remote history must hide local_ref attachments"
+        assert "storage_path" not in hist_msg["attachments"][0]
+        assert "storage_path" not in remote.get("/api/search", params={"q": "跨群搜索令牌alpha"}).text
         assert remote.get(f"/api/groups/{g1}/export?format=json").status_code == 200
+        export_body = remote.get(f"/api/groups/{g1}/export?format=json").text
+        assert "storage_path" not in export_body and "extracted_text" not in export_body
+        assert "SECRET-EXTRACTED-TEXT" not in export_body
+        assert str(local_file) not in export_body and ref.id not in export_body
         assert remote.get(f"/api/groups/{g1}/runs").status_code == 200
         assert remote.get(f"/api/files/{a1.id}/download").status_code == 200
         assert remote.get(f"/api/files/{a1.id}/thumb").status_code == 200
@@ -505,13 +562,18 @@ def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path
         assert remote.get(f"/api/files/{ref.id}/preview").status_code == 404
         assert remote.get(f"/api/files/{a2.id}/download").status_code == 404
         files = remote.get(f"/api/groups/{g1}/files").json()
-        assert [f["id"] for f in files] == [a1.id] and all(f["source_type"] != "local_ref" for f in files)
+        assert {f["id"] for f in files} == {a1.id, txt_secret.id}
+        assert all(f["source_type"] != "local_ref" for f in files)
         assert remote.get(f"/api/groups/{g2}/messages").status_code == 404
         assert remote.get(f"/api/groups/{g2}/export").status_code == 404
         assert remote.get(f"/api/groups/{g2}/files").status_code == 404
         assert remote.get(f"/api/events?group_id={g2}").status_code == 404
-        # Write endpoints are read-only for remote pair sessions.
+        # Write endpoints are read-only for remote pair sessions (including edit/recall/pin/rerun).
         assert remote.post(f"/api/groups/{g1}/messages", json={"content": "hi"}).status_code == 403
+        assert remote.patch(f"/api/messages/{msg1.id}", json={"content": "hacked"}).status_code == 403
+        assert remote.delete(f"/api/messages/{msg1.id}").status_code == 403
+        assert remote.post(f"/api/messages/{msg1.id}/pin", json={"pinned": True}).status_code == 403
+        assert remote.post(f"/api/messages/{msg1.id}/rerun").status_code == 403
         assert remote.delete(f"/api/files/{a1.id}").status_code == 403
         # Local media/local_ref endpoints never accept remote requests.
         assert remote.get("/api/local/media", params={"att_id": a1.id}).status_code == 403

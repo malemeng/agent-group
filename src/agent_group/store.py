@@ -2575,17 +2575,47 @@ class GroupStore:
             })
         return out
 
+    @staticmethod
+    def _export_attachment_dict(att: Attachment) -> dict[str, Any]:
+        """Whitelist export metadata: never leak server paths or extracted content."""
+        return {
+            "id": att.id,
+            "group_id": att.group_id,
+            "message_id": att.message_id,
+            "source_type": att.source_type,
+            "sha256": att.sha256,
+            "original_name": att.original_name,
+            "mime_type": att.mime_type,
+            "size_bytes": att.size_bytes,
+            "parse_status": att.parse_status,
+            "parser_used": att.parser_used,
+            "created_at": att.created_at,
+        }
+
     def export_group_bundle(self, group_id: str) -> dict[str, Any] | None:
         group = self.get_group(group_id)
         if not group:
             return None
+        safe_atts = [
+            a for a in self.list_group_attachments(group_id)
+            if a.source_type != "local_ref"
+        ]
+        safe_messages: list[dict[str, Any]] = []
+        for m in self.list_messages(group_id, limit=10000):
+            md = m.model_dump()
+            md["attachments"] = [
+                self._export_attachment_dict(a)
+                for a in m.attachments
+                if a.source_type != "local_ref"
+            ]
+            safe_messages.append(md)
         return {
             "schema_version": 1,
             "exported_at": utc_now(),
             "group": group.model_dump(),
             "members": [m.model_dump() for m in self.list_group_members(group_id)],
-            "messages": [m.model_dump() for m in self.list_messages(group_id, limit=10000)],
-            "attachments": [a.model_dump() for a in self.list_group_attachments(group_id)],
+            "messages": safe_messages,
+            "attachments": [self._export_attachment_dict(a) for a in safe_atts],
             "runs": [r.model_dump() for r in self.list_runs(group_id, limit=500)],
         }
 

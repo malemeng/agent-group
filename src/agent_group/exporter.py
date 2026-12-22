@@ -41,7 +41,7 @@ def export_markdown(bundle: dict[str, Any]) -> str:
         if msg.get("attachments"):
             lines.append("**附件：**")
             for a in msg["attachments"]:
-                lines.append(f"- `{a['original_name']}` ({a['source_type']}, {a['size_bytes']} B) → `{a['storage_path']}`")
+                lines.append(f"- `{a['original_name']}` ({a['source_type']}, {a['size_bytes']} B)")
             lines.append("")
     return "\n".join(lines)
 
@@ -66,7 +66,7 @@ def export_html(bundle: dict[str, Any]) -> str:
         atts_html = ""
         if msg.get("attachments"):
             att_lines = "".join(
-                f"<li>📎 {html.escape(a['original_name'])} <small>({html.escape(a['storage_path'])})</small></li>"
+                f"<li>📎 {html.escape(a['original_name'])} <small>({html.escape(a['source_type'])}, {a['size_bytes']} B)</small></li>"
                 for a in msg["attachments"]
             )
             atts_html = f"<ul class='atts'>{att_lines}</ul>"

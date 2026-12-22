@@ -288,7 +288,14 @@ def _same_path(a: Path, b: Path) -> bool:
     return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
 
 
-def _read_validated_file(run_dir: Path, name: str, data_dir: Path | None = None) -> bytes:
+def _read_validated_file(
+    run_dir: Path,
+    name: str,
+    data_dir: Path | None = None,
+    *,
+    raw_budget: list[int] | None = None,
+    max_total_bytes: int | None = None,
+) -> bytes:
     run_dir_resolved = _trusted_run_dir(data_dir, run_dir) if data_dir is not None else _assert_trusted_chain(run_dir)
     candidate = run_dir_resolved / name
     try:
@@ -306,6 +313,12 @@ def _read_validated_file(run_dir: Path, name: str, data_dir: Path | None = None)
         raise RunImageError("禁止多硬链接文件")
     if st0.st_size > MAX_IMAGE_BYTES:
         raise RunImageError("单张图片超过 10MiB 上限")
+    if raw_budget is not None and max_total_bytes is not None:
+        remaining = max_total_bytes - raw_budget[0]
+        if remaining <= 0:
+            raise RunImageError("原始输入累计超过 20MiB 上限")
+        if st0.st_size > remaining:
+            raise RunImageError("原始输入累计超过 20MiB 上限")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -340,13 +353,29 @@ def _read_validated_file(run_dir: Path, name: str, data_dir: Path | None = None)
                     raise RunImageError("图片最终路径越界")
         chunks: list[bytes] = []
         total = 0
+        if raw_budget is not None and max_total_bytes is not None:
+            remaining = max_total_bytes - raw_budget[0]
+            if remaining <= 0:
+                raise RunImageError("原始输入累计超过 20MiB 上限")
+            if st.st_size > remaining:
+                raise RunImageError("原始输入累计超过 20MiB 上限")
         while True:
-            chunk = os.read(fd, 65536)
+            want = 65536
+            if raw_budget is not None and max_total_bytes is not None:
+                remaining = max_total_bytes - raw_budget[0]
+                if remaining <= 0:
+                    raise RunImageError("原始输入累计超过 20MiB 上限")
+                want = min(want, remaining)
+            chunk = os.read(fd, want)
             if not chunk:
                 break
             total += len(chunk)
             if total > MAX_IMAGE_BYTES:
                 raise RunImageError("单张图片超过 10MiB 上限")
+            if raw_budget is not None:
+                raw_budget[0] += len(chunk)
+                if max_total_bytes is not None and raw_budget[0] > max_total_bytes:
+                    raise RunImageError("原始输入累计超过 20MiB 上限")
             chunks.append(chunk)
         return b"".join(chunks)
     except RunImageError:
@@ -360,9 +389,19 @@ def _read_validated_file(run_dir: Path, name: str, data_dir: Path | None = None)
             pass
 
 
-def validate_and_reencode_image(run_dir: Path, raw_name: str, data_dir: Path | None = None) -> ProcessedRunImage:
+def validate_and_reencode_image(
+    run_dir: Path,
+    raw_name: str,
+    data_dir: Path | None = None,
+    *,
+    raw_budget: list[int] | None = None,
+    max_total_bytes: int | None = None,
+) -> ProcessedRunImage:
     name = validate_image_filename(raw_name)
-    data = _read_validated_file(run_dir, name, data_dir)
+    data = _read_validated_file(
+        run_dir, name, data_dir,
+        raw_budget=raw_budget, max_total_bytes=max_total_bytes,
+    )
     source_bytes = len(data)
     if not data:
         raise RunImageError("图片为空")
@@ -437,21 +476,24 @@ def process_run_images(
         names = names[:MAX_IMAGES_PER_MESSAGE]
     attachments = []
     total_bytes = 0
-    total_input_bytes = 0
+    raw_budget = [0]
     data_dir = getattr(getattr(file_pipe, "settings", None), "data_dir", None)
     trusted_run_dir = _trusted_run_dir(data_dir, run_dir) if data_dir is not None else _assert_trusted_chain(run_dir)
     for name in names:
         if cancel_check is not None and cancel_check():
             return content, [], ["任务已取消，图片未入库"]
         try:
-            processed = validate_and_reencode_image(trusted_run_dir, name, data_dir)
+            processed = validate_and_reencode_image(
+                trusted_run_dir, name, data_dir,
+                raw_budget=raw_budget, max_total_bytes=MAX_TOTAL_BYTES,
+            )
         except RunImageError as exc:
             warnings.append(f"图片未发送：{name}（{exc}）")
+            # Even failed decodes already consumed raw read budget; stop once exhausted.
+            if raw_budget[0] >= MAX_TOTAL_BYTES or "累计超过" in str(exc):
+                warnings.append("后续图片未处理：已触及 20MiB 累计输入上限")
+                break
             continue
-        total_input_bytes += processed.source_bytes
-        if total_input_bytes > MAX_TOTAL_BYTES:
-            warnings.append(f"图片未发送：{name}（原始输入累计超过 20MiB 上限）")
-            break
         total_bytes += len(processed.data)
         if total_bytes > MAX_TOTAL_BYTES:
             warnings.append(f"图片未发送：{name}（重编码累计超过 20MiB 上限）")
