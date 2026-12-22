@@ -216,12 +216,16 @@ def create_app(
         return att
 
     def _remote_safe_attachment(att_dict: dict[str, Any]) -> dict[str, Any] | None:
-        """Strip local_ref entries and server filesystem paths for remote clients."""
+        """Whitelist attachment DTO for remote clients: no local_ref, paths or extracted content."""
         if att_dict.get("source_type") == "local_ref":
             return None
-        safe = dict(att_dict)
-        safe.pop("storage_path", None)
-        if safe.get("thumb_path"):
+        allowed = (
+            "id", "group_id", "message_id", "source_type", "sha256",
+            "original_name", "mime_type", "size_bytes", "parse_status",
+            "parser_used", "created_at",
+        )
+        safe = {k: att_dict[k] for k in allowed if k in att_dict}
+        if att_dict.get("thumb_path"):
             safe["thumb_path"] = f"/api/files/{safe.get('id')}/thumb"
         return safe
 
@@ -261,6 +265,51 @@ def create_app(
                     out_dict[k] = _sanitize_remote_payload(v)
             return out_dict
         return value
+
+    def _remote_read_path_allowed(path: str) -> bool:
+        if path in ("/api/groups", "/api/search", "/api/events"):
+            return True
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "groups":
+            return True
+        if (
+            len(parts) == 4
+            and parts[0] == "api"
+            and parts[1] == "groups"
+            and parts[3] in ("messages", "files", "members", "search", "export")
+        ):
+            return True
+        if (
+            len(parts) == 4
+            and parts[0] == "api"
+            and parts[1] == "files"
+            and parts[3] in ("download", "thumb", "preview")
+        ):
+            return True
+        return False
+
+    @app.middleware("http")
+    async def remote_default_deny(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/") and not is_local_request(request):
+            # /api/local/* keeps its own strict loopback dependency (returns 403 closed).
+            if path == "/api/local" or path.startswith("/api/local/"):
+                return await call_next(request)
+            method = request.method.upper()
+            allowed = False
+            if path == "/api/remote-auth/exchange" and method == "POST":
+                allowed = True
+            elif path == "/api/remote-auth/logout" and method == "POST":
+                allowed = True
+            elif path == "/api/remote-auth/status" and method == "GET":
+                allowed = True
+            elif method in ("GET", "HEAD"):
+                allowed = _remote_read_path_allowed(path)
+            if not allowed:
+                if method in ("GET", "HEAD"):
+                    return JSONResponse({"detail": "资源不存在"}, status_code=404)
+                return JSONResponse({"detail": "远端配对会话仅允许只读查看"}, status_code=403)
+        return await call_next(request)
 
     custom_avatars_dir = cfg.data_dir / "avatars"
     custom_avatars_dir.mkdir(parents=True, exist_ok=True)
@@ -493,7 +542,10 @@ def create_app(
         return g.model_dump()
 
     @app.delete("/api/groups/{group_id}")
-    async def delete_group(group_id: str):
+    async def delete_group(group_id: str, request: Request):
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        _require_group_access(request, group_id, write=True)
         ok = store.delete_group(group_id)
         if not ok:
             raise HTTPException(404, "群聊不存在")
@@ -949,10 +1001,13 @@ def create_app(
     async def member_inbox(
         group_id: str,
         member_id: str,
+        request: Request,
         mark_read: bool = True,
         limit: int = 30,
         advance_session: bool | None = None,
     ):
+        if not is_local_request(request):
+            raise HTTPException(404, "群聊不存在")
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
         member = store.get_member(member_id)
@@ -989,7 +1044,9 @@ def create_app(
         }
 
     @app.get("/api/groups/{group_id}/members/{member_id}/session")
-    async def get_member_session(group_id: str, member_id: str):
+    async def get_member_session(group_id: str, member_id: str, request: Request):
+        if not is_local_request(request):
+            raise HTTPException(404, "群聊不存在")
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
         if not store.get_member(member_id):
@@ -1095,7 +1152,12 @@ def create_app(
         local = is_local_request(request)
         atts = store.list_group_attachments(group_id)
         if not local:
-            atts = [a for a in atts if a.source_type != "local_ref"]
+            safe_atts = []
+            for a in atts:
+                safe = _remote_safe_attachment(a.model_dump())
+                if safe is not None:
+                    safe_atts.append(safe)
+            return safe_atts
         return [a.model_dump() for a in atts]
 
     @app.get("/api/files/{att_id}/download")
@@ -1330,15 +1392,18 @@ def create_app(
         return [_run_summary(r, stats=True) for r in store.list_runs(group_id, limit=limit)]
 
     @app.get("/api/runs/{run_id}")
-    async def get_run(run_id: str):
+    async def get_run(run_id: str, request: Request):
         r = store.get_run(run_id)
         if not r:
             raise HTTPException(404, "Run 不存在")
+        _require_group_access(request, r.group_id)
         return r.model_dump()
 
     @app.post("/api/runs/{run_id}/retry")
-    async def retry_run(run_id: str):
+    async def retry_run(run_id: str, request: Request):
         old = store.get_run(run_id)
+        if old is not None:
+            _require_group_access(request, old.group_id, write=True)
         active_before = (
             store.find_active_run(old.group_id, old.member_id, old.trigger_msg_id)
             if old is not None and old.trigger_msg_id is not None
@@ -1357,7 +1422,10 @@ def create_app(
         return data
 
     @app.post("/api/runs/{run_id}/cancel")
-    async def cancel_run(run_id: str):
+    async def cancel_run(run_id: str, request: Request):
+        r = store.get_run(run_id)
+        if r is not None:
+            _require_group_access(request, r.group_id, write=True)
         ok = await scheduler.cancel_run(run_id)
         return {"ok": ok}
 

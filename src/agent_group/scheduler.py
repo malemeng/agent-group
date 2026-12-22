@@ -2482,6 +2482,14 @@ class GroupScheduler:
                         )
                         return
                     mentions = parse_mentions(reply_content)
+                    # Revoke the run capability token before the reply becomes visible so
+                    # "reply message present" implies the token can no longer authenticate.
+                    if self.vault is not None and vault_token:
+                        try:
+                            self.vault.revoke_run(run_id)
+                        except Exception:
+                            logger.exception("Failed to revoke run token before reply commit")
+                        vault_token = None
                     reply_msg = self.store.append_message(
                         group_id=group.id,
                         sender_id=member.id,

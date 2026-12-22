@@ -206,6 +206,20 @@ def test_run_dir_trust_chain_and_cleanup_refuse_outside_root(tmp_path):
     assert (outside / "a.png").exists(), "cleanup must never delete outside trusted run-images root"
 
 
+def test_exact_raw_budget_boundary_is_allowed_not_off_by_one(tmp_path):
+    settings = _settings(tmp_path)
+    run_dir = create_run_image_dir(settings.data_dir, "run-exact")
+    data = _png_bytes(size=(64, 64))
+    (run_dir / "exact.png").write_bytes(data)
+    budget = [0]
+    processed = validate_and_reencode_image(
+        run_dir, "exact.png", settings.data_dir,
+        raw_budget=budget, max_total_bytes=len(data),
+    )
+    assert processed.data and budget[0] == len(data)
+    cleanup_run_image_dir(run_dir, settings.data_dir)
+
+
 def test_failed_decode_consumes_raw_budget_before_next_image(tmp_path, monkeypatch):
     import agent_group.run_images as ri
     settings = _settings(tmp_path)
@@ -438,14 +452,17 @@ def test_is_local_request_rejects_localhost_name_and_cli_disables_proxy_headers(
     from agent_group import cli
     from agent_group.remote_auth import is_local_request
 
-    def req(host):
-        return SimpleNamespace(client=SimpleNamespace(host=host))
+    def req(host, headers=None):
+        return SimpleNamespace(client=SimpleNamespace(host=host), headers=headers or {})
 
     assert is_local_request(req("127.0.0.1")) is True
     assert is_local_request(req("::1")) is True
     assert is_local_request(req("testclient")) is True
     assert is_local_request(req("localhost")) is False, "hostname string must not be trusted as loopback"
     assert is_local_request(req("100.64.0.5")) is False
+    assert is_local_request(req("127.0.0.1", {"x-forwarded-for": "127.0.0.1"})) is False
+    assert is_local_request(req("127.0.0.1", {"forwarded": "for=127.0.0.1"})) is False
+    assert is_local_request(req("127.0.0.1", {"x-real-ip": "127.0.0.1"})) is False
 
     captured = {}
     monkeypatch.setattr(cli, "create_app", lambda cfg: object())
@@ -596,7 +613,8 @@ def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path
         assert "storage_path" not in export_body and "extracted_text" not in export_body
         assert "SECRET-EXTRACTED-TEXT" not in export_body
         assert str(local_file) not in export_body and ref.id not in export_body
-        assert remote.get(f"/api/groups/{g1}/runs").status_code == 200
+        assert remote.get(f"/api/groups/{g1}/runs").status_code == 404, "default-deny closes runs for remote"
+        assert remote.get(f"/api/runs/anything").status_code == 404
         assert remote.get(f"/api/files/{a1.id}/download").status_code == 200
         assert remote.get(f"/api/files/{a1.id}/thumb").status_code == 200
         assert remote.get(f"/api/files/{a1.id}/preview").status_code == 200
@@ -607,19 +625,53 @@ def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path
         files = remote.get(f"/api/groups/{g1}/files").json()
         assert {f["id"] for f in files} == {a1.id, txt_secret.id}
         assert all(f["source_type"] != "local_ref" for f in files)
+        for f in files:
+            assert "storage_path" not in f and "extracted_text" not in f and "extracted_meta" not in f
+            if f["id"] == a1.id:
+                assert f.get("thumb_path") == f"/api/files/{a1.id}/thumb"
+        local_files = local.get(f"/api/groups/{g1}/files").json()
+        assert any(f.get("storage_path") for f in local_files), "local loopback keeps full attachment DTO"
         assert remote.get(f"/api/groups/{g2}/messages").status_code == 404
         assert remote.get(f"/api/groups/{g2}/export").status_code == 404
         assert remote.get(f"/api/groups/{g2}/files").status_code == 404
         assert remote.get(f"/api/events?group_id={g2}").status_code == 404
-        # Write endpoints are read-only for remote pair sessions (including edit/recall/pin/rerun).
-        assert remote.post(f"/api/groups/{g1}/messages", json={"content": "hi"}).status_code == 403
-        assert remote.patch(f"/api/messages/{msg1.id}", json={"content": "hacked"}).status_code == 403
-        assert remote.delete(f"/api/messages/{msg1.id}").status_code == 403
-        assert remote.post(f"/api/messages/{msg1.id}/pin", json={"pinned": True}).status_code == 403
-        assert remote.post(f"/api/messages/{msg1.id}/rerun").status_code == 403
-        assert remote.delete(f"/api/files/{a1.id}").status_code == 403
-        # Local media/local_ref endpoints never accept remote requests.
+        # Default-deny middleware: non-whitelisted remote reads are 404, writes are 403.
+        for blocked_get in (
+            f"/api/groups/{g1}/members/agy/inbox",
+            f"/api/groups/{g1}/members/agy/session",
+            f"/api/groups/{g1}/runs",
+            "/api/runs/anything",
+            "/api/settings",
+            "/api/models/catalog",
+            "/api/vault/status",
+            "/api/vault/items",
+            "/api/groups/x/files/local-ref",
+        ):
+            assert remote.get(blocked_get).status_code == 404, blocked_get
+        for method, blocked_write in (
+            ("POST", f"/api/groups/{g1}/messages"),
+            ("PATCH", f"/api/groups/{g1}"),
+            ("DELETE", f"/api/groups/{g1}"),
+            ("POST", f"/api/groups/{g1}/admin/nudge"),
+            ("POST", f"/api/groups/{g1}/roundtable"),
+            ("POST", f"/api/groups/{g1}/summarize"),
+            ("POST", "/api/vault/items"),
+            ("PATCH", "/api/settings"),
+            ("DELETE", f"/api/files/{a1.id}"),
+            ("PATCH", f"/api/messages/{msg1.id}"),
+            ("DELETE", f"/api/messages/{msg1.id}"),
+            ("POST", f"/api/messages/{msg1.id}/pin"),
+            ("POST", f"/api/messages/{msg1.id}/rerun"),
+            ("POST", "/api/runs/anything/retry"),
+            ("POST", "/api/runs/anything/cancel"),
+        ):
+            r = remote.request(method, blocked_write, json={"content": "x"})
+            assert r.status_code == 403, (method, blocked_write, r.status_code)
+        assert store.get_group(g1) is not None, "remote delete-group attempt must not delete"
+        assert store.get_message(msg1.id).content.startswith("g1"), "remote edit/delete must not mutate"
+        # Local media/local_ref endpoints never accept remote requests (router loopback gate).
         assert remote.get("/api/local/media", params={"att_id": a1.id}).status_code == 403
+        assert remote.post("/api/local/open", json={"att_id": a1.id}).status_code == 403
         # Local loopback still works normally without pairing.
         assert local.get(f"/api/files/{ref.id}/download").status_code == 200
         assert local.get(f"/api/groups/{g2}/messages").status_code == 200

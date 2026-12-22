@@ -35,6 +35,9 @@ def _local(request: Request):
     for name in ("origin", "sec-fetch-site", "host"):
         if len(request.headers.getlist(name)) > 1:
             _deny()
+    for name in ("x-forwarded-for", "forwarded", "x-real-ip"):
+        if request.headers.get(name):
+            _deny()
     if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
         _deny()
     origin = request.headers.get("origin")

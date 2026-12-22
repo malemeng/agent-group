@@ -112,7 +112,18 @@ class RemoteAuthManager:
 
 
 def is_local_request(request: Request) -> bool:
-    """True only for real loopback IP clients (plus Starlette TestClient's virtual host)."""
+    """True only for direct loopback IP clients (plus Starlette TestClient's virtual host).
+
+    Deployment mode is direct loopback only. Requests carrying proxy forwarding headers are
+    never treated as local, even if the TCP peer happens to be 127.0.0.1 (e.g. a local
+    reverse proxy preserving client X-Forwarded-For); a future proxy mode needs an explicit
+    non-loopback configuration instead of reusing this trust path.
+    """
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        for name in ("x-forwarded-for", "forwarded", "x-real-ip"):
+            if headers.get(name):
+                return False
     host = request.client.host if request.client else ""
     if host == "testclient":
         # Starlette TestClient virtual peer; never produced by a real TCP listener.

@@ -366,9 +366,7 @@ def _read_validated_file(
         raise RunImageError("单张图片超过 10MiB 上限")
     if raw_budget is not None and max_total_bytes is not None:
         remaining = max_total_bytes - raw_budget[0]
-        if remaining <= 0:
-            raise RunImageError("原始输入累计超过 20MiB 上限")
-        if st0.st_size > remaining:
+        if remaining < 0 or st0.st_size > remaining:
             raise RunImageError("原始输入累计超过 20MiB 上限")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
@@ -406,15 +404,16 @@ def _read_validated_file(
         total = 0
         if raw_budget is not None and max_total_bytes is not None:
             remaining = max_total_bytes - raw_budget[0]
-            if remaining <= 0:
-                raise RunImageError("原始输入累计超过 20MiB 上限")
-            if st.st_size > remaining:
+            if remaining < 0 or st.st_size > remaining:
                 raise RunImageError("原始输入累计超过 20MiB 上限")
         while True:
             want = 65536
             if raw_budget is not None and max_total_bytes is not None:
                 remaining = max_total_bytes - raw_budget[0]
                 if remaining <= 0:
+                    # Exactly at the budget is allowed if the file is fully consumed (EOF).
+                    if raw_budget[0] == max_total_bytes and total >= st.st_size:
+                        break
                     raise RunImageError("原始输入累计超过 20MiB 上限")
                 want = min(want, remaining)
             chunk = os.read(fd, want)
