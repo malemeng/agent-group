@@ -37,6 +37,29 @@ class RemoteAuthManager:
         self.session_ttl_sec = float(session_ttl_sec)
         self._pairings: dict[str, PairingCode] = {}
         self._sessions: dict[str, RemoteSession] = {}
+        self._exchange_attempts: dict[str, list[float]] = {}
+        self.exchange_limit = 10
+        self.exchange_window_sec = 60.0
+
+    def allow_exchange(self, client_key: str) -> bool:
+        """Simple per-client sliding-window limit for pairing code exchange attempts."""
+        now = time.monotonic()
+        key = str(client_key or "unknown")
+        arr = [t for t in self._exchange_attempts.get(key, []) if now - t < self.exchange_window_sec]
+        if len(arr) >= self.exchange_limit:
+            self._exchange_attempts[key] = arr
+            return False
+        arr.append(now)
+        self._exchange_attempts[key] = arr
+        # Opportunistically prune other idle clients.
+        if len(self._exchange_attempts) > 256:
+            for k in list(self._exchange_attempts):
+                kept = [t for t in self._exchange_attempts[k] if now - t < self.exchange_window_sec]
+                if kept:
+                    self._exchange_attempts[k] = kept
+                else:
+                    self._exchange_attempts.pop(k, None)
+        return True
 
     def _prune(self) -> None:
         now = time.monotonic()

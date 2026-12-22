@@ -341,6 +341,9 @@ def create_app(
 
     @app.post("/api/remote-auth/exchange")
     async def exchange_remote_pairing(request: Request, body: dict[str, Any] = Body(default_factory=dict)):
+        client_key = request.client.host if request.client else "unknown"
+        if not request.app.state.remote_auth.allow_exchange(client_key):
+            raise HTTPException(429, "配对请求过于频繁，请稍后再试")
         session = request.app.state.remote_auth.exchange(str(body.get("code") or ""))
         if session is None:
             raise HTTPException(403, "配对码无效或已过期")
@@ -1468,25 +1471,33 @@ def create_app(
 
     @app.get("/api/events")
     async def sse_events(request: Request, group_id: str | None = None):
-        allowed_groups = None
-        if not is_local_request(request):
-            sess = _remote_session(request)
+        remote = not is_local_request(request)
+        cookie_token = request.cookies.get(COOKIE_NAME) if remote else None
+        if remote:
+            sess = request.app.state.remote_auth.resolve(cookie_token)
             if sess is None:
                 raise HTTPException(404, "群聊不存在")
             if group_id is not None and group_id not in sess.group_ids:
                 raise HTTPException(404, "群聊不存在")
-            if group_id is not None:
-                allowed_groups = {group_id}
-            else:
-                allowed_groups = set(sess.group_ids)
 
         async def gen():
             yield "event: connected\ndata: {}\n\n"
             async for evt in bus.subscribe(group_id=group_id):
                 if await request.is_disconnected():
                     break
-                if allowed_groups is not None and evt.group_id not in allowed_groups:
-                    continue
+                if remote:
+                    # Revalidate on every event: logout/expiry must terminate old SSE streams too.
+                    live = request.app.state.remote_auth.resolve(cookie_token)
+                    if live is None:
+                        break
+                    if group_id is not None:
+                        if group_id not in live.group_ids:
+                            break
+                        live_groups = {group_id}
+                    else:
+                        live_groups = set(live.group_ids)
+                    if evt.group_id not in live_groups:
+                        continue
                 yield evt.to_sse()
 
         return StreamingResponse(

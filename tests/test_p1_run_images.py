@@ -23,9 +23,11 @@ from agent_group.run_images import (
     create_run_image_dir,
     extract_image_markers,
     process_run_images,
+    validate_and_reencode_image,
     validate_image_filename,
     RunImageError,
 )
+from agent_group.remote_auth import COOKIE_NAME, RemoteAuthManager
 
 
 def _png_bytes(color=(20, 120, 200), size=(24, 16)) -> bytes:
@@ -86,10 +88,16 @@ def test_image_marker_parser_filenames_and_code_fence():
     assert "result.png" not in content
     assert errors and "../escape.png" in errors[0]
 
-    for bad in ("../a.png", "sub/a.png", "C:\\tmp\\a.png", "\\\\server\\share\\a.png", "a.png:ads", "CON.png", "aux", "trail.png."):
+    for bad in ("../a.png", "sub/a.png", "C:\\tmp\\a.png", "\\\\server\\share\\a.png", "a.png:ads", "CON.png", "aux", "trail.png.", "COM¹.png", "lpt².txt"):
         with pytest.raises(RunImageError):
             validate_image_filename(bad)
     assert validate_image_filename("ok-image_1.webp") == "ok-image_1.webp"
+
+    # 4-backtick fence containing a 3-backtick fence must stay fenced.
+    nested = "````\n```\n[[IMAGE: inside.png]]\n```\n````\n[[IMAGE: outside.png]]"
+    content2, names2, errors2 = extract_image_markers(nested)
+    assert names2 == ["outside.png"] and not errors2
+    assert "[[IMAGE: inside.png]]" in content2
 
 
 def test_validate_reencode_strips_exif_and_rejects_bad_files(tmp_path):
@@ -132,6 +140,50 @@ def test_validate_reencode_strips_exif_and_rejects_bad_files(tmp_path):
         assert "hard.png" in content
     cleanup_run_image_dir(run_dir, settings.data_dir)
     assert not run_dir.exists()
+
+
+def test_png_icc_profile_stripped_and_raw_total_limit(tmp_path, monkeypatch):
+    import agent_group.run_images as ri
+    settings = _settings(tmp_path)
+    pipe = FilePipeline(settings)
+    run_dir = create_run_image_dir(settings.data_dir, "run-icc")
+    img = Image.new("RGB", (20, 20), (30, 90, 150))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", icc_profile=b"FAKE-ICC-PROFILE-DATA")
+    png_icc = buf.getvalue()
+    (run_dir / "icc.png").write_bytes(png_icc)
+    processed = validate_and_reencode_image(run_dir, "icc.png", settings.data_dir)
+    with Image.open(io.BytesIO(processed.data)) as out_img:
+        assert "icc_profile" not in out_img.info
+        assert not out_img.getexif()
+
+    # Raw input cumulative limit must also be enforced (not only re-encoded bytes).
+    noise = bytes((i * 37 + 11) % 256 for i in range(64 * 64 * 3))
+    nimg = Image.frombytes("RGB", (64, 64), noise)
+    nbuf = io.BytesIO()
+    nimg.save(nbuf, format="PNG")
+    noisy = nbuf.getvalue()
+    (run_dir / "n1.png").write_bytes(noisy)
+    (run_dir / "n2.png").write_bytes(noisy)
+    monkeypatch.setattr(ri, "MAX_TOTAL_BYTES", int(len(noisy) * 1.5))
+    content, atts, warnings = process_run_images(
+        store=None, file_pipe=pipe, group_id="g1", run_dir=run_dir,
+        reply_text="[[IMAGE: n1.png]]\n[[IMAGE: n2.png]]",
+    )
+    assert len(atts) == 1
+    assert any("累计超过 20MiB" in w or "原始输入累计" in w for w in warnings)
+    cleanup_run_image_dir(run_dir, settings.data_dir)
+
+
+def test_run_dir_trust_chain_and_cleanup_refuse_outside_root(tmp_path):
+    settings = _settings(tmp_path)
+    outside = tmp_path / "outside-run"
+    outside.mkdir()
+    (outside / "a.png").write_bytes(_png_bytes())
+    with pytest.raises(RunImageError):
+        validate_and_reencode_image(outside, "a.png", data_dir=settings.data_dir)
+    cleanup_run_image_dir(outside, settings.data_dir)
+    assert (outside / "a.png").exists(), "cleanup must never delete outside trusted run-images root"
 
 
 def test_image_limits_four_per_message(tmp_path):
@@ -340,6 +392,57 @@ def test_prompt_injection_keeps_static_system_cache_stable(tmp_path):
     )
     assert "【发图协议】" not in prompt_plain
     assert "【发图协议】" in prompt_img and "run-1" in prompt_img and "run-images" in prompt_img
+
+
+@pytest.mark.asyncio
+async def test_sse_revalidates_remote_session_on_every_event_and_exchange_rate_limit(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    settings = _settings(tmp_path)
+    app = create_app(settings, adapters={})
+    store = app.state.store
+    gid = store.create_group(GroupCreate(name="SSE鉴权群")).id
+    mgr = app.state.remote_auth
+    # Per-client exchange rate limiter (10/min).
+    for _ in range(10):
+        assert mgr.allow_exchange("100.64.9.9") is True
+    assert mgr.allow_exchange("100.64.9.9") is False
+    assert mgr.allow_exchange("100.64.9.10") is True
+
+    pairing = mgr.create_pairing([gid])
+    session = mgr.exchange(pairing.code)
+    assert session is not None
+    token = session.token
+
+    class FakeRequest:
+        def __init__(self):
+            self.cookies = {COOKIE_NAME: token}
+            self.app = app
+            self.client = SimpleNamespace(host="100.64.0.5")
+
+        async def is_disconnected(self):
+            return False
+
+    route = next(r for r in app.routes if getattr(r, "path", None) == "/api/events")
+    resp = await route.endpoint(FakeRequest(), group_id=None)
+    it = resp.body_iterator
+    first = await it.__anext__()
+    assert "event: connected" in first
+    pending = asyncio.create_task(it.__anext__())
+    await asyncio.sleep(0.02)
+    await app.state.bus.publish("message", {"id": 1, "content": "allowed"}, group_id=gid)
+    chunk = await asyncio.wait_for(pending, timeout=1.0)
+    assert "allowed" in chunk
+
+    # Revoke session: next event must terminate the old SSE stream (no further pushes).
+    mgr.revoke(token)
+    pending2 = asyncio.create_task(it.__anext__())
+    await asyncio.sleep(0.02)
+    await app.state.bus.publish("message", {"id": 2, "content": "after-revoke"}, group_id=gid)
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(pending2, timeout=1.0)
+    await it.aclose()
 
 
 def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path):

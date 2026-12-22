@@ -45,6 +45,58 @@ class ProcessedRunImage:
     data: bytes
     filename: str
     mime_type: str
+    source_bytes: int = 0
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _assert_trusted_chain(path: Path, *, expect_dir: bool = True) -> Path:
+    """Verify every existing ancestor and the target itself has no reparse point/symlink.
+
+    Uses lexical abspath (no resolve() before validation), then returns the trusted path.
+    """
+    lexical = Path(os.path.abspath(str(path)))
+    parts: list[Path] = []
+    cur = lexical
+    while True:
+        parts.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for p in reversed(parts):
+        try:
+            st = os.lstat(p)
+        except OSError as exc:
+            if p == lexical:
+                raise RunImageError("目录不存在") from exc
+            continue
+        if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+            raise RunImageError("目录链包含重解析点/符号链接")
+        # Only enforce directory-ness for ancestors below the filesystem root.
+        if expect_dir and p != p.parent and not stat.S_ISDIR(st.st_mode):
+            raise RunImageError("目录链包含非目录项")
+    return lexical
+
+
+def _trusted_run_dir(data_dir: Path, run_dir: Path | None = None) -> Path:
+    root = _assert_trusted_chain(Path(data_dir) / "run-images")
+    if run_dir is None:
+        return root
+    lexical = Path(os.path.abspath(str(run_dir)))
+    if lexical == root or root not in lexical.parents:
+        raise RunImageError("图片目录越界")
+    _assert_trusted_chain(lexical)
+    return lexical
 
 
 def run_images_root(data_dir: Path) -> Path:
@@ -52,7 +104,10 @@ def run_images_root(data_dir: Path) -> Path:
 
 
 def prune_stale_run_images(data_dir: Path, *, now: float | None = None) -> int:
-    root = run_images_root(data_dir)
+    try:
+        root = _trusted_run_dir(data_dir)
+    except RunImageError:
+        return 0
     if not root.is_dir():
         return 0
     cutoff = (now if now is not None else time.time()) - STALE_RUN_IMAGE_AGE_SEC
@@ -60,10 +115,14 @@ def prune_stale_run_images(data_dir: Path, *, now: float | None = None) -> int:
     try:
         for child in root.iterdir():
             try:
+                if _is_reparse_or_symlink(child):
+                    continue
                 if child.is_dir() and child.stat().st_mtime < cutoff:
+                    # Validate stale child path chain before recursive delete.
+                    _trusted_run_dir(data_dir, child)
                     shutil.rmtree(child, ignore_errors=True)
                     removed += 1
-            except OSError:
+            except (OSError, RunImageError):
                 continue
     except OSError:
         return removed
@@ -72,28 +131,59 @@ def prune_stale_run_images(data_dir: Path, *, now: float | None = None) -> int:
 
 def create_run_image_dir(data_dir: Path, run_id: str) -> Path:
     """Create data/run-images/<run_id>/<random>/ and return it (server-owned)."""
-    prune_stale_run_images(data_dir)
+    data_root = Path(os.path.abspath(str(data_dir)))
+    if os.path.lexists(data_root):
+        data_root = _assert_trusted_chain(data_root)
+        if not data_root.is_dir():
+            raise RunImageError("数据目录不是目录")
+    else:
+        # Validate existing ancestors before creating missing data_dir.
+        for parent in reversed(data_root.parents):
+            if os.path.lexists(parent):
+                _assert_trusted_chain(parent, expect_dir=False)
+        data_root.mkdir(parents=True, exist_ok=True)
+        data_root = _assert_trusted_chain(data_root)
+    root_path = data_root / "run-images"
+    if os.path.lexists(root_path):
+        root = _assert_trusted_chain(root_path)
+        if not root.is_dir():
+            raise RunImageError("图片根目录无效")
+    else:
+        root_path.mkdir(parents=False, exist_ok=True)
+        root = _assert_trusted_chain(root_path)
+    prune_stale_run_images(data_root)
     safe_run = re.sub(r"[^A-Za-z0-9_.-]", "_", str(run_id or "run"))[:80] or "run"
-    out_dir = run_images_root(data_dir) / safe_run / secrets.token_hex(6)
-    out_dir.mkdir(parents=True, exist_ok=False)
-    return out_dir
+    parent_path = root / safe_run
+    if os.path.lexists(parent_path):
+        parent = _assert_trusted_chain(parent_path)
+        if not parent.is_dir():
+            raise RunImageError("运行图片目录无效")
+    else:
+        parent_path.mkdir(parents=False, exist_ok=True)
+        parent = _assert_trusted_chain(parent_path)
+    out_dir = parent / secrets.token_hex(6)
+    out_dir.mkdir(parents=False, exist_ok=False)
+    return _assert_trusted_chain(out_dir)
 
 
 def cleanup_run_image_dir(out_dir: Path | None, data_dir: Path) -> None:
     if out_dir is None:
         return
     try:
-        root = run_images_root(data_dir).resolve()
-        target = Path(out_dir).resolve()
+        root = _trusted_run_dir(data_dir)
+        target = _trusted_run_dir(data_dir, out_dir)
         if target != root and root in target.parents:
+            # Re-check immediately before recursive delete; refuse reparse targets.
+            if _is_reparse_or_symlink(target):
+                return
             shutil.rmtree(target, ignore_errors=True)
-            # Best effort: remove the now-empty run_id parent directory.
             try:
-                if target.parent != root and not any(target.parent.iterdir()):
-                    target.parent.rmdir()
+                parent = target.parent
+                if parent != root and parent.is_dir() and not _is_reparse_or_symlink(parent) and not any(parent.iterdir()):
+                    parent.rmdir()
             except OSError:
                 pass
-    except OSError:
+    except (OSError, RunImageError):
         pass
 
 
@@ -119,10 +209,18 @@ def validate_image_filename(raw: str) -> str:
         raise RunImageError("仅允许单层文件名，禁止路径分隔符/ADS/设备路径")
     if name.startswith("\\\\") or name.startswith("//"):
         raise RunImageError("禁止 UNC/设备路径")
-    stem = name.split(".", 1)[0].upper()
-    if stem in _RESERVED_NAMES:
+    # Windows treats superscript ¹²³ as digits in COM/LPT device names and ignores
+    # trailing spaces/dots before the extension.
+    stem = name.split(".", 1)[0].strip().rstrip(" .")
+    stem = stem.translate({ord("¹"): "1", ord("²"): "2", ord("³"): "3"}).upper()
+    if stem in _RESERVED_NAMES or stem in _RESERVED_NAMES_WITH_SUPERSCRIPTS:
         raise RunImageError("Windows 保留设备名")
     return name
+
+
+_RESERVED_NAMES_WITH_SUPERSCRIPTS = {
+    f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in ("1", "2", "3")
+}
 
 
 def extract_image_markers(text: str) -> tuple[str, list[str], list[str]]:
@@ -130,18 +228,23 @@ def extract_image_markers(text: str) -> tuple[str, list[str], list[str]]:
     out_lines: list[str] = []
     names: list[str] = []
     errors: list[str] = []
-    fence: str | None = None
+    fence_char: str | None = None
+    fence_len = 0
     for line in str(text or "").splitlines():
         fm = _FENCE_RE.match(line)
         if fm:
-            mark = fm.group(1)[0]
-            if fence is None:
-                fence = mark
-            elif fence == mark:
-                fence = None
+            marks = fm.group(1)
+            rest = line[fm.end():].strip()
+            if fence_char is None:
+                fence_char, fence_len = marks[0], len(marks)
+                out_lines.append(line)
+                continue
+            if marks[0] == fence_char and len(marks) >= fence_len and not rest:
+                fence_char = None
+                fence_len = 0
             out_lines.append(line)
             continue
-        if fence is not None:
+        if fence_char is not None:
             out_lines.append(line)
             continue
         m = _MARKER_RE.match(line)
@@ -185,8 +288,8 @@ def _same_path(a: Path, b: Path) -> bool:
     return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
 
 
-def _read_validated_file(run_dir: Path, name: str) -> bytes:
-    run_dir_resolved = Path(run_dir).resolve()
+def _read_validated_file(run_dir: Path, name: str, data_dir: Path | None = None) -> bytes:
+    run_dir_resolved = _trusted_run_dir(data_dir, run_dir) if data_dir is not None else _assert_trusted_chain(run_dir)
     candidate = run_dir_resolved / name
     try:
         st0 = os.lstat(candidate)
@@ -257,9 +360,10 @@ def _read_validated_file(run_dir: Path, name: str) -> bytes:
             pass
 
 
-def validate_and_reencode_image(run_dir: Path, raw_name: str) -> ProcessedRunImage:
+def validate_and_reencode_image(run_dir: Path, raw_name: str, data_dir: Path | None = None) -> ProcessedRunImage:
     name = validate_image_filename(raw_name)
-    data = _read_validated_file(run_dir, name)
+    data = _read_validated_file(run_dir, name, data_dir)
+    source_bytes = len(data)
     if not data:
         raise RunImageError("图片为空")
     try:
@@ -275,21 +379,26 @@ def validate_and_reencode_image(run_dir: Path, raw_name: str) -> ProcessedRunIma
                 raise RunImageError("像素总量超过 1600 万上限")
             img.load()
             img = ImageOps.exif_transpose(img)
-            out = io.BytesIO()
             if fmt == "JPEG":
                 if img.mode not in ("RGB", "L"):
                     img = img.convert("RGB")
-                img.save(out, format="JPEG", quality=90, optimize=True)
             elif fmt == "PNG":
                 if img.mode == "P":
                     img = img.convert("RGBA" if "transparency" in img.info else "RGB")
                 elif img.mode not in ("RGB", "RGBA", "L", "LA"):
                     img = img.convert("RGBA")
-                img.save(out, format="PNG", optimize=True)
             else:
                 if img.mode not in ("RGB", "RGBA"):
                     img = img.convert("RGBA")
-                img.save(out, format="WEBP", quality=90, method=4)
+            # Fresh pixel buffer drops all ancillary metadata (EXIF/XMP/ICC/PNG text chunks).
+            clean = Image.frombytes(img.mode, img.size, img.tobytes())
+            out = io.BytesIO()
+            if fmt == "JPEG":
+                clean.save(out, format="JPEG", quality=90, optimize=True)
+            elif fmt == "PNG":
+                clean.save(out, format="PNG", optimize=True)
+            else:
+                clean.save(out, format="WEBP", quality=90, method=4)
             encoded = out.getvalue()
     except RunImageError:
         raise
@@ -303,6 +412,7 @@ def validate_and_reencode_image(run_dir: Path, raw_name: str) -> ProcessedRunIma
         data=encoded,
         filename=safe_stem + _FORMAT_EXT[fmt],
         mime_type=_FORMAT_MIME[fmt],
+        source_bytes=source_bytes,
     )
 
 
@@ -327,17 +437,24 @@ def process_run_images(
         names = names[:MAX_IMAGES_PER_MESSAGE]
     attachments = []
     total_bytes = 0
+    total_input_bytes = 0
+    data_dir = getattr(getattr(file_pipe, "settings", None), "data_dir", None)
+    trusted_run_dir = _trusted_run_dir(data_dir, run_dir) if data_dir is not None else _assert_trusted_chain(run_dir)
     for name in names:
         if cancel_check is not None and cancel_check():
             return content, [], ["任务已取消，图片未入库"]
         try:
-            processed = validate_and_reencode_image(run_dir, name)
+            processed = validate_and_reencode_image(trusted_run_dir, name, data_dir)
         except RunImageError as exc:
             warnings.append(f"图片未发送：{name}（{exc}）")
             continue
+        total_input_bytes += processed.source_bytes
+        if total_input_bytes > MAX_TOTAL_BYTES:
+            warnings.append(f"图片未发送：{name}（原始输入累计超过 20MiB 上限）")
+            break
         total_bytes += len(processed.data)
         if total_bytes > MAX_TOTAL_BYTES:
-            warnings.append(f"图片未发送：{name}（累计超过 20MiB 上限）")
+            warnings.append(f"图片未发送：{name}（重编码累计超过 20MiB 上限）")
             break
         try:
             att = file_pipe.ingest_upload(group_id, processed.filename, processed.data, processed.mime_type)
