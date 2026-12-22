@@ -64,7 +64,7 @@ const noop=()=>{}, renderPendingFiles=noop,renderReplyBar=noop,refreshAutoHint=n
 let posts=0;
 const api = url => new Promise((resolve,reject)=>{if(url.endsWith("/messages")) posts++; waits[url]={resolve,reject}});
 function finish(id) {
-  for(const suffix of ["","/members","/messages?limit=200"]) waits["/api/groups/"+id+suffix].resolve(suffix ? [] : {id});
+  for(const suffix of ["","/members","/messages?limit=50"]) waits["/api/groups/"+id+suffix].resolve(suffix ? [] : {id});
 }
 """ + section("  let searchSeq", "  async function loadFiles") + section(
         "  function openGroupPicker", "  function closeGroupPicker"

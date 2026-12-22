@@ -542,6 +542,7 @@
     const hasErr = traceHasError(trace);
     const isOpen = state.openMsgTraces.has(Number(msgId));
     const summaryLabel = `思考与操作过程（${trace.length} 步）`;
+    // Lazy: collapsed historical trace keeps only the summary; steps HTML is built on first open.
     return `
       <details class="trace-box${hasErr ? " has-error" : ""}" data-trace-msg-id="${esc(msgId)}"${isOpen ? " open" : ""}>
         <summary class="trace-summary">
@@ -550,7 +551,7 @@
           <span class="trace-summary-title">${esc(summaryLabel)}</span>
           ${hasErr ? `<span class="trace-err-dot" title="包含错误步骤"></span>` : ""}
         </summary>
-        <div class="trace-list">${renderTraceStepsHtml(trace)}</div>
+        <div class="trace-list"${isOpen ? ' data-filled="1"' : ""}>${isOpen ? renderTraceStepsHtml(trace) : ""}</div>
       </details>`;
   }
 
@@ -680,10 +681,13 @@
   }
 
   const snapshots = new Map();
+  const INITIAL_HISTORY_LIMIT = 50;
+  const HISTORY_PAGE_LIMIT = 50;
   function snapshotFor(id) {
     const entry = snapshots.get(id) || {
       id, messages: id === loadedGroupId ? state.messages : [],
       requestSeq: 0, eventEpoch: 0, early: new Map(),
+      historyLoading: false, historyExhausted: false, historySeq: 0,
     };
     snapshots.delete(id);
     snapshots.set(id, entry);
@@ -700,7 +704,7 @@
   }
 
   // A mounted entry shares its message array with the view. Only patch that exact view.
-  function mergeMessages(entry, rows, mode, epoch = entry.eventEpoch) {
+  function mergeMessages(entry, rows, mode, epoch = entry.eventEpoch, opts = {}) {
     const list = entry.messages;
     const visible = entry.id === loadedGroupId && state.messages === list;
     let added = false, changed = false;
@@ -715,19 +719,19 @@
       if (i >= 0) {
         if (mode === "add" || epoch !== entry.eventEpoch || JSON.stringify(list[i]) === JSON.stringify(msg)) continue;
         list[i] = msg;
-        if (visible) replaceMessageRow(i);
+        if (visible && !opts.silent) replaceMessageRow(i);
       } else {
         msg = entry.early.get(msg.id) || msg;
         entry.early.delete(msg.id);
         i = list.length;
         while (i && list[i - 1].id > msg.id) i--;
         list.splice(i, 0, msg);
-        if (visible) appendMessageRow(i);
+        if (visible && !opts.silent) appendMessageRow(i);
         added = true;
       }
       changed = true;
     }
-    if (visible && changed) {
+    if (visible && changed && !opts.silent) {
       renderPinnedStrip();
       renderDecisionBanner();
     }
@@ -741,7 +745,7 @@
     const [group, members, messages] = await Promise.all([
       api(`/api/groups/${id}`),
       api(`/api/groups/${id}/members`),
-      api(`/api/groups/${id}/messages?limit=200`),
+      api(`/api/groups/${id}/messages?limit=${INITIAL_HISTORY_LIMIT}`),
     ]);
     if (snapshots.get(id) !== entry || entry.requestSeq !== requestSeq || group.id !== id) return false;
     if (!entry.group && pendingGroupId !== id) return false;
@@ -749,6 +753,11 @@
     entry.group = entry.latestGroup || group;
     delete entry.latestGroup;
     entry.members = members;
+    entry.historyLoading = false;
+    entry.historySeq = (entry.historySeq || 0) + 1;
+    if (!entry.historyExhausted) {
+      entry.historyExhausted = Array.isArray(messages) && messages.length < INITIAL_HISTORY_LIMIT;
+    }
     const visible = id === loadedGroupId && state.messages === entry.messages;
     const follow = visible && isChatNearBottom();
     mergeMessages(entry, messages, "refresh", eventEpoch);
@@ -761,6 +770,51 @@
       if (follow) scrollChatBottom();
     }
     return true;
+  }
+
+  async function loadOlderMessages(groupId = state.currentGroupId) {
+    const entry = snapshots.get(groupId);
+    if (!entry || entry.historyLoading || entry.historyExhausted) return false;
+    const oldest = entry.messages?.[0]?.id;
+    if (!oldest) return false;
+    entry.historyLoading = true;
+    const seq = ++entry.historySeq;
+    const body = $("chatBody");
+    let anchorId = null, anchorTop = 0;
+    if (groupId === loadedGroupId && state.messages === entry.messages && body) {
+      const bodyTop = body.getBoundingClientRect?.().top ?? 0;
+      for (const m of entry.messages) {
+        const el = document.getElementById?.("msg-" + m.id);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.bottom > bodyTop + 1) {
+          anchorId = m.id;
+          anchorTop = rect.top;
+          break;
+        }
+      }
+    }
+    try {
+      const rows = await api(`/api/groups/${groupId}/messages?before_id=${oldest}&limit=${HISTORY_PAGE_LIMIT}`);
+      if (snapshots.get(groupId) !== entry || entry.historySeq !== seq) return false;
+      entry.historyLoading = false;
+      if (!Array.isArray(rows)) return false;
+      if (rows.length < HISTORY_PAGE_LIMIT) entry.historyExhausted = true;
+      const added = mergeMessages(entry, rows, "add", entry.eventEpoch, { silent: true });
+      if (added && groupId === loadedGroupId && state.messages === entry.messages) {
+        renderMessages(false);
+        if (anchorId) {
+          const anchorEl = document.getElementById?.("msg-" + anchorId);
+          if (anchorEl && body) {
+            body.scrollTop += anchorEl.getBoundingClientRect().top - anchorTop;
+          }
+        }
+      }
+      return added;
+    } catch {
+      if (entry.historySeq === seq) entry.historyLoading = false;
+      return false;
+    }
   }
 
   async function recoverMessages() {
@@ -841,6 +895,7 @@
     $("newMessagesBtn").hidden = true;
     closeComposerMenus();
     if (composerEl) composerEl.readOnly = false;
+    if (typeof clearAllPendingDraftRenders === "function") clearAllPendingDraftRenders();
     state.currentGroup = group;
     loadedGroupId = groupId;
     setGroupTitle(group);
@@ -856,9 +911,17 @@
     loadRuns();
     refreshAutoHint(groupId);
     focusGroupComposer();
-    if (hot) refreshSnapshot(entry).catch(err => {
-      if (seq === groupSelectSeq) showToast("刷新失败：" + err.message, "error");
-    });
+    if (hot) {
+      // Cached group switch must not miss >50 new messages: recover via after_id from the
+      // cached tail before/alongside the latest-page refresh, then refresh group metadata.
+      if (entry.messages?.length) {
+        entry.gapCursor = entry.messages.at(-1).id;
+        recoverMessages().catch(err => showToast("消息补拉失败：" + err.message, "error"));
+      }
+      refreshSnapshot(entry).catch(err => {
+        if (seq === groupSelectSeq) showToast("刷新失败：" + err.message, "error");
+      });
+    }
   }
 
   async function loadFiles() {
@@ -1027,10 +1090,7 @@
       tasks.push(
         api(`/api/groups/${targetGroupId}/members`).then((members) => {
           if (state.currentGroupId !== targetGroupId) return;
-          state.members = members;
-          renderGroupHeader();
-          renderMembers();
-          renderMessages(false);
+          applyMembersUpdate(members);
         }).catch(() => {})
       );
     }
@@ -1179,7 +1239,7 @@
         if (m) {
           m.runtime_status = d.status;
           m.active_run_id = d.active_run_id;
-          renderMembers();
+          updateMemberRuntimeDom(d.member_id);
           updateTypingBar();
         }
       }
@@ -1197,10 +1257,7 @@
         try {
           const members = await api(`/api/groups/${targetGroupId}/members`);
           if (state.currentGroupId !== targetGroupId) return;
-          state.members = members;
-          renderGroupHeader();
-          renderMembers();
-          renderMessages(false);
+          applyMembersUpdate(members);
         } catch {}
       }, 150);
     });
@@ -1585,12 +1642,17 @@
     });
   }
 
+  function memberStatusSubText(member) {
+    const statusCls = member.runtime_status || "idle";
+    const modelTxt = member.adapter_type === "mcp_live" ? "MCP 活会话" : (member.effective_model || "默认模型");
+    return `${STATUS_LABELS[statusCls] || statusCls} · ${modelTxt}`;
+  }
+
   function renderMembers() {
     renderWork();
     const activeCount = state.members.filter((m) => m.effective_enabled).length;
     $("rightMemberTitle").textContent = `群成员 ${activeCount}/${state.members.length}`;
     $("memberList").innerHTML = state.members.map((m) => {
-      const modelTxt = m.adapter_type === "mcp_live" ? "MCP 活会话" : (m.effective_model || "默认模型");
       const statusCls = m.runtime_status || "idle";
       return `
         <div class="member-row" data-mid="${esc(m.id)}" style="opacity:${m.effective_enabled ? 1 : 0.48}">
@@ -1604,7 +1666,7 @@
               ${renderAdminBadge(m.id)}
               <span class="qq-title-badge" style="background:${esc(m.color)}">${esc(m.effective_group_title || "群友")}</span>
             </div>
-            <div class="member-row-sub">${esc(STATUS_LABELS[statusCls] || statusCls)} · ${esc(modelTxt)}</div>
+            <div class="member-row-sub">${esc(memberStatusSubText(m))}</div>
           </div>
         </div>`;
     }).join("");
@@ -1612,6 +1674,47 @@
       el.addEventListener("click", () => openMemberProfile(el.dataset.mid));
     });
     renderMentionChipBar();
+  }
+
+  function updateMemberRuntimeDom(memberId) {
+    const m = memberById(memberId);
+    if (!m) return;
+    const list = $("memberList");
+    const row = list?.querySelector?.(`.member-row[data-mid="${CSS.escape(memberId)}"]`);
+    if (!row) {
+      renderMembers();
+      return;
+    }
+    const statusCls = m.runtime_status || "idle";
+    const dot = row.querySelector(".status-dot");
+    if (dot) dot.className = `status-dot ${statusCls}`;
+    const sub = row.querySelector(".member-row-sub");
+    if (sub) sub.textContent = memberStatusSubText(m);
+    renderWork();
+  }
+
+  function refreshMemberProfileRows(changedIds) {
+    const ids = new Set((changedIds || []).filter(Boolean));
+    if (!ids.size) return;
+    const list = state.messages || [];
+    for (let i = 0; i < list.length; i++) {
+      if (!ids.has(list[i].sender_id)) continue;
+      if ($("msg-" + list[i].id)) replaceMessageRow(i);
+    }
+  }
+
+  function applyMembersUpdate(members) {
+    const old = new Map((state.members || []).map(m => [m.id, JSON.stringify(m)]));
+    const nextIds = new Set((members || []).map(m => m.id));
+    const changedIds = [];
+    for (const id of old.keys()) if (!nextIds.has(id)) changedIds.push(id);
+    for (const m of (members || [])) {
+      if (!old.has(m.id) || old.get(m.id) !== JSON.stringify(m)) changedIds.push(m.id);
+    }
+    state.members = members;
+    renderGroupHeader();
+    renderMembers();
+    refreshMemberProfileRows(changedIds);
   }
 
   function renderPinnedStrip() {
@@ -1961,8 +2064,22 @@
       const det = e.target.closest("details[data-trace-msg-id]");
       if (!det) return;
       const mid = Number(det.dataset.traceMsgId);
-      if (det.open) state.openMsgTraces.add(mid);
-      else state.openMsgTraces.delete(mid);
+      const listEl = det.querySelector(".trace-list");
+      if (det.open) {
+        state.openMsgTraces.add(mid);
+        if (listEl && listEl.dataset.filled !== "1") {
+          const msg = (state.messages || []).find(m => m.id === mid);
+          const trace = normalizeTrace(msg?.metadata?.trace);
+          listEl.innerHTML = trace.length ? renderTraceStepsHtml(trace) : "";
+          listEl.dataset.filled = "1";
+        }
+      } else {
+        state.openMsgTraces.delete(mid);
+        if (listEl) {
+          listEl.innerHTML = "";
+          delete listEl.dataset.filled;
+        }
+      }
     }, true);
     stream.addEventListener("error", (e) => {
       const img = e.target;
@@ -2116,6 +2233,130 @@
     bindCopyCodeButtons(el.querySelector(".draft-text-slot"));
   }
 
+  const pendingDraftRenders = new Map();
+  const draftRenderMeta = new Map();
+  let draftRenderRaf = null;
+  let draftRenderRafIsTimeout = false;
+
+  function cancelPendingDraftRender(runId) {
+    pendingDraftRenders.delete(runId);
+    const meta = draftRenderMeta.get(runId);
+    if (meta?.timer) clearTimeout(meta.timer);
+    draftRenderMeta.delete(runId);
+  }
+
+  function clearAllPendingDraftRenders() {
+    pendingDraftRenders.clear();
+    for (const meta of draftRenderMeta.values()) {
+      if (meta?.timer) clearTimeout(meta.timer);
+    }
+    draftRenderMeta.clear();
+    if (draftRenderRaf !== null) {
+      if (draftRenderRafIsTimeout) clearTimeout(draftRenderRaf);
+      else if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(draftRenderRaf);
+      draftRenderRaf = null;
+      draftRenderRafIsTimeout = false;
+    }
+  }
+
+  function renderDraftDom(draft) {
+    if (!draft || draft.group_id !== state.currentGroupId) return;
+    const container = $("draftStream");
+    if (!container) return;
+    const nearBottom = isChatNearBottom();
+    const traceSig = JSON.stringify(draft.trace);
+    const bodySig = draft.draft_text ? `text:${draft.draft_text}` : `ph:${draft.phase || "思考中…"}`;
+    let el = container.querySelector(`[data-draft-run-id="${CSS.escape(draft.run_id)}"]`);
+    const now = Date.now();
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "msg-row draft";
+      el.dataset.draftRunId = draft.run_id;
+      el.dataset.traceSig = traceSig;
+      el.dataset.bodySig = bodySig;
+      el.innerHTML = buildDraftInnerHtml(draft);
+      bindDraftElementEvents(el, draft);
+      container.appendChild(el);
+      draftRenderMeta.set(draft.run_id, { lastMarkdownAt: now, timer: null });
+    } else {
+      const phaseEl = el.querySelector(".draft-phase-text");
+      if (phaseEl) phaseEl.textContent = draft.phase || "思考中…";
+      const timerEl = el.querySelector(".draft-timer");
+      if (timerEl) timerEl.textContent = fmtElapsed(now - draft.startedAt);
+      if (el.dataset.traceSig !== traceSig) {
+        const traceSlot = el.querySelector(".draft-trace-slot");
+        if (traceSlot) {
+          if (!draft.trace.length) {
+            traceSlot.innerHTML = "";
+          } else {
+            const det = traceSlot.querySelector("details.trace-live");
+            if (det) {
+              det.classList.toggle("has-error", traceHasError(draft.trace));
+              const summaryEl = det.querySelector(".trace-summary");
+              if (summaryEl) summaryEl.innerHTML = renderLiveTraceSummaryHtml(draft.trace);
+              const listEl = det.querySelector(".trace-list");
+              if (listEl) {
+                const stickBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 28;
+                const prevTop = listEl.scrollTop;
+                listEl.innerHTML = renderTraceStepsHtml(draft.trace);
+                listEl.scrollTop = stickBottom ? listEl.scrollHeight : prevTop;
+              }
+            } else {
+              traceSlot.innerHTML = renderLiveTraceBoxHtml(draft.trace, draft.run_id);
+              bindDraftTraceToggle(traceSlot.querySelector("details.trace-live"), draft.run_id);
+            }
+          }
+        }
+        el.dataset.traceSig = traceSig;
+      }
+      if (el.dataset.bodySig !== bodySig) {
+        const meta = draftRenderMeta.get(draft.run_id) || { lastMarkdownAt: 0, timer: null };
+        const tooSoon = (draft.draft_text || "").length > 400 && now - meta.lastMarkdownAt < 100;
+        if (tooSoon) {
+          if (meta.timer) clearTimeout(meta.timer);
+          meta.timer = setTimeout(() => {
+            meta.timer = null;
+            scheduleDraftRender(draft.run_id);
+          }, Math.max(8, 100 - (now - meta.lastMarkdownAt)));
+          draftRenderMeta.set(draft.run_id, meta);
+          return;
+        }
+        const textSlot = el.querySelector(".draft-text-slot");
+        if (textSlot) {
+          textSlot.innerHTML = buildDraftTextHtml(draft);
+          bindCopyCodeButtons(textSlot);
+        }
+        meta.lastMarkdownAt = now;
+        draftRenderMeta.set(draft.run_id, meta);
+        el.dataset.bodySig = bodySig;
+      }
+    }
+    updateTypingBar();
+    if (nearBottom) scrollChatBottom();
+  }
+
+  function scheduleDraftRender(runId) {
+    pendingDraftRenders.set(runId, true);
+    if (draftRenderRaf !== null) return;
+    const cb = () => {
+      draftRenderRaf = null;
+      draftRenderRafIsTimeout = false;
+      const ids = [...pendingDraftRenders.keys()];
+      pendingDraftRenders.clear();
+      for (const rid of ids) {
+        const d = state.drafts.get(rid);
+        if (d && d.group_id === state.currentGroupId) renderDraftDom(d);
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      draftRenderRaf = requestAnimationFrame(cb);
+      draftRenderRafIsTimeout = false;
+    } else {
+      draftRenderRaf = setTimeout(cb, 16);
+      draftRenderRafIsTimeout = true;
+    }
+  }
+
   function upsertDraft(data) {
     if (!data?.run_id) return;
     const phaseRaw = String(data.phase || "").trim();
@@ -2152,67 +2393,12 @@
     ensureDraftTimer();
 
     if (draft.group_id !== state.currentGroupId) return;
-    const container = $("draftStream");
-    if (!container) return;
-    const nearBottom = isChatNearBottom();
-    const traceSig = JSON.stringify(draft.trace);
-    const bodySig = draft.draft_text ? `text:${draft.draft_text}` : `ph:${draft.phase || "思考中…"}`;
-    let el = container.querySelector(`[data-draft-run-id="${CSS.escape(draft.run_id)}"]`);
-    if (!el) {
-      el = document.createElement("div");
-      el.className = "msg-row draft";
-      el.dataset.draftRunId = draft.run_id;
-      el.dataset.traceSig = traceSig;
-      el.dataset.bodySig = bodySig;
-      el.innerHTML = buildDraftInnerHtml(draft);
-      bindDraftElementEvents(el, draft);
-      container.appendChild(el);
-    } else {
-      const phaseEl = el.querySelector(".draft-phase-text");
-      if (phaseEl) phaseEl.textContent = draft.phase || "思考中…";
-      const timerEl = el.querySelector(".draft-timer");
-      if (timerEl) timerEl.textContent = fmtElapsed(Date.now() - draft.startedAt);
-      if (el.dataset.traceSig !== traceSig) {
-        const traceSlot = el.querySelector(".draft-trace-slot");
-        if (traceSlot) {
-          if (!draft.trace.length) {
-            traceSlot.innerHTML = "";
-          } else {
-            const det = traceSlot.querySelector("details.trace-live");
-            if (det) {
-              det.classList.toggle("has-error", traceHasError(draft.trace));
-              const summaryEl = det.querySelector(".trace-summary");
-              if (summaryEl) summaryEl.innerHTML = renderLiveTraceSummaryHtml(draft.trace);
-              const listEl = det.querySelector(".trace-list");
-              if (listEl) {
-                const stickBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 28;
-                const prevTop = listEl.scrollTop;
-                listEl.innerHTML = renderTraceStepsHtml(draft.trace);
-                listEl.scrollTop = stickBottom ? listEl.scrollHeight : prevTop;
-              }
-            } else {
-              traceSlot.innerHTML = renderLiveTraceBoxHtml(draft.trace, draft.run_id);
-              bindDraftTraceToggle(traceSlot.querySelector("details.trace-live"), draft.run_id);
-            }
-          }
-        }
-        el.dataset.traceSig = traceSig;
-      }
-      if (el.dataset.bodySig !== bodySig) {
-        const textSlot = el.querySelector(".draft-text-slot");
-        if (textSlot) {
-          textSlot.innerHTML = buildDraftTextHtml(draft);
-          bindCopyCodeButtons(textSlot);
-        }
-        el.dataset.bodySig = bodySig;
-      }
-    }
-    updateTypingBar();
-    if (nearBottom) scrollChatBottom();
+    scheduleDraftRender(draft.run_id);
   }
 
   function removeDraft(runId) {
     if (!runId) return;
+    if (typeof cancelPendingDraftRender === "function") cancelPendingDraftRender(runId);
     const existed = state.drafts.delete(runId);
     state.openDraftTraces.delete(runId);
     const container = $("draftStream");
@@ -2236,6 +2422,7 @@
   }
 
   function renderDrafts(scrollBottom = false) {
+    if (typeof clearAllPendingDraftRenders === "function") clearAllPendingDraftRenders();
     const container = $("draftStream");
     if (!container) return;
     container.innerHTML = "";
@@ -2286,8 +2473,19 @@
     });
   }
 
-  function jumpToMessage(msgId) {
-    const el = $(`msg-${msgId}`);
+  async function jumpToMessage(msgId) {
+    let el = $(`msg-${msgId}`);
+    if (!el && loadedGroupId) {
+      const entry = snapshots.get(loadedGroupId);
+      let guard = 0;
+      while (entry && !entry.messages.some(m => m.id === msgId) && !entry.historyExhausted && guard < 30) {
+        const before = entry.messages[0]?.id;
+        const added = await loadOlderMessages(loadedGroupId);
+        guard++;
+        if (!added || entry.messages[0]?.id === before) break;
+      }
+      el = $(`msg-${msgId}`);
+    }
     if (!el) return;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     el.classList.add("highlight");
@@ -5095,6 +5293,9 @@
     $("newMessagesBtn").onclick = scrollChatBottom;
     chatBody.addEventListener("scroll", () => {
       if (isChatNearBottom()) $("newMessagesBtn").hidden = true;
+      if (chatBody.scrollTop <= 100 && loadedGroupId && state.currentGroupId === loadedGroupId) {
+        loadOlderMessages(loadedGroupId);
+      }
     }, { passive: true });
     const overlay = $("dropOverlay");
     chatBody.addEventListener("dragover", (e) => { e.preventDefault(); overlay.hidden = false; });

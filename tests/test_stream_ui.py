@@ -16,6 +16,8 @@ PROBE = r"""
   window.onunhandledrejection = e => errors.push(String(e.reason));
   const assert = (ok, label) => { if (!ok) throw Error(label); };
   const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+  // Headless dump-dom may keep rAF paused; map it to setTimeout so render scheduling is observable.
+  window.requestAnimationFrame = cb => setTimeout(() => cb(performance.now()), 1);
   const events = {}, pages = [];
   window.EventSource = class {
     close() {}
@@ -130,6 +132,23 @@ PROBE = r"""
     emit("group_deleted",{id:"group7"});
     assert(!snapshots.has("group7"),"eviction");
     checks.push("SWR");
+    const cur = state.currentGroupId;
+    const rid = "run-raf-test";
+    emit("run_stream",{run_id:rid,group_id:cur,member_id:"x",phase:"思考中",draft_text:"",elapsed_ms:1});
+    const nextFrame = () => new Promise(resolve => setTimeout(resolve, 30));
+    await nextFrame();
+    assert(state.drafts.has(rid),"draft state after raf");
+    assert($("draftStream").querySelector(`[data-draft-run-id="${rid}"]`),"draft DOM after raf");
+    emit("run_stream",{run_id:rid,group_id:cur,member_id:"x",phase:"完成",draft_text:"partial",elapsed_ms:2});
+    await nextFrame();
+    assert(state.drafts.has(rid) && $("draftStream").querySelector(`[data-draft-run-id="${rid}"]`),"non-done terminal phase kept");
+    for(let i=0;i<100;i++) emit("run_stream",{run_id:rid,group_id:cur,member_id:"x",phase:"执行中",draft_text:"x".repeat(i+1),elapsed_ms:i+3});
+    emit("run_stream",{run_id:rid,group_id:cur,member_id:"x",phase:"完成",draft_text:"",done:true,elapsed_ms:104});
+    assert(!state.drafts.has(rid),"done removes state immediately");
+    assert(!$("draftStream").querySelector(`[data-draft-run-id="${rid}"]`),"done removes DOM immediately");
+    await nextFrame();
+    assert(!$("draftStream").querySelector(`[data-draft-run-id="${rid}"]`),"no stale frame resurrection");
+    checks.push("RAF");
     await tick();
   } catch(e) { errors.push(String(e.stack||e)); }
   document.body.textContent="PROBE "+checks.join(" ")+" errors="+JSON.stringify(errors)+" END";
@@ -158,4 +177,4 @@ def test_edge_stream(tmp_path):
     match = re.search("PROBE (.*?) END", output, re.S)
     assert match, output[-400:]
     print(match.group(1))
-    assert match.group(1) == "DOM replay SWR errors=[]"
+    assert match.group(1) == "DOM replay SWR RAF errors=[]"
