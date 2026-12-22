@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -41,6 +42,91 @@ _SESSION_INVALID_PATTERNS: tuple[str, ...] = (
     "unknown session",
     "invalid session",
 )
+
+
+_AGY_MODE_AUTO_NOISE_RE = re.compile(
+    r"(?:--mode\s+auto|mode\s+auto).{0,100}(?:not available|unavailable|not supported|disabled|fallback|falling back)"
+    r"|(?:not available|unavailable|not supported|disabled|fallback|falling back).{0,100}(?:--mode\s+auto|mode\s+auto)",
+    re.IGNORECASE,
+)
+_AGY_AUTH_FAIL_RE = re.compile(
+    r"authentication failed|failed to authenticate|not authenticated|"
+    r"auth(?:entication)?\s+(?:failed|expired|required|error|timed out)|"
+    r"please\s+(?:login|log in|re-?login|authenticate)|re-?login|invalid_grant|"
+    r"oauth\s*(?:token)?\s*(?:expired|invalid|failed)|登录.{0,12}(?:失效|过期)|重新登录",
+    re.IGNORECASE,
+)
+_AGY_STARTUP_HINT_RE = re.compile(
+    r"eligibility check failed|loadcodeassist|fetchavailablemodels|fetch available models",
+    re.IGNORECASE,
+)
+_AGY_TRANSIENT_NET_RE = re.compile(
+    r"\bEOF\b|tls handshake timeout|tls timeout|timed?\s*out|timeout|"
+    r"connection\s+(?:reset|refused|closed|aborted|error)|"
+    r"network\s+(?:error|unreachable|is unreachable)|temporarily unavailable|"
+    r"service unavailable|bad gateway|gateway timeout|too many requests|"
+    r"\b(?:429|500|502|503|504)\b",
+    re.IGNORECASE,
+)
+_AGY_UNKNOWN_MODEL_RE = re.compile(
+    r"model[^\n]{0,160}(?:is not recognized|not recognized|not found|does not exist|unavailable)"
+    r"|unknown model|model not found|is not recognized",
+    re.IGNORECASE,
+)
+
+
+def _is_agy_noise_line(line: str) -> bool:
+    return bool(_AGY_MODE_AUTO_NOISE_RE.search(line or ""))
+
+
+def _filter_agy_noise(text: str) -> str:
+    lines = [ln for ln in (text or "").splitlines() if not _is_agy_noise_line(ln)]
+    return "\n".join(lines).strip()
+
+
+def _classify_agy_failure(
+    stderr_clean: str,
+    stdout_s: str,
+    collector: "AgyStreamCollector",
+) -> tuple[str, bool]:
+    """Return (kind, retryable_startup). Only pre-execution startup network errors retry."""
+    combined = f"{stderr_clean}\n{stdout_s}"
+    if _AGY_AUTH_FAIL_RE.search(combined):
+        return "auth", False
+    execution_started = bool(
+        collector.execution_started
+        or collector.saw_result_event
+        or collector.response_text
+        or collector.draft_text.strip()
+        or collector.denied_actions
+        or collector.unknown_activity
+        or (stdout_s.strip() and not collector.saw_stream_event)
+    )
+    if execution_started:
+        return "other", False
+    startup_hint = bool(_AGY_STARTUP_HINT_RE.search(combined))
+    fetch_fail = bool(re.search(
+        r"fetchavailablemodels[^\n]{0,240}(?:failed|error|eof|timeout|not recognized|unavailable)"
+        r"|(?:failed|error|eof|timeout|unavailable)[^\n]{0,240}fetchavailablemodels",
+        combined,
+        re.IGNORECASE,
+    ))
+    if startup_hint and (fetch_fail or _AGY_TRANSIENT_NET_RE.search(combined)):
+        return "startup_transient", True
+    if _AGY_UNKNOWN_MODEL_RE.search(combined):
+        return "model_missing", False
+    return "other", False
+
+
+def _format_agy_failure_summary(base_summary: str | None, kind: str, detail_fallback: str = "") -> str:
+    detail = (base_summary or detail_fallback or "").strip()
+    if kind == "auth":
+        return "agy 登录/鉴权失败：请重新登录 agy 后重试（不会自动重试）"
+    if kind == "startup_transient":
+        return f"agy 启动检查/模型列表获取瞬时失败（代理或网络抖动，可自动重试）：{detail or '网络 EOF/超时'}"[:320]
+    if kind == "model_missing":
+        return f"agy 模型不可用（请检查模型配置，不会自动重试）：{detail or '模型不存在'}"[:320]
+    return detail
 
 
 _AGY_PARAM_PRIORITY_KEYS: tuple[str, ...] = (
@@ -132,6 +218,10 @@ class AgyStreamCollector:
         self.result_error: str | None = None
         self.saw_stream_event: bool = False
         self.saw_result_event: bool = False
+        self.saw_init_event: bool = False
+        # Once any step/tool/text/result/unknown activity appears, replay is forbidden.
+        self.execution_started: bool = False
+        self.unknown_activity: bool = False
         self._last_text_step: int | None = None
         self._text_chunks: list[str] = []
         self._step_seq = 0
@@ -183,6 +273,7 @@ class AgyStreamCollector:
 
         if event_type == "init":
             self.saw_stream_event = True
+            self.saw_init_event = True
             init = obj.get("init") if isinstance(obj.get("init"), dict) else {}
             cid = obj.get("conversation_id") or init.get("conversation_id")
             if cid:
@@ -202,6 +293,7 @@ class AgyStreamCollector:
 
         if event_type == "step_update":
             self.saw_stream_event = True
+            self.execution_started = True
             su = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else obj
             cid = su.get("conversation_id")
             if cid:
@@ -312,6 +404,7 @@ class AgyStreamCollector:
         if event_type == "result":
             self.saw_stream_event = True
             self.saw_result_event = True
+            self.execution_started = True
             res = obj.get("result") if isinstance(obj.get("result"), dict) else obj
             cid = res.get("conversation_id") or res.get("conversationId") or obj.get("conversation_id")
             if cid:
@@ -361,6 +454,7 @@ class AgyStreamCollector:
 
         # Legacy single-JSON fallback (no "event" wrapper)
         if any(k in obj for k in ("response", "result", "text", "output", "message", "conversation_id", "conversationId", "session_id", "denied_actions")):
+            self.execution_started = True
             reply = (
                 obj.get("result")
                 or obj.get("response")
@@ -391,6 +485,8 @@ class AgyStreamCollector:
                 )
             return None, ""
 
+        # Unknown event/status: fail-closed for retry safety.
+        self.unknown_activity = True
         return None, ""
 
     def build_error_summary(self) -> str | None:
@@ -537,13 +633,20 @@ class AgyAdapter(HarnessAdapter):
 
         async def _on_stdout_line(line: str) -> None:
             s = line.strip()
+            if not s:
+                return
+            if _is_agy_noise_line(s):
+                return
             if not s.startswith("{"):
+                collector.unknown_activity = True
                 return
             try:
                 obj = json.loads(s)
             except json.JSONDecodeError:
+                collector.unknown_activity = True
                 return
             if not isinstance(obj, dict):
+                collector.unknown_activity = True
                 return
             phase, delta = collector.process_event(obj)
             if phase or delta:
@@ -570,11 +673,21 @@ class AgyAdapter(HarnessAdapter):
             timeout_meta=timeout_meta,
         )
         live_trace = snapshot_trace(collector.trace)
+        stdout_s = _filter_agy_noise(stdout_s)
+        stderr_s = _filter_agy_noise(stderr_s)
         if cancelled:
-            return RunResult(ok=False, cancelled=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary="任务已取消", trace=live_trace)
+            return RunResult(
+                ok=False, cancelled=True, stdout_text=stdout_s, stderr_text=stderr_s,
+                duration_ms=duration_ms, error_summary="任务已取消", trace=live_trace,
+                retry_blocked=True, execution_started=bool(collector.execution_started),
+            )
         if timed_out:
             why = "空闲无输出超时" if timeout_meta.get("reason") == "idle" else "执行超时"
-            return RunResult(ok=False, timed_out=True, stdout_text=stdout_s, stderr_text=stderr_s, duration_ms=duration_ms, error_summary=f"{why}（>{req.timeout_sec}s）", trace=live_trace)
+            return RunResult(
+                ok=False, timed_out=True, stdout_text=stdout_s, stderr_text=stderr_s,
+                duration_ms=duration_ms, error_summary=f"{why}（>{req.timeout_sec}s）", trace=live_trace,
+                retry_blocked=True, execution_started=bool(collector.execution_started),
+            )
 
         # Windows ConPTY fallback only when direct stdout AND stderr explain nothing (never on denied_actions / permission errors)
         err_low = (stderr_s or "").lower()
@@ -609,11 +722,20 @@ class AgyAdapter(HarnessAdapter):
                     watcher_task.cancel()
             duration_ms = int((time.monotonic() - t0) * 1000)
             if pty_cancel:
-                return RunResult(ok=False, cancelled=True, stdout_text=pty_out, duration_ms=duration_ms, error_summary="任务已取消", trace=live_trace)
+                return RunResult(
+                    ok=False, cancelled=True, stdout_text=pty_out, duration_ms=duration_ms,
+                    error_summary="任务已取消", trace=live_trace, retry_blocked=True,
+                )
             if pty_to:
-                return RunResult(ok=False, timed_out=True, stdout_text=pty_out, duration_ms=duration_ms, error_summary=f"ConPTY 超时（>{req.timeout_sec}s）", trace=live_trace)
+                return RunResult(
+                    ok=False, timed_out=True, stdout_text=pty_out, duration_ms=duration_ms,
+                    error_summary=f"ConPTY 超时（>{req.timeout_sec}s）", trace=live_trace,
+                    retry_blocked=True,
+                )
             rc = pty_rc if pty_rc is not None else rc
-            stdout_s = pty_out
+            stdout_s = _filter_agy_noise(pty_out)
+            if stdout_s.strip():
+                collector.execution_started = True
 
         parsed = parse_agy_stream_json(stdout_s) if used_conpty or not collector.saw_stream_event else {
             "reply": collector.response_text or collector.draft_text.strip(),
@@ -627,32 +749,52 @@ class AgyAdapter(HarnessAdapter):
         }
         final_trace = parsed["trace"] or live_trace
 
+        execution_started = bool(
+            collector.execution_started
+            or collector.saw_result_event
+            or collector.response_text
+            or collector.draft_text.strip()
+            or collector.denied_actions
+            or collector.unknown_activity
+            or (stdout_s.strip() and not collector.saw_stream_event)
+        )
+        kind, retryable_startup = _classify_agy_failure(stderr_s, stdout_s, collector)
+        retry_blocked = not retryable_startup
         combined_err = (stderr_s + "\n" + stdout_s).lower()
         session_invalid = bool(
             req.session_id
             and rc not in (0, None)
+            and not retryable_startup
             and any(p in combined_err for p in _SESSION_INVALID_PATTERNS)
         )
         if rc not in (0, None):
+            base_summary = parsed["error_summary"] or summarize_cli_error("agy 返回错误", rc, stderr_s, stdout_s)
             return RunResult(
                 ok=False,
                 stdout_text=stdout_s,
                 stderr_text=stderr_s,
                 duration_ms=duration_ms,
                 session_invalid=session_invalid,
-                error_summary=parsed["error_summary"] or summarize_cli_error("agy 返回错误", rc, stderr_s, stdout_s),
+                error_summary=_format_agy_failure_summary(base_summary, kind, "agy 返回错误"),
                 trace=final_trace,
+                retryable_startup=retryable_startup,
+                retry_blocked=retry_blocked,
+                execution_started=execution_started,
             )
 
         reply = parsed["reply"]
         if not reply:
+            base_summary = parsed["error_summary"] or summarize_cli_error("agy 未返回有效文本", rc, stderr_s, stdout_s)
             return RunResult(
                 ok=False,
                 stdout_text=stdout_s,
                 stderr_text=stderr_s,
                 duration_ms=duration_ms,
-                error_summary=parsed["error_summary"] or summarize_cli_error("agy 未返回有效文本", rc, stderr_s, stdout_s),
+                error_summary=_format_agy_failure_summary(base_summary, kind, "agy 未返回有效文本"),
                 trace=final_trace,
+                retryable_startup=retryable_startup,
+                retry_blocked=retry_blocked,
+                execution_started=execution_started,
             )
         return RunResult(
             ok=True,
@@ -665,4 +807,5 @@ class AgyAdapter(HarnessAdapter):
             cache_read_tokens=parsed.get("cache_read_tokens"),
             duration_ms=duration_ms,
             trace=final_trace,
+            execution_started=execution_started,
         )

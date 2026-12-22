@@ -99,7 +99,10 @@
     },
   };
   const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "timeout", "cancelled"]);
-  const TERMINAL_STREAM_PHASES = new Set(["完成", "done", "succeeded", "cancelled", "canceled", "failed", "timeout", "error"]);
+  // Only explicit done=true ends a live stream draft; mid-run phase text is never a terminal signal.
+  function isTerminalDraftEvent(data) {
+    return data?.done === true;
+  }
 
   const $ = (id) => document.getElementById(id);
   let groupSelectSeq = 0;
@@ -2116,7 +2119,7 @@
   function upsertDraft(data) {
     if (!data?.run_id) return;
     const phaseRaw = String(data.phase || "").trim();
-    if (data.done === true || TERMINAL_STREAM_PHASES.has(phaseRaw.toLowerCase()) || TERMINAL_STREAM_PHASES.has(phaseRaw)) {
+    if (isTerminalDraftEvent(data)) {
       removeDraft(data.run_id);
       return;
     }

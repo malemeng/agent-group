@@ -178,6 +178,10 @@ class RunResult:
     timed_out: bool = False
     cancelled: bool = False
     session_invalid: bool = False
+    # Explicit retry safety verdict (agy startup checks only; None/False defaults keep legacy regex).
+    retryable_startup: bool = False
+    retry_blocked: bool = False
+    execution_started: bool = False
     trace: list[dict[str, Any]] = field(default_factory=list)
 
 

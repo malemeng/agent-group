@@ -352,14 +352,36 @@ _TRACE_KIND_TITLE = {"thinking": "思考", "tool": "工具调用", "error": "错
 _SAFE_PHASE_LABELS = {
     "启动中", "思考中", "工具调用", "执行中", "完成", "失败", "已取消", "等待中", "超时",
 }
+_NONTERMINAL_PHASE_LABELS = {"启动中", "思考中", "工具调用", "执行中", "等待中"}
+_TERMINAL_PHASE_LABELS = {"完成", "失败", "已取消", "超时"}
 
 
-def _safe_phase_label(value: Any) -> str:
-    """Map any adapter-supplied phase to a fixed server-side safe label."""
+def _safe_phase_label(value: Any, *, done: bool = False) -> str:
+    """Map any adapter-supplied phase to a fixed server-side safe label.
+
+    Non-terminal events (done is not True) must never map to a terminal label
+    ("完成/失败/已取消/超时"), otherwise the frontend might remove the live bubble mid-run.
+    """
     raw = str(value or "").strip()
+    low = raw.lower()
+    is_tool = ("工具" in raw or "调用" in raw or "tool" in low or "call" in low)
+    is_think = ("思考" in raw or "think" in low)
+    if not done:
+        if raw in _NONTERMINAL_PHASE_LABELS:
+            return raw
+        # Mid-run "思考完成…" / "工具完成/失败…" are per-step progress, not run terminal states.
+        if is_tool:
+            return "工具调用"
+        if is_think:
+            return "思考中"
+        if "等待" in raw or "整理" in raw or "总结" in raw or "wait" in low or "summary" in low:
+            return "等待中"
+        if "启动" in raw or "初始化" in raw or "回退" in raw or "start" in low:
+            return "启动中"
+        return "执行中"
+    # Terminal event allowed only when payload explicitly carries done=True.
     if raw in _SAFE_PHASE_LABELS:
         return raw
-    low = raw.lower()
     if "取消" in raw or "cancel" in low:
         return "已取消"
     if "超时" in raw or "timeout" in low:
@@ -368,15 +390,15 @@ def _safe_phase_label(value: Any) -> str:
         return "失败"
     if "完成" in raw or "结束" in raw or "done" in low:
         return "完成"
-    if "工具" in raw or "调用" in raw or "tool" in low or "call" in low:
+    if is_tool:
         return "工具调用"
-    if "思考" in raw or "think" in low:
+    if is_think:
         return "思考中"
     if "等待" in raw or "整理" in raw or "总结" in raw or "wait" in low or "summary" in low:
         return "等待中"
     if "启动" in raw or "初始化" in raw or "回退" in raw or "start" in low:
         return "启动中"
-    return "执行中"
+    return "完成"
 
 
 def _safe_trace_entry(item: dict[str, Any], step_id: str) -> dict[str, Any]:
@@ -677,6 +699,14 @@ class GroupScheduler:
     )
 
     def _is_recoverable_failure(self, res: Any) -> bool:
+        # Explicit adapter verdict wins: never replay after execution started, auth/model/unknown
+        # failures; allow only pre-execution startup transient retries flagged by the adapter.
+        if getattr(res, "retry_blocked", False):
+            return False
+        if getattr(res, "retryable_startup", False):
+            return True
+        if getattr(res, "execution_started", False):
+            return False
         tail = (getattr(res, "stderr_text", "") or "")[-800:]
         text = f"{getattr(res, 'error_summary', None) or ''}\n{tail}"
         return bool(self._TRANSIENT_ERR_RE.search(text))
@@ -964,9 +994,9 @@ class GroupScheduler:
             nonlocal last_emit_ts, last_phase, last_draft, last_trace, last_trace_sig
             nonlocal raw_stream, safe_stream
             now = time.monotonic()
+            done_event = payload.get("done") is True
             phase = str(payload.get("phase") or last_phase or "")
-            if self.vault is not None:
-                phase = _safe_phase_label(phase)
+            phase = _safe_phase_label(phase, done=done_event)
             if "draft_text" in payload and payload.get("draft_text") is not None:
                 new_draft = str(payload["draft_text"])
                 if stream_red is not None:
