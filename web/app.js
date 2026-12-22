@@ -780,26 +780,28 @@
     entry.historyLoading = true;
     const seq = ++entry.historySeq;
     const body = $("chatBody");
-    let anchorId = null, anchorTop = 0;
-    if (groupId === loadedGroupId && state.messages === entry.messages && body) {
-      const bodyTop = body.getBoundingClientRect?.().top ?? 0;
-      for (const m of entry.messages) {
-        const el = document.getElementById?.("msg-" + m.id);
-        if (!el) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.bottom > bodyTop + 1) {
-          anchorId = m.id;
-          anchorTop = rect.top;
-          break;
-        }
-      }
-    }
     try {
       const rows = await api(`/api/groups/${groupId}/messages?before_id=${oldest}&limit=${HISTORY_PAGE_LIMIT}`);
       if (snapshots.get(groupId) !== entry || entry.historySeq !== seq) return false;
       entry.historyLoading = false;
       if (!Array.isArray(rows)) return false;
       if (rows.length < HISTORY_PAGE_LIMIT) entry.historyExhausted = true;
+      // Capture the scroll anchor right before DOM insertion (after network wait), so any
+      // user scrolling while the request was in flight is preserved.
+      let anchorId = null, anchorTop = 0;
+      if (groupId === loadedGroupId && state.messages === entry.messages && body) {
+        const bodyTop = body.getBoundingClientRect?.().top ?? 0;
+        for (const m of entry.messages) {
+          const el = document.getElementById?.("msg-" + m.id);
+          if (!el) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.bottom > bodyTop + 1) {
+            anchorId = m.id;
+            anchorTop = rect.top;
+            break;
+          }
+        }
+      }
       const added = mergeMessages(entry, rows, "add", entry.eventEpoch, { silent: true });
       if (added && groupId === loadedGroupId && state.messages === entry.messages) {
         renderMessages(false);
@@ -915,7 +917,9 @@
       // Cached group switch must not miss >50 new messages: recover via after_id from the
       // cached tail before/alongside the latest-page refresh, then refresh group metadata.
       if (entry.messages?.length) {
-        entry.gapCursor = entry.messages.at(-1).id;
+        // Never overwrite an existing recovery cursor (SSE may already have advanced it);
+        // overwriting could skip messages between old cursor and cached tail.
+        entry.gapCursor ??= entry.messages.at(-1).id;
         recoverMessages().catch(err => showToast("消息补拉失败：" + err.message, "error"));
       }
       refreshSnapshot(entry).catch(err => {
@@ -2319,16 +2323,16 @@
             scheduleDraftRender(draft.run_id);
           }, Math.max(8, 100 - (now - meta.lastMarkdownAt)));
           draftRenderMeta.set(draft.run_id, meta);
-          return;
+        } else {
+          const textSlot = el.querySelector(".draft-text-slot");
+          if (textSlot) {
+            textSlot.innerHTML = buildDraftTextHtml(draft);
+            bindCopyCodeButtons(textSlot);
+          }
+          meta.lastMarkdownAt = now;
+          draftRenderMeta.set(draft.run_id, meta);
+          el.dataset.bodySig = bodySig;
         }
-        const textSlot = el.querySelector(".draft-text-slot");
-        if (textSlot) {
-          textSlot.innerHTML = buildDraftTextHtml(draft);
-          bindCopyCodeButtons(textSlot);
-        }
-        meta.lastMarkdownAt = now;
-        draftRenderMeta.set(draft.run_id, meta);
-        el.dataset.bodySig = bodySig;
       }
     }
     updateTypingBar();

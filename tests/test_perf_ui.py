@@ -33,7 +33,7 @@ def test_p05_static_wiring_for_history_lazy_trace_and_raf():
     assert "historyLoading: false, historyExhausted: false, historySeq: 0" in src
     assert "historyLoading = false;" in src and "historyExhausted = true" in src
     assert "chatBody.scrollTop <= 100" in src and "loadOlderMessages(loadedGroupId)" in src
-    assert "entry.gapCursor = entry.messages.at(-1).id" in src
+    assert "entry.gapCursor ??= entry.messages.at(-1).id" in src
     assert "async function jumpToMessage(msgId)" in src and "await loadOlderMessages(loadedGroupId)" in src
     # Collapsed historical trace keeps an empty list; open trace fills steps.
     trace_fn = _section(src, "  function renderHistoricalTraceBoxHtml(rawTrace, msgId) {", "  function bindCopyCodeButtons(root) {")
@@ -67,15 +67,15 @@ const state = { messages: [], currentGroupId: "g1" };
 let loadedGroupId = "g1", pendingGroupId = null;
 const renderPinnedStrip = () => {}, renderDecisionBanner = () => {};
 const appendMessageRow = () => {}, replaceMessageRow = () => {};
-let rendered = false, renderCount = 0;
+let rendered = false, renderCount = 0, visibleTop = 120;
 function renderMessages(follow) { renderCount++; rendered = true; }
 const body = { scrollTop: 50, getBoundingClientRect: () => ({ top: 100 }) };
 const nodes = { chatBody: body };
 function $(id) { return nodes[id] ??= { hidden: true }; }
 const document = {
   getElementById(id) {
-    if (id === "msg-10") return { getBoundingClientRect: () => ({ top: rendered ? 200 : 120, bottom: rendered ? 240 : 160 }) };
-    if (id === "msg-11") return { getBoundingClientRect: () => ({ top: rendered ? 260 : 180, bottom: rendered ? 300 : 220 }) };
+    if (id === "msg-10") return { getBoundingClientRect: () => ({ top: rendered ? 220 : visibleTop, bottom: (rendered ? 220 : visibleTop) + 40 }) };
+    if (id === "msg-11") return { getBoundingClientRect: () => ({ top: rendered ? 280 : visibleTop + 60, bottom: (rendered ? 280 : visibleTop + 60) + 40 }) };
     return null;
   },
 };
@@ -101,6 +101,8 @@ function renderMembers() {}
   const job = loadOlderMessages("g1");
   assert.equal(apiCalls[0], "/api/groups/g1/messages?before_id=10&limit=50");
   assert.equal(entry.historyLoading, true);
+  // User scrolls while the history request is in flight: anchor must be captured after response.
+  visibleTop = 150;
   // Concurrent SSE new message while history page in flight must stay ordered and unique.
   mergeMessages(entry, [{ id: 12, group_id: "g1" }], "add");
   resolvePage([
@@ -113,7 +115,7 @@ function renderMembers() {}
   assert.equal(entry.historyLoading, false);
   assert.equal(entry.historyExhausted, true);
   assert.equal(renderCount, 1, "history page must render once as a batch");
-  assert.equal(body.scrollTop, 50 + (200 - 120), "scroll anchor corrected by first-visible top delta");
+  assert.equal(body.scrollTop, 50 + (220 - 150), "anchor captured after network wait and corrected by top delta");
   const again = await loadOlderMessages("g1");
   assert.equal(again, false);
   assert.equal(apiCalls.length, 1, "exhausted history makes no extra request");
