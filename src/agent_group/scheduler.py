@@ -2488,8 +2488,9 @@ class GroupScheduler:
                         try:
                             self.vault.revoke_run(run_id)
                         except Exception:
-                            logger.exception("Failed to revoke run token before reply commit")
-                        vault_token = None
+                            logger.exception("Failed to revoke run token before reply commit; finally will retry")
+                        else:
+                            vault_token = None
                     reply_msg = self.store.append_message(
                         group_id=group.id,
                         sender_id=member.id,

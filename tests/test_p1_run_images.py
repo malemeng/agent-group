@@ -355,6 +355,36 @@ def test_scheduler_image_protocol_ingest_cleanup_and_restart(tmp_path):
         assert thumb.status_code == 200
 
 
+def test_vault_revoke_failure_is_retried_in_finally(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+
+    async def handler(req: RunRequest) -> RunResult:
+        return RunResult(ok=True, text="吊销重试回归", duration_ms=2)
+
+    adapter = FakeAdapter(handler)
+    app = create_app(settings, adapters={"agy": adapter})
+    calls: list[str] = []
+    orig = app.state.vault.revoke_run
+
+    def flaky(run_id: str):
+        calls.append(run_id)
+        if len(calls) == 1:
+            raise RuntimeError("simulated revoke failure")
+        return orig(run_id)
+
+    monkeypatch.setattr(app.state.vault, "revoke_run", flaky)
+    with TestClient(app) as client:
+        gid = client.post("/api/groups", json={
+            "name": "吊销重试群", "trigger_mode": "mention", "admin_member_id": "agy",
+        }).json()["id"]
+        client.post(f"/api/groups/{gid}/messages", json={"content": "@agy 开始"})
+        assert _wait_until(
+            lambda: any(m.sender_id == "agy" and m.msg_type == "chat" for m in app.state.store.list_messages(gid)),
+            timeout=4.0,
+        )
+        assert len(calls) >= 2, "failed pre-commit revoke must not clear vault_token before finally retry"
+
+
 def test_scheduler_readonly_has_no_image_protocol_and_code_fence_not_parsed(tmp_path):
     settings = _settings(tmp_path)
     prompts: list[str] = []
@@ -547,6 +577,8 @@ def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path
     store.create_attachment(ref)
     a2 = pipe.ingest_upload(g2, "other.png", _png_bytes((9, 9, 9)))
     store.create_attachment(a2)
+    if store.get_member_view(g1, "agy") is None:
+        store.add_group_member(g1, "agy")
     msg1 = store.append_message(
         group_id=g1, sender_id="agy", sender_type="agent",
         content="g1 跨群搜索令牌alpha", chain_id="c1", hop=0,
@@ -587,11 +619,22 @@ def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path
         status = remote.get("/api/remote-auth/status").json()
         assert status["authenticated"] is True and status["group_ids"] == [g1]
 
-        # Allowed group read endpoints.
-        assert remote.get("/api/groups").json()[0]["id"] == g1
-        assert len(remote.get("/api/groups").json()) == 1
-        assert remote.get(f"/api/groups/{g1}").status_code == 200
-        assert remote.get(f"/api/groups/{g1}/members").status_code == 200
+        # Allowed group read endpoints, with field-whitelist DTOs for remote clients.
+        remote_groups = remote.get("/api/groups").json()
+        assert remote_groups[0]["id"] == g1 and len(remote_groups) == 1
+        assert "workspace_path" not in remote_groups[0], "remote group list must not leak workspace path"
+        lm = remote_groups[0].get("last_message") or {}
+        for att in lm.get("attachments", []):
+            assert "storage_path" not in att and "extracted_text" not in att and "extracted_meta" not in att
+        remote_detail = remote.get(f"/api/groups/{g1}").json()
+        assert remote_detail["id"] == g1 and "workspace_path" not in remote_detail
+        local_detail = local.get(f"/api/groups/{g1}").json()
+        assert "workspace_path" in local_detail, "local loopback DTO remains complete"
+        remote_members = remote.get(f"/api/groups/{g1}/members").json()
+        assert any(m["id"] == "agy" for m in remote_members)
+        for m in remote_members:
+            assert "effective_role_prompt" not in m and "role_prompt" not in m and "api_base" not in m
+            assert "workspace_path" not in m
         # Search endpoints enforce remote group scope (group search + global search).
         hit_group = remote.get(f"/api/groups/{g1}/search", params={"q": "跨群搜索令牌alpha"})
         assert hit_group.status_code == 200

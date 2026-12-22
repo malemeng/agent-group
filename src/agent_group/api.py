@@ -240,6 +240,30 @@ def create_app(
             data["attachments"] = clean_atts
         return data
 
+    def _remote_safe_group(g) -> dict[str, Any]:
+        data = g.model_dump()
+        allowed = (
+            "id", "name", "announcement", "read_only", "trigger_mode", "access_mode",
+            "max_relay_hops", "relay_hop_offset", "paused", "pause_reason",
+            "paused_trigger_msg_id", "relay_hop", "rp_mode", "summary",
+            "summary_upto_msg_id", "avatar_url", "admin_member_id", "admin_mode",
+            "active_goal", "goal_status", "goal_round", "goal_max_rounds",
+            "goal_summary", "goal_epoch", "goal_nudge_count", "admin_converged",
+            "created_at", "updated_at",
+        )
+        return {k: data[k] for k in allowed if k in data}
+
+    def _remote_safe_member(view) -> dict[str, Any]:
+        data = view.model_dump()
+        allowed = (
+            "id", "display_name", "group_title", "adapter_type", "harness",
+            "color", "avatar_text", "avatar_url", "enabled", "timeout_sec",
+            "group_id", "effective_model", "effective_group_title",
+            "effective_enabled", "runtime_status", "active_run_id",
+            "unread_count", "context_mode", "session_epoch", "turn_count",
+        )
+        return {k: data[k] for k in allowed if k in data}
+
     def _sanitize_remote_payload(value: Any) -> Any:
         if isinstance(value, list):
             out = []
@@ -487,13 +511,17 @@ def create_app(
                 raise HTTPException(404, "群聊不存在")
             groups = [g for g in groups if g.id in sess.group_ids]
         out = []
+        local = is_local_request(request)
         for g in groups:
             msgs = store.list_messages(g.id, limit=1)
-            last_msg = msgs[-1].model_dump() if msgs else None
+            last_msg = (
+                msgs[-1].model_dump() if msgs and local
+                else (_serialize_message_for_client(msgs[-1], request) if msgs else None)
+            )
             members = scheduler.enrich_member_views(g.id, store.list_group_members(g.id))
             out.append(
                 {
-                    **g.model_dump(),
+                    **(g.model_dump() if local else _remote_safe_group(g)),
                     "last_message": last_msg,
                     "member_count": len(members),
                     "active_count": sum(1 for m in members if m.runtime_status in ("running", "queued")),
@@ -514,7 +542,7 @@ def create_app(
         if not g:
             raise HTTPException(404, "群聊不存在")
         _require_group_access(request, group_id)
-        return g.model_dump()
+        return g.model_dump() if is_local_request(request) else _remote_safe_group(g)
 
     @app.patch("/api/groups/{group_id}")
     async def update_group(group_id: str, patch: GroupUpdate, request: Request):
@@ -884,7 +912,9 @@ def create_app(
             raise HTTPException(404, "群聊不存在")
         _require_group_access(request, group_id)
         views = scheduler.enrich_member_views(group_id, store.list_group_members(group_id))
-        return [v.model_dump() for v in views]
+        if is_local_request(request):
+            return [v.model_dump() for v in views]
+        return [_remote_safe_member(v) for v in views]
 
     @app.post("/api/groups/{group_id}/members/add")
     async def add_member_to_group(group_id: str, body: dict[str, Any]):
