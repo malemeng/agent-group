@@ -55,6 +55,7 @@ from .vault import (
 )
 
 logger = logging.getLogger(__name__)
+SSE_HEARTBEAT_SEC = 1.0
 
 
 _BUILTIN_AVATAR_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -1555,26 +1556,55 @@ def create_app(
 
         async def gen():
             yield "event: connected\ndata: {}\n\n"
-            async for evt in bus.subscribe(group_id=group_id):
-                if await request.is_disconnected():
-                    break
-                if remote:
-                    # Revalidate on every event: logout/expiry must terminate old SSE streams too.
-                    live = request.app.state.remote_auth.resolve(cookie_token)
-                    if live is None:
-                        break
-                    if group_id is not None:
-                        if group_id not in live.group_ids:
+            it = bus.subscribe(group_id=group_id)
+            pending = asyncio.create_task(it.__anext__())
+            try:
+                while True:
+                    done, _ = await asyncio.wait({pending}, timeout=SSE_HEARTBEAT_SEC)
+                    if not done:
+                        if await request.is_disconnected():
                             break
-                        live_groups = {group_id}
-                    else:
-                        live_groups = set(live.group_ids)
-                    if evt.group_id not in live_groups:
+                        if remote:
+                            # Idle heartbeat revalidation: logout/expiry closes even quiet streams.
+                            live = request.app.state.remote_auth.resolve(cookie_token)
+                            if live is None:
+                                break
+                            if group_id is not None and group_id not in live.group_ids:
+                                break
+                            yield ": heartbeat\n\n"
                         continue
-                    safe_data = _sanitize_remote_payload(evt.data)
-                    yield BusEvent(evt.event, safe_data, evt.group_id).to_sse()
-                    continue
-                yield evt.to_sse()
+                    try:
+                        evt = pending.result()
+                    except StopAsyncIteration:
+                        break
+                    pending = asyncio.create_task(it.__anext__())
+                    if await request.is_disconnected():
+                        break
+                    if remote:
+                        # Also revalidate on every event (in case heartbeat raced an event).
+                        live = request.app.state.remote_auth.resolve(cookie_token)
+                        if live is None:
+                            break
+                        if group_id is not None:
+                            if group_id not in live.group_ids:
+                                break
+                            live_groups = {group_id}
+                        else:
+                            live_groups = set(live.group_ids)
+                        if evt.group_id not in live_groups:
+                            continue
+                        safe_data = _sanitize_remote_payload(evt.data)
+                        yield BusEvent(evt.event, safe_data, evt.group_id).to_sse()
+                        continue
+                    yield evt.to_sse()
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    try:
+                        await pending
+                    except (asyncio.CancelledError, StopAsyncIteration):
+                        pass
+                await it.aclose()
 
         return StreamingResponse(
             gen(),

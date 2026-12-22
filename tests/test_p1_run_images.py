@@ -88,7 +88,7 @@ def test_image_marker_parser_filenames_and_code_fence():
     assert "result.png" not in content
     assert errors and "../escape.png" in errors[0]
 
-    for bad in ("../a.png", "sub/a.png", "C:\\tmp\\a.png", "\\\\server\\share\\a.png", "a.png:ads", "CON.png", "aux", "trail.png.", "COM¹.png", "lpt².txt"):
+    for bad in ("../a.png", "sub/a.png", "C:\\tmp\\a.png", "\\\\server\\share\\a.png", "a.png:ads", "CON.png", "aux", "trail.png.", "COM¹.png", "lpt².txt", "trail.png ", " lead.png"):
         with pytest.raises(RunImageError):
             validate_image_filename(bad)
     assert validate_image_filename("ok-image_1.webp") == "ok-image_1.webp"
@@ -98,6 +98,10 @@ def test_image_marker_parser_filenames_and_code_fence():
     content2, names2, errors2 = extract_image_markers(nested)
     assert names2 == ["outside.png"] and not errors2
     assert "[[IMAGE: inside.png]]" in content2
+
+    # Ambiguous trailing whitespace in a marker is rejected, not silently stripped.
+    _, names_ws, errors_ws = extract_image_markers("[[IMAGE: trail.png ]]")
+    assert names_ws == [] and errors_ws and "trail.png" in errors_ws[0]
 
 
 def test_validate_reencode_strips_exif_and_rejects_bad_files(tmp_path):
@@ -173,6 +177,22 @@ def test_png_icc_profile_stripped_and_raw_total_limit(tmp_path, monkeypatch):
     assert len(atts) == 1
     assert any("累计超过 20MiB" in w or "原始输入累计" in w for w in warnings)
     cleanup_run_image_dir(run_dir, settings.data_dir)
+
+
+def test_cleanup_never_descends_into_reparse_entry(tmp_path, monkeypatch):
+    import agent_group.run_images as ri
+    settings = _settings(tmp_path)
+    run_dir = create_run_image_dir(settings.data_dir, "run-toctou")
+    child = run_dir / "junction-like"
+    child.mkdir()
+    secret = child / "keep.txt"
+    secret.write_text("do not delete through reparse", encoding="utf-8")
+
+    orig = ri._is_reparse_or_symlink
+    monkeypatch.setattr(ri, "_is_reparse_or_symlink", lambda p: True if Path(p) == child else orig(p))
+    cleanup_run_image_dir(run_dir, settings.data_dir)
+    assert secret.exists(), "cleanup must skip flagged reparse directory and never recurse into it"
+    monkeypatch.setattr(ri, "_is_reparse_or_symlink", orig)
 
 
 def test_run_dir_trust_chain_and_cleanup_refuse_outside_root(tmp_path):
@@ -413,10 +433,35 @@ def test_prompt_injection_keeps_static_system_cache_stable(tmp_path):
     assert "【发图协议】" in prompt_img and "run-1" in prompt_img and "run-images" in prompt_img
 
 
+def test_is_local_request_rejects_localhost_name_and_cli_disables_proxy_headers(monkeypatch):
+    from types import SimpleNamespace
+    from agent_group import cli
+    from agent_group.remote_auth import is_local_request
+
+    def req(host):
+        return SimpleNamespace(client=SimpleNamespace(host=host))
+
+    assert is_local_request(req("127.0.0.1")) is True
+    assert is_local_request(req("::1")) is True
+    assert is_local_request(req("testclient")) is True
+    assert is_local_request(req("localhost")) is False, "hostname string must not be trusted as loopback"
+    assert is_local_request(req("100.64.0.5")) is False
+
+    captured = {}
+    monkeypatch.setattr(cli, "create_app", lambda cfg: object())
+    monkeypatch.setattr(cli.uvicorn, "run", lambda app, **kwargs: captured.update(kwargs))
+    args = SimpleNamespace(host="127.0.0.1", port=8788)
+    cli._cmd_serve(args)
+    assert captured.get("proxy_headers") is False
+
+
 @pytest.mark.asyncio
-async def test_sse_revalidates_remote_session_on_every_event_and_exchange_rate_limit(tmp_path):
+async def test_sse_revalidates_remote_session_on_every_event_and_exchange_rate_limit(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace
+    import agent_group.api as api_module
+
+    monkeypatch.setattr(api_module, "SSE_HEARTBEAT_SEC", 0.05)
 
     settings = _settings(tmp_path)
     app = create_app(settings, adapters={})
@@ -462,13 +507,11 @@ async def test_sse_revalidates_remote_session_on_every_event_and_exchange_rate_l
     assert "secret-local" not in chunk and "C:\\\\secret-local" not in chunk
     assert "/api/files/a1/thumb" in chunk and "C:\\\\files" not in chunk
 
-    # Revoke session: next event must terminate the old SSE stream (no further pushes).
+    # Revoke session while stream is idle: heartbeat revalidation must close it
+    # without waiting for another published event.
     mgr.revoke(token)
-    pending2 = asyncio.create_task(it.__anext__())
-    await asyncio.sleep(0.02)
-    await app.state.bus.publish("message", {"id": 2, "content": "after-revoke"}, group_id=gid)
     with pytest.raises(StopAsyncIteration):
-        await asyncio.wait_for(pending2, timeout=1.0)
+        await asyncio.wait_for(it.__anext__(), timeout=0.6)
     await it.aclose()
 
 

@@ -112,9 +112,10 @@ class RemoteAuthManager:
 
 
 def is_local_request(request: Request) -> bool:
-    """True only for loopback clients (including Starlette TestClient default host)."""
+    """True only for real loopback IP clients (plus Starlette TestClient's virtual host)."""
     host = request.client.host if request.client else ""
-    if host in ("testclient", "localhost"):
+    if host == "testclient":
+        # Starlette TestClient virtual peer; never produced by a real TCP listener.
         return True
     try:
         addr = ipaddress.ip_address(host)

@@ -20,7 +20,18 @@ def _cmd_serve(args: argparse.Namespace) -> None:
     cfg = AppSettings(host=args.host, port=args.port)
     app = create_app(cfg)
     print(f"agent-group QQ 群协作框架已启动: http://{cfg.host}:{cfg.port}")
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+    # Never let a local reverse proxy's X-Forwarded-For rewrite scope["client"] to
+    # 127.0.0.1 (which would bypass loopback auth and pairing-code rate limits).
+    # If a future Tailscale HTTPS proxy is added, it must strip/overwrite client XFF
+    # and must not be treated as a loopback direct connection; Secure cookies should be
+    # configured explicitly at that proxy boundary rather than via uvicorn proxy headers.
+    uvicorn.run(
+        app,
+        host=cfg.host,
+        port=cfg.port,
+        log_level="info",
+        proxy_headers=False,
+    )
 
 
 def _cmd_probe(_args: argparse.Namespace) -> None:

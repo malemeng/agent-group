@@ -13,7 +13,6 @@ import io
 import os
 import re
 import secrets
-import shutil
 import stat
 import time
 from dataclasses import dataclass
@@ -31,7 +30,7 @@ _ALLOWED_FORMATS = {"PNG", "JPEG", "WEBP"}
 _FORMAT_EXT = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
 _FORMAT_MIME = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 _RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
-_MARKER_RE = re.compile(r"^\s*\[\[IMAGE:\s*([^\[\]\r\n]+?)\s*\]\]\s*$")
+_MARKER_RE = re.compile(r"^[ \t]*\[\[IMAGE:[ \t]*([^\[\]\r\n]+?)\]\]\s*$")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _INVALID_NAME_CHARS = set('/\\:*?"<>|')
 
@@ -103,6 +102,60 @@ def run_images_root(data_dir: Path) -> Path:
     return Path(data_dir) / "run-images"
 
 
+def _safe_remove_tree(root: Path, data_dir: Path) -> bool:
+    """Delete a run-image directory without following reparse points or symlinks.
+
+    Python's shutil.rmtree has a check-then-act window and follows directory handles by
+    path. This walker revalidates the trusted lexical chain before each directory/file
+    removal and never descends into a symlink/Junction. Windows has no portable
+    unlink-by-open-directory-handle primitive here, so an adversarial concurrent swap
+    between the final lstat and the single-file unlink/rmdir remains an OS-level limit;
+    the walker fails closed (leaves the entry) instead of recursing through a reparse.
+    """
+    try:
+        root_path = _trusted_run_dir(data_dir, root)
+    except RunImageError:
+        return False
+
+    def _remove_dir(path: Path) -> None:
+        path = _trusted_run_dir(data_dir, path)
+        if _is_reparse_or_symlink(path):
+            raise RunImageError("拒绝删除重解析目录")
+        with os.scandir(str(path)) as scan:
+            entries = list(scan)
+        for entry in entries:
+            p = Path(entry.path)
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            attrs = getattr(st, "st_file_attributes", 0)
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or (attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+                or _is_reparse_or_symlink(p)
+            ):
+                # Never follow or recurse into a reparse entry; leave it in place.
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                _remove_dir(p)
+            elif stat.S_ISREG(st.st_mode):
+                _trusted_run_dir(data_dir, p.parent)
+                os.unlink(str(p))
+            else:
+                continue
+        _trusted_run_dir(data_dir, path)
+        if _is_reparse_or_symlink(path):
+            raise RunImageError("目录在清理前被替换为重解析点")
+        os.rmdir(str(path))
+
+    try:
+        _remove_dir(root_path)
+        return True
+    except (OSError, RunImageError):
+        return False
+
+
 def prune_stale_run_images(data_dir: Path, *, now: float | None = None) -> int:
     try:
         root = _trusted_run_dir(data_dir)
@@ -118,10 +171,8 @@ def prune_stale_run_images(data_dir: Path, *, now: float | None = None) -> int:
                 if _is_reparse_or_symlink(child):
                     continue
                 if child.is_dir() and child.stat().st_mtime < cutoff:
-                    # Validate stale child path chain before recursive delete.
-                    _trusted_run_dir(data_dir, child)
-                    shutil.rmtree(child, ignore_errors=True)
-                    removed += 1
+                    if _safe_remove_tree(child, data_dir):
+                        removed += 1
             except (OSError, RunImageError):
                 continue
     except OSError:
@@ -173,16 +224,16 @@ def cleanup_run_image_dir(out_dir: Path | None, data_dir: Path) -> None:
         root = _trusted_run_dir(data_dir)
         target = _trusted_run_dir(data_dir, out_dir)
         if target != root and root in target.parents:
-            # Re-check immediately before recursive delete; refuse reparse targets.
+            # Re-check immediately before delete; _safe_remove_tree never descends into reparse.
             if _is_reparse_or_symlink(target):
                 return
-            shutil.rmtree(target, ignore_errors=True)
-            try:
-                parent = target.parent
-                if parent != root and parent.is_dir() and not _is_reparse_or_symlink(parent) and not any(parent.iterdir()):
-                    parent.rmdir()
-            except OSError:
-                pass
+            if _safe_remove_tree(target, data_dir):
+                try:
+                    parent = target.parent
+                    if parent != root and parent.is_dir() and not _is_reparse_or_symlink(parent) and not any(parent.iterdir()):
+                        parent.rmdir()
+                except OSError:
+                    pass
     except (OSError, RunImageError):
         pass
 
@@ -200,11 +251,11 @@ def build_image_protocol(out_dir: Path) -> str:
 
 
 def validate_image_filename(raw: str) -> str:
-    name = str(raw or "").strip()
+    name = str(raw or "")
     if not name or len(name) > 160:
         raise RunImageError("文件名长度无效")
-    if name in (".", "..") or name.endswith((" ", ".")):
-        raise RunImageError("文件名无效")
+    if name != name.strip() or name in (".", "..") or name.endswith((" ", ".")):
+        raise RunImageError("文件名无效（不允许首尾空白或结尾点）")
     if any(ch in _INVALID_NAME_CHARS or ord(ch) < 32 or ord(ch) == 127 for ch in name):
         raise RunImageError("仅允许单层文件名，禁止路径分隔符/ADS/设备路径")
     if name.startswith("\\\\") or name.startswith("//"):
@@ -252,7 +303,7 @@ def extract_image_markers(text: str) -> tuple[str, list[str], list[str]]:
             # Marker-looking malformed lines are ignored as text; only valid exclusive lines parse.
             out_lines.append(line)
             continue
-        raw_name = m.group(1).strip()
+        raw_name = m.group(1)
         try:
             names.append(validate_image_filename(raw_name))
         except RunImageError as exc:
