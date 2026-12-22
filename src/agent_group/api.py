@@ -241,7 +241,7 @@ def create_app(
         return data
 
     def _remote_safe_group(g) -> dict[str, Any]:
-        data = g.model_dump()
+        data = g if isinstance(g, dict) else g.model_dump()
         allowed = (
             "id", "name", "announcement", "read_only", "trigger_mode", "access_mode",
             "max_relay_hops", "relay_hop_offset", "paused", "pause_reason",
@@ -254,7 +254,7 @@ def create_app(
         return {k: data[k] for k in allowed if k in data}
 
     def _remote_safe_member(view) -> dict[str, Any]:
-        data = view.model_dump()
+        data = view if isinstance(view, dict) else view.model_dump()
         allowed = (
             "id", "display_name", "group_title", "adapter_type", "harness",
             "color", "avatar_text", "avatar_url", "enabled", "timeout_sec",
@@ -262,6 +262,10 @@ def create_app(
             "effective_enabled", "runtime_status", "active_run_id",
             "unread_count", "context_mode", "session_epoch", "turn_count",
         )
+        if data.get("removed") or data.get("deleted"):
+            safe_removed = {k: data[k] for k in ("id", "group_id") if k in data}
+            safe_removed["removed" if data.get("removed") else "deleted"] = True
+            return safe_removed
         return {k: data[k] for k in allowed if k in data}
 
     def _sanitize_remote_payload(value: Any) -> Any:
@@ -285,6 +289,8 @@ def create_app(
             for k, v in value.items():
                 if k in ("storage_path", "thumb_path") and isinstance(v, str):
                     out_dict[k] = ""
+                elif k in ("workspace_path", "role_prompt", "role_override", "effective_role_prompt", "api_base", "api_key_env"):
+                    continue
                 else:
                     out_dict[k] = _sanitize_remote_payload(v)
             return out_dict
@@ -1215,7 +1221,12 @@ def create_app(
         att = _require_attachment_access(request, att_id)
         if not att:
             raise HTTPException(404, "附件不存在")
-        return att.model_dump()
+        if is_local_request(request):
+            return att.model_dump()
+        safe = _remote_safe_attachment(att.model_dump())
+        if safe is None:
+            raise HTTPException(404, "附件不存在")
+        return safe
 
     @app.post("/api/files/{att_id}/reparse")
     async def reparse_file(att_id: str, request: Request):
@@ -1610,9 +1621,12 @@ def create_app(
             raise HTTPException(404, "群聊不存在")
         if not is_local_request(request):
             bundle = dict(bundle)
-            grp = dict(bundle.get("group") or {})
-            grp["workspace_path"] = ""
-            bundle["group"] = grp
+            bundle["group"] = _remote_safe_group(bundle.get("group") or {})
+            bundle["members"] = [
+                _remote_safe_member(m) for m in bundle.get("members", [])
+            ]
+            # Runs are not part of remote image viewing; omit prompts/diagnostics entirely.
+            bundle["runs"] = []
         safe_name = bundle["group"]["id"]
         if format == "json":
             return PlainTextResponse(
@@ -1691,7 +1705,18 @@ def create_app(
                             live_groups = set(live.group_ids)
                         if evt.group_id not in live_groups:
                             continue
-                        safe_data = _sanitize_remote_payload(evt.data)
+                        if evt.event not in {
+                            "message", "message_updated", "message_deleted",
+                            "file_added", "file_deleted", "group_updated", "member_updated",
+                        }:
+                            # Remote SSE only receives read-view data events, never run/session internals.
+                            continue
+                        if evt.event == "group_updated":
+                            safe_data = _remote_safe_group(evt.data)
+                        elif evt.event == "member_updated":
+                            safe_data = _remote_safe_member(evt.data)
+                        else:
+                            safe_data = _sanitize_remote_payload(evt.data)
                         yield BusEvent(evt.event, safe_data, evt.group_id).to_sse()
                         continue
                     yield evt.to_sse()

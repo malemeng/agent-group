@@ -554,6 +554,24 @@ async def test_sse_revalidates_remote_session_on_every_event_and_exchange_rate_l
     assert "secret-local" not in chunk and "C:\\\\secret-local" not in chunk
     assert "/api/files/a1/thumb" in chunk and "C:\\\\files" not in chunk
 
+    # group_updated/member_updated use DTO whitelists; run_updated is not pushed to remote.
+    await app.state.bus.publish("group_updated", {
+        "id": gid, "name": "SSE鉴权群", "workspace_path": "C:\\ws-secret-path", "paused": False,
+    }, group_id=gid)
+    g_chunk = await asyncio.wait_for(it.__anext__(), timeout=1.0)
+    assert "group_updated" in g_chunk and "workspace_path" not in g_chunk and "ws-secret-path" not in g_chunk
+    await app.state.bus.publish("member_updated", {
+        "id": "agy", "display_name": "Gemini", "role_prompt": "SECRET_ROLE",
+        "effective_role_prompt": "SECRET_EFF_ROLE", "api_base": "http://secret-api", "api_key_env": "SECRET_ENV",
+    }, group_id=gid)
+    m_chunk = await asyncio.wait_for(it.__anext__(), timeout=1.0)
+    assert "member_updated" in m_chunk and "SECRET_ROLE" not in m_chunk
+    assert "SECRET_EFF_ROLE" not in m_chunk and "secret-api" not in m_chunk and "SECRET_ENV" not in m_chunk
+    await app.state.bus.publish("run_updated", {"id": "run1", "prompt_text": "SECRET_RUN"}, group_id=gid)
+    await app.state.bus.publish("message", {"id": 3, "content": "after-run"}, group_id=gid)
+    after_run = await asyncio.wait_for(it.__anext__(), timeout=1.0)
+    assert "after-run" in after_run and "run_updated" not in after_run and "SECRET_RUN" not in after_run
+
     # Revoke session while stream is idle: heartbeat revalidation must close it
     # without waiting for another published event.
     mgr.revoke(token)
@@ -567,7 +585,7 @@ def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path
     app = create_app(settings, adapters={})
     store = app.state.store
     pipe = app.state.files
-    g1 = store.create_group(GroupCreate(name="远程图群一")).id
+    g1 = store.create_group(GroupCreate(name="远程图群一", workspace_path=str(tmp_path / "ws-secret"))).id
     g2 = store.create_group(GroupCreate(name="远程图群二")).id
     a1 = pipe.ingest_upload(g1, "ok.png", _png_bytes())
     store.create_attachment(a1)
@@ -656,11 +674,24 @@ def test_remote_attachment_auth_pairing_group_scope_and_local_ref_block(tmp_path
         assert "storage_path" not in export_body and "extracted_text" not in export_body
         assert "SECRET-EXTRACTED-TEXT" not in export_body
         assert str(local_file) not in export_body and ref.id not in export_body
+        assert "ws-secret" not in export_body
+        assert "role_prompt" not in export_body and "effective_role_prompt" not in export_body
+        assert "api_base" not in export_body and "api_key_env" not in export_body
+        assert '"runs": []' in export_body
+        for fmt in ("md", "html"):
+            eb = remote.get(f"/api/groups/{g1}/export?format={fmt}").text
+            assert "ws-secret" not in eb and "SECRET-EXTRACTED-TEXT" not in eb
         assert remote.get(f"/api/groups/{g1}/runs").status_code == 404, "default-deny closes runs for remote"
         assert remote.get(f"/api/runs/anything").status_code == 404
         assert remote.get(f"/api/files/{a1.id}/download").status_code == 200
         assert remote.get(f"/api/files/{a1.id}/thumb").status_code == 200
-        assert remote.get(f"/api/files/{a1.id}/preview").status_code == 200
+        preview_remote = remote.get(f"/api/files/{a1.id}/preview").json()
+        assert preview_remote["id"] == a1.id
+        assert "storage_path" not in preview_remote
+        assert preview_remote.get("thumb_path") == f"/api/files/{a1.id}/thumb"
+        assert "extracted_text" not in preview_remote and "extracted_meta" not in preview_remote
+        preview_local = local.get(f"/api/files/{a1.id}/preview").json()
+        assert preview_local.get("storage_path"), "local preview keeps full attachment DTO"
         # local_ref and other-group attachments/history/export forbidden even for authenticated session.
         assert remote.get(f"/api/files/{ref.id}/download").status_code == 404
         assert remote.get(f"/api/files/{ref.id}/preview").status_code == 404
