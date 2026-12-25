@@ -1088,6 +1088,23 @@
   let pendingUnmentioned = null;
   const autoSentAt = new Map(); // per-group last auto-send timestamp (typing heartbeat window)
   let lastTypingPingAt = 0;
+  const speechPrefs = new Map();
+  let speechSeq = 0;
+  async function finishSpeech(gid) {
+    if (state.speechFinishing || autoHintBlocked()) return;
+    state.speechFinishing = true;
+    ++speechSeq;
+    clearTimeout(autoHintTimer);
+    try {
+      await Promise.all([...(state.burstPosts?.get(gid) || [])]);
+      if (gid !== loadedGroupId || gid !== state.currentGroupId || pendingGroupId) return;
+      await api(`/api/groups/${gid}/speech-window`,{method:"POST",body:JSON.stringify({finish:true})});
+    } catch(err) { showToast(err.message,"error"); }
+    finally {
+      state.speechFinishing = false;
+      if (gid === loadedGroupId) { await refreshAutoHint(gid); focusGroupComposer(); }
+    }
+  }
 
   function autoHintBlocked() {
     const reason = state.currentGroup?.pause_reason;
@@ -1096,7 +1113,10 @@
 
   function setAutoHint(visible) {
     const el = $("autoBatchHint");
-    if (el) el.hidden = !visible;
+    if (el) {
+      el.hidden = !visible;
+      el.textContent = speechPrefs.get(state.currentGroupId)===0 ? "连发中 · 空回车让 AI 回复" : "等你补充… 空回车立即回复";
+    }
   }
 
   async function refreshAutoHint(groupId) {
@@ -1108,9 +1128,12 @@
       setAutoHint(false);
       return;
     }
+    const seq=++speechSeq;
     let res;
     try {
       res = await api(`/api/groups/${groupId}/pending-dispatch`);
+      if (seq !== speechSeq || state.currentGroupId!==groupId) return;
+      if (res?.wait_seconds != null) { speechPrefs.set(groupId,res.wait_seconds); }
     } catch {
       if (state.currentGroupId === groupId) setAutoHint(false);
       return;
@@ -1121,6 +1144,7 @@
       return;
     }
     const pendingAuto = Number(res?.auto_count || 0) > 0;
+    if (!pendingAuto) autoSentAt.delete(groupId);
     setAutoHint(pendingAuto);
     if (pendingAuto) {
       autoHintTimer = setTimeout(() => refreshAutoHint(groupId), 1200);
@@ -1149,6 +1173,7 @@
 
   function noteAutoPending(groupId) {
     autoSentAt.set(groupId, Date.now());
+    if (state.currentGroupId === groupId) ++speechSeq;
     if (state.currentGroupId !== groupId) return;
     if (autoHintBlocked()) {
       setAutoHint(false);
@@ -1162,8 +1187,8 @@
   function sendTypingPing() {
     const gid = state.currentGroupId;
     if (!gid || pendingGroupId || loadedGroupId !== gid) return;
-    // Only extend a window that could still be open (max wait is 6s from the group's send).
-    if (Date.now() - (autoSentAt.get(gid) || 0) > 6500) return;
+    // Keep the window open while composing the next sentence.
+    if (speechPrefs.get(gid)===0 || Date.now() - (autoSentAt.get(gid) || 0) > 121000) return;
     const now = Date.now();
     if (now - lastTypingPingAt < 1000) return;
     lastTypingPingAt = now;
@@ -3116,7 +3141,11 @@
     const content = rawValue.trim();
     const prevPending = state.pendingAttachments;
     const attachment_ids = prevPending.map((a) => a.id);
-    if (!content && !attachment_ids.length) return;
+    if (!content && !attachment_ids.length) {
+      if (typeof finishSpeech==="function" && speechPrefs.has(targetGroupId) &&
+          (!$("autoBatchHint").hidden || state.burstPosts?.get(targetGroupId)?.size)) await finishSpeech(targetGroupId);
+      return;
+    }
     const prevReply = state.replyTo;
     const reply_to_id = prevReply?.id || null;
     const hasMention = hasAnyMention(content);
@@ -3131,10 +3160,15 @@
     closeComposerMenus();
     let res;
     try {
-      res = await api(`/api/groups/${targetGroupId}/messages`, {
+      state.burstPosts ??= new Map();
+      if (!state.burstPosts.has(targetGroupId)) state.burstPosts.set(targetGroupId,new Set());
+      const pending = state.burstPosts.get(targetGroupId);
+      const post = api(`/api/groups/${targetGroupId}/messages`, {
         method: "POST",
         body: JSON.stringify({ sender_id: "user", sender_type: "human", content, reply_to_id, attachment_ids, auto_dispatch: true }),
       });
+      pending.add(post);
+      try { res = await post; } finally { pending.delete(post); }
     } catch (err) {
       const live = state.currentGroupId === targetGroupId && loadedGroupId === targetGroupId;
       const draft = live ? liveDraft() : savedDraft(targetGroupId);
@@ -3149,7 +3183,7 @@
     reportPostWarning(res);
     if (res?.dispatch_error) return;
     // Messages are visible immediately; the server merges this burst and wakes agents after
-    // a short quiet window. Only a plain text hint is shown — no buttons, no locks.
+    // the selected quiet window. The existing empty send action finishes a burst.
     const deferredAuto = !!(res?.deferred || res?.auto_dispatch);
     if (deferredAuto) noteAutoPending(targetGroupId);
     if (hasMention) pendingUnmentioned = null;
@@ -5087,6 +5121,7 @@
   function openGroupSettings(focusFieldId = null) {
     const g = state.currentGroup;
     if (!g) return;
+    const speechSeconds = speechPrefs.get(g.id) ?? g.wait_seconds;
     const prevAvatarUrl = g.avatar_url || null;
     const prevAdminId = g.admin_member_id || null;
     const prevAdminMode = g.admin_mode || "proactive";
@@ -5149,7 +5184,22 @@
           <option value="off" ${g.rp_mode === "off" ? "selected" : ""}>严肃工程（关闭角色口癖）</option>
         </select>
       </div>
+      <div class="form-field">
+        <label for="gsSpeech">连发等待时间 · 仅本会话</label>
+        <select id="gsSpeech" ${speechSeconds == null ? "disabled" : ""}>
+          ${[2,5,10,20,30,0].map(s=>`<option value="${s}" ${s===speechSeconds?"selected":""}>${s?s+" 秒":"等我说完（手动）"}</option>`).join("")}
+        </select>
+        <small style="color:var(--text-muted)">${speechSeconds==null ? "请重启服务后设置。" : "每发一句重新计时，自动模式最长等 2 分钟。选「等我说完」后，输入框留空按回车或点发送才回复。"}</small>
+      </div>
       <div class="form-field"><label>自动接力轮数上限</label><input id="gsHops" type="number" min="1" max="50" value="${g.max_relay_hops}" /></div>
+      <div class="form-field">
+        <label for="gsAutoExtend">达到上限后自动续轮 · 仅本会话</label>
+        <select id="gsAutoExtend" ${g.auto_extend_limit == null ? "disabled" : ""}>
+          ${[0,1,2,3].map(n => `<option value="${n}" ${n === (g.auto_extend_limit || 0) ? "selected" : ""}>${n ? "最多续 "+n+" 次" : "关闭（手动继续）"}</option>`).join("")}
+        </select>
+        <small style="color:var(--text-muted)">${g.auto_extend_limit == null ? "请先重启后台服务。" :
+          "普通接力每次 +6 轮，每条新对话链单独计数；长程目标每次 +60 轮，每个目标单独计数。会额外使用模型额度。当前已续：接力 "+g.relay_extensions+" 次，目标 "+g.goal_extensions+" 次。"}</small>
+      </div>
       <div class="modal-form-error" id="gsErr" hidden></div>
       <div class="modal-actions" style="justify-content:space-between">
         <button class="btn-danger" id="gsDel">删除群聊</button>
@@ -5254,7 +5304,15 @@
           access_mode: $("gsAccessMode").value,
           rp_mode: $("gsRp").value,
           max_relay_hops: Number($("gsHops").value) || 6,
+          ...($("gsAutoExtend").disabled ? {} : {auto_extend_limit:Number($("gsAutoExtend").value)}),
         };
+        const waitControl = $("gsSpeech");
+        if (!waitControl.disabled && Number(waitControl.value)!==speechSeconds) {
+          const seconds = Number(waitControl.value);
+          await api(`/api/groups/${g.id}/speech-window`, {method:"POST",body:JSON.stringify({seconds})});
+          speechPrefs.set(g.id,seconds);
+          refreshAutoHint(g.id);
+        }
         if (avatarDirty && !pendingAvatarFile) {
           patchBody.avatar_url = selectedAvatarUrl || "";
         }

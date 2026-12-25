@@ -170,7 +170,7 @@ def test_deferred_batch_dispatch_union_mentions_idempotent_and_pause_block(tmp_p
             ids.append(body["message"]["id"])
         assert store.list_runs(gid) == []
         assert client.get(f"/api/groups/{gid}/pending-dispatch").json() == {
-            "message_ids": ids, "count": 5, "auto_count": 0,
+            "message_ids": ids, "count": 5, "auto_count": 0, "wait_seconds": 10,
         }
 
         res = client.post(f"/api/groups/{gid}/dispatch-pending").json()

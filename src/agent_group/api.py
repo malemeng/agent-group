@@ -44,7 +44,7 @@ from .models import (
 )
 from .remote_auth import COOKIE_NAME, RemoteAuthManager, is_local_request
 from .router import parse_mentions
-from .scheduler import GroupScheduler
+from .scheduler import AUTO_FLUSH_ERROR, GroupScheduler
 from .store import DuplicateMemberError, GroupStore
 from .vault import (
     VaultAuthError,
@@ -224,7 +224,7 @@ def create_app(
             await scheduler.close_compactions()
             store.close()
 
-    app = FastAPI(title="agent-group", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="agent-group", version="0.5.0", lifespan=lifespan)
     app.state.settings = cfg
     app.state.run_due_schedules = run_due_schedules
     app.state.store = store
@@ -477,7 +477,7 @@ def create_app(
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "version": "0.4.0"}
+        return {"ok": True, "version": "0.5.0"}
 
     @app.get("/api/health/adapters")
     async def adapters_health():
@@ -649,7 +649,7 @@ def create_app(
         if not g:
             raise HTTPException(404, "群聊不存在")
         _require_group_access(request, group_id)
-        return g.model_dump() if is_local_request(request) else _remote_safe_group(g)
+        return {**g.model_dump(), "wait_seconds":scheduler.speech_window(group_id)} if is_local_request(request) else _remote_safe_group(g)
 
     @app.patch("/api/groups/{group_id}")
     async def update_group(group_id: str, patch: GroupUpdate, request: Request):
@@ -871,7 +871,25 @@ def create_app(
             raise HTTPException(404, "群聊不存在")
         pending = store.list_pending_deferred(group_id)
         auto_count = sum(1 for m in pending if isinstance(m.metadata, dict) and m.metadata.get("auto_dispatch"))
-        return {"message_ids": [m.id for m in pending], "count": len(pending), "auto_count": auto_count}
+        return {"message_ids": [m.id for m in pending], "count": len(pending), "auto_count": auto_count,
+                "wait_seconds": scheduler.speech_window(group_id)}
+
+    @app.post("/api/groups/{group_id}/speech-window")
+    async def speech_window(group_id: str, request: Request, body: dict):
+        require_thread_access(request, group_id)
+        if body == {"finish": True}:
+            g = store.get_group(group_id)
+            if g.pause_reason in ("manual","goal_paused"):
+                raise HTTPException(409,"会话已暂停，请先恢复")
+            runs = await scheduler.update_speech_window(group_id, None)
+            if runs is AUTO_FLUSH_ERROR:
+                raise HTTPException(503, "合并发言失败，请稍后重试")
+            return {"ok":True, "runs":len(runs or [])}
+        seconds = body.get("seconds")
+        if type(seconds) is not int or seconds not in (0,2,5,10,20,30):
+            raise HTTPException(422, "不支持的连发等待时间")
+        await scheduler.update_speech_window(group_id, seconds)
+        return {"ok":True, "wait_seconds":seconds}
 
     @app.post("/api/groups/{group_id}/typing")
     async def typing_ping(group_id: str):
@@ -1423,6 +1441,10 @@ def create_app(
         auto = bool(payload.auto_dispatch)
         if auto and (payload.sender_type != "human" or payload.msg_type != "chat"):
             raise HTTPException(400, "Only human chat messages can use auto_dispatch")
+        # Direct owner controls are not part of a spoken paragraph.
+        if (auto and group.admin_member_id and payload.sender_id == "user"
+                and content.split()[0] in ("/进度","/停止","/优先","/延后","/转交","/清队","/重试")):
+            auto = False
         defer = payload.defer_dispatch or auto
         if defer and (payload.sender_type != "human" or payload.msg_type != "chat"):
             raise HTTPException(400, "Only human chat messages can be deferred")

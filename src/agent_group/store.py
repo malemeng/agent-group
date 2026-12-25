@@ -126,6 +126,9 @@ CREATE TABLE IF NOT EXISTS groups (
     access_mode TEXT NOT NULL DEFAULT 'readonly',
     max_relay_hops INTEGER NOT NULL DEFAULT 6,
     relay_hop_offset INTEGER NOT NULL DEFAULT 0,
+    auto_extend_limit INTEGER NOT NULL DEFAULT 0,
+    relay_extensions INTEGER NOT NULL DEFAULT 0,
+    goal_extensions INTEGER NOT NULL DEFAULT 0,
     paused INTEGER NOT NULL DEFAULT 0,
     paused_trigger_msg_id INTEGER,
     rp_mode TEXT NOT NULL DEFAULT 'light',
@@ -404,6 +407,9 @@ class GroupStore:
                 ("goal_nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("pending_action_json", "TEXT"),
                 ("admin_converged", "INTEGER NOT NULL DEFAULT 0"),
+                ("auto_extend_limit", "INTEGER NOT NULL DEFAULT 0"),
+                ("relay_extensions", "INTEGER NOT NULL DEFAULT 0"),
+                ("goal_extensions", "INTEGER NOT NULL DEFAULT 0"),
             ],
             "members": [
                 ("group_title", "TEXT NOT NULL DEFAULT '群友'"),
@@ -872,6 +878,9 @@ class GroupStore:
             access_mode=access_mode,
             max_relay_hops=int(row["max_relay_hops"]),
             relay_hop_offset=int(row["relay_hop_offset"]),
+            auto_extend_limit=int(row["auto_extend_limit"]),
+            relay_extensions=int(row["relay_extensions"]),
+            goal_extensions=int(row["goal_extensions"]),
             paused=bool(row["paused"]),
             paused_trigger_msg_id=(
                 int(row["paused_trigger_msg_id"])
@@ -1233,7 +1242,7 @@ class GroupStore:
                 """
                 UPDATE groups
                 SET name=?, announcement=?, workspace_path=?, read_only=?, trigger_mode=?, access_mode=?,
-                    max_relay_hops=?, paused=?, rp_mode=?,
+                    max_relay_hops=?, paused=?, rp_mode=?, auto_extend_limit=COALESCE(?, auto_extend_limit),
                     paused_trigger_msg_id=CASE WHEN ? THEN NULL ELSE paused_trigger_msg_id END,
                     summary_upto_msg_id=CASE WHEN ? IS NULL OR summary=? THEN summary_upto_msg_id ELSE COALESCE((SELECT CAST(value AS INTEGER) FROM kv_settings WHERE key='context-floor:'||groups.id),0) END,
                     summary=COALESCE(?, summary),
@@ -1250,6 +1259,7 @@ class GroupStore:
                     max_relay_hops,
                     1 if paused else 0,
                     rp_mode,
+                    fields.get("auto_extend_limit"),
                     clear_paused_trigger,
                     fields.get("summary"), summary, fields.get("summary"),
                     avatar_url,
@@ -1266,6 +1276,27 @@ class GroupStore:
                     WHERE id<>? AND (id=? OR id IN (SELECT id FROM conversations WHERE root=?))""",
                     (group_id,group_id,root,root))
         return self.get_group(group_id)
+
+    def try_auto_extend(self, group: Group, *, goal: bool, next_hop: int) -> Group | None:
+        """Spend at most one extension per observed cap, even across SQLite connections."""
+        with self._tx() as conn:
+            if goal:
+                cur = conn.execute("""UPDATE groups SET goal_max_rounds=MIN(2000,goal_max_rounds+60),
+                    goal_extensions=goal_extensions+1, updated_at=?
+                    WHERE id=? AND paused=0 AND paused_trigger_msg_id IS NULL AND pending_action_json IS NULL
+                    AND goal_status='running' AND goal_epoch=? AND goal_max_rounds=?
+                    AND goal_round>=goal_max_rounds AND goal_max_rounds<2000
+                    AND goal_extensions<auto_extend_limit AND auto_extend_limit BETWEEN 1 AND 3""",
+                    (utc_now(), group.id, group.goal_epoch, group.goal_max_rounds))
+            else:
+                cur = conn.execute("""UPDATE groups SET relay_hop_offset=relay_hop_offset+6,
+                    relay_extensions=relay_extensions+1, updated_at=?
+                    WHERE id=? AND paused=0 AND paused_trigger_msg_id IS NULL AND pending_action_json IS NULL
+                    AND goal_status IN ('idle','done') AND goal_epoch=? AND max_relay_hops=? AND relay_hop_offset=?
+                    AND max_relay_hops+relay_hop_offset+1=?
+                    AND relay_extensions<auto_extend_limit AND auto_extend_limit BETWEEN 1 AND 3""",
+                    (utc_now(), group.id, group.goal_epoch, group.max_relay_hops, group.relay_hop_offset,next_hop))
+            return self.get_group(group.id) if cur.rowcount else None
 
     def pause_group_for_hop_limit(self, group_id: str, trigger_msg_id: int) -> bool:
         """Atomically pause group on hop limit; returns False if already paused."""
@@ -1374,7 +1405,7 @@ class GroupStore:
         # Hop-limit pauses are already lifted above. A human reply to a
         # waiting goal starts a chain; notes during other pauses do not.
         conn.execute(
-            """UPDATE groups SET relay_hop_offset=0
+            """UPDATE groups SET relay_hop_offset=0, relay_extensions=0
                WHERE id=? AND (paused=0 OR goal_status='waiting_user')""",
             (group_id,),
         )
@@ -1414,6 +1445,7 @@ class GroupStore:
                     goal_summary = '',
                     admin_member_id = ?,
                     goal_epoch = goal_epoch + 1,
+                    goal_extensions = 0, relay_extensions = 0,
                     goal_nudge_count = 0,
                     admin_converged = 0,
                     pending_action_json = NULL,
@@ -2133,6 +2165,7 @@ class GroupStore:
             conn.execute("""UPDATE groups SET summary='', summary_upto_msg_id=?, active_goal=NULL,
                 goal_status='idle', goal_summary='', goal_round=0, goal_nudge_count=0,
                 goal_epoch=goal_epoch+1, pending_action_json=NULL, admin_converged=0,
+                goal_extensions=0, relay_extensions=0,
                 paused_trigger_msg_id=NULL, relay_hop_offset=0, updated_at=? WHERE id=?""",
                 (marker, now, group_id))
             return marker
@@ -2669,6 +2702,23 @@ class GroupStore:
         with self._lock:
             row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             return self._row_to_run(row) if row else None
+
+    def recent_failed_jobs(self, group_id: str) -> list[tuple]:
+        with self._lock:
+            return [tuple(r) for r in self._conn.execute(
+                """SELECT id,member_id,status,trigger_msg_id FROM runs
+                   WHERE group_id=? AND trigger_msg_id>? AND status IN ('failed','timeout')
+                   ORDER BY rowid DESC LIMIT 5""",
+                (group_id,self.context_floor(group_id)),
+            )]
+
+    def has_live_successor(self, group_id: str, run_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                """SELECT 1 FROM runs WHERE group_id=? AND retry_of_run_id=?
+                   AND status IN ('queued','running','succeeded') LIMIT 1""",
+                (group_id,run_id),
+            ).fetchone() is not None
 
     def find_active_run(self, group_id: str, member_id: str, trigger_msg_id: int | None) -> RunRecord | None:
         """Return an active (queued or running) run for the same group, member, and trigger message."""

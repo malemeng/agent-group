@@ -155,6 +155,13 @@ def _build_nl_actions_protocol() -> str:
         "【自然语言指令执行协议｜nl_actions_v1】\n"
         "当群主明确要求执行群管理/目标/成员/配置操作时，请在回复末尾附上一行或多行 `[[ACTION: {...}]]` JSON 指令；系统会自动剥离标签并执行（闲聊或仅咨询时严禁输出）：\n"
         "- 目标：`goal_start`(goal,max_rounds=120)｜`goal_pause`｜`goal_resume`｜`goal_extend`(add_rounds=60)｜`goal_done`｜`goal_clear`\n"
+        '- 停止执行：停止单人 [[ACTION: {"op":"stop_member","member_id":"成员id"}]]；多人 [[ACTION: {"op":"stop_members","member_ids":["成员1","成员2"]}]]；全部其他成员 [[ACTION: {"op":"stop_all"}]]。\n'
+        "- 仅在群主明确要求停止时使用。只影响本会话正在执行和排队的成员任务，不含你自己。不要用 @ 喊停、不要把暂停接力当作取消。"
+        "停止指令单独回复，不再派单；实际停止以系统回执为准。目标不明确时先询问，不得扩大到全员。\n"
+        "- 任务管理：progress 查看当前真实状态；retry_task(run_id) 重试失败任务；handoff(run_id,member_id,note) 先停后交接，note 写已核实成果和剩余事项；"
+        "prioritize(run_id,priority=high/normal/low) 调整排队顺序；clear_queue(member_id) 只清排队任务。"
+        "任务编号来自本会话的 run- 开头记录，无法唯一判断时先查询。只有群主明确要求才执行，不要重复已完成的写入。"
+        "管理操作用 ACTION 单独回复，不要同时 @ 人；讨论停止按钮、否定或引用不是停工命令。\n"
         "- 协作：`start_roundtable`(topic?,member_ids?,rounds=1)｜`summarize_group`(member_id?)｜`search_messages`(query)｜`pause_relay`(paused)｜`continue_relay`(add_hops=6)\n"
         "- 群配置：`update_group`(name?,announcement?,workspace_path?,rp_mode?,trigger_mode?,max_relay_hops?)｜`set_access_mode`(access_mode: readonly/workspace_write/full_access)｜`set_admin`(member_id,admin_mode?)\n"
         "- 成员：`add_member_to_group`(member_id)｜`remove_member_from_group`(member_id)｜`set_member_model`(member_id,model,scope=\"group\"|\"global\")｜`set_member_title`(member_id,title)｜`set_member_role`(member_id,role_prompt)｜`reset_member_session`(member_id)\n"
@@ -241,6 +248,9 @@ def compute_header_hash(
         "goal_can_auto_start": bool(is_admin and getattr(group, "goal_status", "idle") in ("idle", "done")),
         "nl_actions_v1": bool(is_admin),
     }
+    if is_admin:
+        payload["member_stop_v1"] = True
+        payload["management_channel_v1"] = True
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 

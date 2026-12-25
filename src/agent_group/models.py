@@ -59,6 +59,9 @@ class Group(BaseModel):
     access_mode: AccessMode = "readonly"
     max_relay_hops: int = 6
     relay_hop_offset: int = 0  # increased by "+6" continue action
+    auto_extend_limit: int = 0
+    relay_extensions: int = 0
+    goal_extensions: int = 0
     paused: bool = False
     paused_trigger_msg_id: int | None = None
     relay_hop: int = 0  # derived: max hop reached in the current relay chain
@@ -110,6 +113,7 @@ class GroupCreate(BaseModel):
 
 
 class GroupUpdate(BaseModel):
+    auto_extend_limit: StrictInt | None = Field(default=None, ge=0, le=3)
     name: str | None = Field(default=None, min_length=1, max_length=120)
     announcement: str | None = None
     workspace_path: str | None = None

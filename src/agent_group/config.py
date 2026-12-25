@@ -65,8 +65,8 @@ class AppSettings:
     auto_compact_enabled: bool = True
     # "Natural conversation" auto-batching: wait for a quiet window after each human
     # message, extend while the user is actively typing, but never hold longer than the cap.
-    auto_debounce_ms: int = 2000
-    auto_max_wait_ms: int = 6000
+    auto_debounce_ms: int = 10000
+    auto_max_wait_ms: int = 120000
     typing_hold_ms: int = 1200
     summary_char_budget: int = 24000
     summary_message_budget: int = 50

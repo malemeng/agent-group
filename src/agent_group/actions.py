@@ -61,6 +61,21 @@ _ADMIN_MODE_LABELS = {
     "light": "轻度主持",
 }
 
+CONTROL_OPS = frozenset({"progress", "retry_task", "handoff", "prioritize", "clear_queue"})
+
+def owner_stop_intent(text: str) -> bool:
+    """Only imperative requests, not UI design, quotes, questions or negations."""
+    if not text or re.search(r"不要|不能|不许|别停|别取消|不用|不必|如何|怎么|为什么|按钮|功能|指令|接口|代码|示例|测试用例|报错|[?“”「」\x60？]", text):
+        return False
+    text = re.sub(r"@[A-Za-z0-9_.-]+", " 成员 ", text)
+    text = re.sub(r"\s+", "", text).strip("，。！!,")
+    return bool(re.fullmatch(
+        r"(?:请|麻烦|你|帮我|群主|管理员|先|让|叫|通知|把|将|给|现在|立即|马上|都|全部|所有|其他|这|那|两|个|群友|人|员工|他们|大家|成员|任务|当前|运行中|正在|排队|的|和|及|[、，,]|[a-zA-Z0-9_.-]){0,80}"
+        r"(?:停下来?|停一下|先停|停|停止|取消|打断|终止|别再跑)"
+        r"(?:所有|其它|其他|这个|本轮|当前|它|他们|成员|和|及|、|的|执行|工作|运行|任务|发言|排队|中|了|吧|一下|[a-zA-Z0-9_.-]){0,50}", text))
+
+STOP_OPS = frozenset({"stop_member", "stop_members", "stop_all"})
+
 ALLOWLISTED_OPS = frozenset(
     {
         # Goal
@@ -74,6 +89,8 @@ ALLOWLISTED_OPS = frozenset(
         "start_roundtable",
         "summarize_group",
         "search_messages",
+        *STOP_OPS,
+        *CONTROL_OPS,
         "pause_relay",
         "continue_relay",
         # Group config
@@ -412,6 +429,34 @@ async def execute_actions(
             outcomes.append(_outcome(op or "unknown", False, "error", summary))
             continue
 
+        if op in STOP_OPS or op in CONTROL_OPS:
+            text = latest_human_text.strip()
+            # Only explicit owner intent can cancel or replay a job. A model's tag
+            # alone, a quoted instruction or a system-generated review is not consent.
+            denied = not text or bool(re.search(r"不要|不许|不用|不必|不要再|别再重试|功能|按钮|怎么实现|示例|[？?]", text))
+            if op in STOP_OPS:
+                denied = not (owner_stop_intent(text) or text.startswith("/停止 "))
+                if op == "stop_all" and not re.search(r"所有|全部|全体|@all|大家",text,re.I):
+                    denied = True
+                targets = {x.lower() for x in re.findall(r"@([a-zA-Z0-9_-]+)", text)}
+                targets.discard(str(admin_member_id).lower())
+                targets.discard("all")
+                selected = raw_action.get("member_ids") if op=="stop_members" else [raw_action.get("member_id")]
+                if targets and (op=="stop_all" or not isinstance(selected,list) or
+                                any(_clean_member_id(mid).lower() not in targets for mid in selected)):
+                    denied = True
+            elif op == "progress":
+                denied = False
+            else:
+                pattern = {"retry_task":"重试|重跑|重新执行","handoff":"转交|改派|接手|移交",
+                           "prioritize":"优先|插队|提前|延后|置顶","clear_queue":"清队|清空排队|清理排队|清空队列"}[op]
+                denied = denied or not re.search(pattern,text)
+            if denied:
+                summary = "未确认明确的任务管理指令，未改变任务。请使用 /进度 查看任务编号后再操作。"
+                await _emit_pill(scheduler, group_id, summary, chain_id=eff_chain_id, hop=hop)
+                outcomes.append(_outcome(op, False, "error", summary))
+                continue
+
         # High-risk guard: bound to a stored pending action + human confirmation carrying its id.
         if _is_high_risk(op, raw_action):
             pending_id = str(raw_action.get("confirm_id") or "").strip()
@@ -679,6 +724,41 @@ async def _execute_single_action(
             metadata={**meta_base, "status": "executed", "query": query, "results": compact_hits},
         )
         return _outcome(op, True, "executed", summary, query=query, count=len(compact_hits), results=compact_hits)
+
+    if op in CONTROL_OPS:
+        summary = await scheduler.manage_task(group_id, admin_member_id, {**action,"op":op})
+        await _emit_pill(scheduler,group_id,summary,chain_id=chain_id,hop=hop,
+                         metadata={**meta_base,"status":"executed"})
+        return _outcome(op,True,"executed",summary)
+
+    if op in STOP_OPS:
+        group = store.get_group(group_id)
+        if not group or not admin_member_id or group.admin_member_id != admin_member_id:
+            raise ValueError("仅当前会话管理员可以停止成员任务")
+        if action.get("group_id", group_id) != group_id:
+            raise ValueError("不能跨会话停止任务")
+        ids = None
+        if op == "stop_all":
+            if set(action) - {"op", "group_id"}:
+                raise ValueError("停止指定成员请使用 stop_member 或 stop_members")
+        else:
+            raw = [action.get("member_id")] if op == "stop_member" else action.get("member_ids")
+            if not isinstance(raw, list) or not raw or not all(_clean_member_id(x) for x in raw):
+                raise ValueError("请提供需要停止的成员 ID")
+            roster = {m.id.lower(): m.id for m in store.list_group_members(group_id)}
+            ids = {roster.get(_clean_member_id(x).lower()) for x in raw}
+            if None in ids or admin_member_id in ids:
+                raise ValueError("只能停止本会话内的其他成员，请核对成员 ID")
+        requested = await scheduler.cancel_member_runs(group_id, admin_member_id, ids)
+        count = sum(len(v) for v in requested.values())
+        if count:
+            summary = f"已向 {'、'.join(requested)} 的 {count} 个任务发送停止请求，等待确认。"
+        else:
+            summary = "没有需要停止的成员任务（已结束或已请求停止）。"
+        status = "requested" if count else "idle"
+        await _emit_pill(scheduler, group_id, summary, chain_id=chain_id, hop=hop,
+                         metadata={**meta_base, "status": status, "requested": requested})
+        return _outcome(op, True, status, summary, requested=requested)
 
     if op == "pause_relay":
         paused_val = action.get("paused")
