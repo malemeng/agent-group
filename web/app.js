@@ -331,6 +331,64 @@
     return { path: p, line: /^L\d+(?:-L?\d+)?$/.test(fragment) ? fragment : "" };
   }
 
+  const sourceFile = /\.(?:py|[cm]?js|jsx|tsx?|jsonl?|ya?ml|toml|ini|xml|html|s?css|vue|svelte|c|cpp|hpp?|h|java|go|rs|cs|sql|sh|ps1|rb|php|swift|kt|dart|md|csv|tsv|rst|conf|diff|patch)$/i;
+
+  function localLink(raw, relative = false) {
+    const input = String(raw).trim();
+    if (!input || /[\x00-\x1f\x7f<>|"*?]/.test(input)) return null;
+    const uri = parseFileUri(input);
+    if (uri) return uri;
+    const pos = input.match(/(?:#L(\d{1,7})(-L?\d{1,7})?|:(\d{1,7})(?::\d{1,7})?)$/);
+    let path = pos ? input.slice(0, -pos[0].length) : input;
+    path = path.replace(/^\/(?=[a-z]:[\\/])/i, "");
+    if (relative) {
+      try { path = decodeURIComponent(path); } catch { return null; }
+    }
+    if (!/^[a-z]:[\\/]/i.test(path)) {
+      if (!relative || typeof state === "undefined" || !state.currentGroup?.workspace_path ||
+          /^(?:[\\/]|[a-z]+:)/i.test(path) || !/\.[\w]{1,10}$/.test(path)) return null;
+      path = state.currentGroup.workspace_path.replace(/[\\/]+$/, "") + "/" + path.replace(/^\.[\\/]/, "");
+    }
+    if (!/^[a-z]:[\\/]/i.test(path) || /[\x00-\x1f\x7f:<>|"*?]/.test(path.slice(2)) ||
+        path.split(/[\\/]/).includes("..")) return null;
+    return {path, line: pos ? "L" + (pos[1] || pos[3]) + (pos[2] || "") : ""};
+  }
+
+  function fileChip(info, label = "") {
+    const name = info.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || info.path;
+    const ext = name.match(/\.([a-z0-9]{1,8})$/i)?.[1]?.toLowerCase() || "";
+    const text = label && !/[\\/]/.test(label) ? label : name;
+    const line = info.line ? `<span class="md-file-line">#${esc(info.line)}</span>` : "";
+    const tone = ({pdf:"red",xlsx:"green",csv:"green",docx:"blue",pptx:"orange"})[ext] || (sourceFile.test(name) ? "code" : "plain");
+    const glyph = !ext
+      ? '<path d="M2.5 6a2 2 0 0 1 2-2h4l2 2h7v9a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1zM3 8h14"/>'
+      : tone === "code" ? '<path d="m6 6-4 4 4 4m8-8 4 4-4 4M12 3 8 17"/>'
+      : '<path d="M5 2.5h6L16 7v10.5H4v-15zM11 3v4h4"/>' +
+        (tone === "green" ? '<path d="M7 10h6v5H7zM10 10v5M7 12.5h6"/>' : '<path d="M7 10.5h6M7 13.5h4"/>');
+    return `<span class="md-file" data-tone="${esc(tone)}">
+      <button type="button" class="md-file-main" data-open-path="${esc(info.path)}" data-line="${esc(info.line || "")}" title="打开：${esc(info.path)}">
+        <svg viewBox="0 0 20 20" aria-hidden="true">${glyph}</svg><span class="file-caption">${esc(text)}</span>${line}
+      </button>
+      <span class="file-tools">
+      <button type="button" class="md-file-btn" data-reveal-path="${esc(info.path)}" aria-label="打开所在文件夹" title="📂 打开文件夹">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 15V5a1 1 0 0 1 1-1h5l2 2h7a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1ZM2 8h16"/></svg>
+      </button>
+      <button type="button" class="md-file-btn" data-copy-path="${esc(info.path)}" aria-label="复制路径" title="复制路径">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M4 13H3V4a1 1 0 0 1 1-1h9v1"/></svg>
+      </button>
+      </span>
+    </span>`;
+  }
+
+  function localFileAction(target, name, line = "") {
+    const number = Number(/^L(\d+)/.exec(line)?.[1]);
+    if (sourceFile.test(name) || (number && /\.(txt|log)$/i.test(name))) {
+      target.editor = true;
+      if (number > 0 && number <= 10000000) target.line = number;
+    }
+    return openLocal(target);
+  }
+
   // Strict allow-list for markdown targets: http/https, same-origin /api|/avatars, file:///.
   function mdClassifyUrl(rawUrl) {
     const u = String(rawUrl || "").trim().replace(/^<|>$/g, "");
@@ -348,7 +406,7 @@
       if (pathPart.split(/[\\/]/).includes("..")) return null;
       return { kind: "same", href: u };
     }
-    const file = parseFileUri(u);
+    const file = localLink(u, true);
     if (file) return { kind: "file", ...file };
     return null;
   }
@@ -363,8 +421,7 @@
     if (info.kind === "same") {
       return `<a class="md-link" href="${esc(info.href)}">${esc(text)}</a>`;
     }
-    const line = info.line ? ` <span class="md-file-line">#${esc(info.line)}</span>` : "";
-    return `<span class="md-file"><button type="button" class="md-file-main" data-open-path="${esc(info.path)}" title="打开文件：${esc(info.path)}">📄 ${esc(text)}${line}</button><button type="button" class="md-file-btn" data-reveal-path="${esc(info.path)}" title="打开所在文件夹">📂 打开文件夹</button></span>`;
+    return fileChip(info, label);
   }
 
   function mdImageHtml(alt, rawUrl) {
@@ -390,19 +447,32 @@
     let text = String(raw || "").replace(/\u0000/g, "");
     text = text.replace(/```([\w-]*)\n?([\s\S]*?)```/g, (_, lang, code) =>
       token("CODE", `<pre><button class="copy-code-btn" data-copy-idx="0">复制</button><code>${esc(code)}</code></pre>`));
-    text = text.replace(/`([^`\n]+)`/g, (_, code) => token("INLINE", `<code>${esc(code)}</code>`));
+    text = text.replace(/`([^`\n]+)`/g, (_, code) => {
+      const info = localLink(code) || (!/\s/.test(code) && /[\\/]/.test(code) ? localLink(code, true) : null);
+      return token("INLINE", info ? fileChip(info) : `<code>${esc(code)}</code>`);
+    });
     // Markdown images/links are parsed BEFORE escaping the surrounding text and protected
     // as tokens, so bold/@/newline transforms never touch URLs and code never gets parsed.
-    text = text.replace(/!\[([^\]\n]*)\]\(([^()\n]+)\)/g, (m, alt, url) => {
+    text = text.replace(/!\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (m, alt, url) => {
       const img = mdImageHtml(alt, url);
       if (img) return token("MD", img);
       const link = mdLinkHtml(alt, url);
       return token("MD", link || esc(m));
     });
-    text = text.replace(/\[([^\]\n]+)\]\(([^()\n]+)\)/g, (m, label, url) => {
+    text = text.replace(/\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (m, label, url) => {
       const link = mdLinkHtml(label, url);
       return token("MD", link || esc(m));
     });
+    // Standalone drive paths, including Chinese punctuation and source positions.
+    // A quoted path (or a single whole line) can include spaces.
+    const insertPath = (original, prefix, value) => {
+      const info = localLink(value);
+      return info ? prefix + token("MD", fileChip(info)) : original;
+    };
+    text = text.replace(/(^|[\s：:（(])["“]((?:file:\/\/\/|\/)?[a-z]:[\\/][^"”\n\x00]+)["”]/gim, insertPath);
+    text = text.replace(/^([ \t]*)((?:file:\/\/\/|\/)?[a-z]:[\\/][^<>"|?*\x00\n]+?\.[a-z0-9]{1,10}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?)[ \t]*$/gim, insertPath);
+    text = text.replace(/(^|[\s：:（(【，。])((?:file:\/\/\/|\/)?[a-z]:[\\/][^<>"|?*\x00\n:，。；、！]+?\.[a-z0-9]{1,10}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?)(?=[ \t]*(?:$|[，。；、！）】)\]]))/gim, insertPath);
+    text = text.replace(/(^|[\s：:（(【，。])((?:file:\/\/\/|\/)?[a-z]:[\\/][^\s<>"|?*\x00，。；、！）】)\]`]+?)(?=[.。,:;!?，；、！）】)\]]?(?:\s|$)|[，。；、！）】)\]])/gi, insertPath);
     text = esc(text);
     text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     text = text.replace(/(^|[\s(（])@([A-Za-z0-9_-]+)/g, `$1<span class="mention-hl">@$2</span>`);
@@ -422,8 +492,8 @@
 
   async function openLocal(target) {
     try {
-      await api("/api/local/open", { method: "POST", body: JSON.stringify(target) });
-      showToast("已打开文件", "success");
+      const result = await api("/api/local/open", { method: "POST", body: JSON.stringify(target) });
+      showToast("已打开文件" + (result?.resolved ? " · " + result.resolved.split(/[\\/]/).pop() : ""), "success");
     } catch (err) {
       showToast("打开失败：" + err.message, "error");
     }
@@ -532,7 +602,7 @@
     return `
       <details class="trace-box trace-live${hasErr ? " has-error" : ""}" data-trace-run-id="${esc(runId)}"${isOpen ? " open" : ""}>
         <summary class="trace-summary">${renderLiveTraceSummaryHtml(trace)}</summary>
-        <div class="trace-list">${renderTraceStepsHtml(trace)}</div>
+        <div class="trace-list">${isOpen ? renderTraceStepsHtml(trace) : ""}</div>
       </details>`;
   }
 
@@ -578,7 +648,7 @@
     await loadOwner();
     await loadGroups();
     if (state.groups.length && !state.currentGroupId) {
-      await selectGroup(state.groups[0].id);
+      await selectGroup((state.groups.find(g=>!g.thread?.archived) || state.groups[0]).id);
     }
     connectSSE();
   }
@@ -615,7 +685,16 @@
     for (const id of snapshots.keys()) {
       if (!groups.some(g => g.id === id)) snapshots.delete(id);
     }
-    state.groups = groups;
+    // The server sorts by updated_at. Refresh row data without reordering
+    // existing conversations under the user's hand when another worker replies.
+    const incoming = new Map(groups.map(g => [g.id, g]));
+    const retained = [];
+    for (const prev of state.groups) {
+      const fresh = incoming.get(prev.id);
+      if (fresh) retained.push(fresh);
+      incoming.delete(prev.id);
+    }
+    state.groups = [...incoming.values(), ...retained];
     renderGroupList();
   }
 
@@ -802,9 +881,24 @@
           }
         }
       }
+      const previousFirst = entry.messages[0];
       const added = mergeMessages(entry, rows, "add", entry.eventEpoch, { silent: true });
       if (added && groupId === loadedGroupId && state.messages === entry.messages) {
-        renderMessages(false);
+        const count = entry.messages.indexOf(previousFirst);
+        const stream = $("messageStream");
+        // Only a contiguous prepend can leave existing rows and their dividers intact.
+        if (count > 0 && stream?.insertAdjacentHTML && $("msg-" + previousFirst.id) &&
+            rows.every(m => m.id <= previousFirst.id || m.group_id !== groupId)) {
+          const prefix = entry.messages.slice(0, count);
+          stream.insertAdjacentHTML("afterbegin", prefix.map((m, i) =>
+            dividerHtml(m, prefix[i - 1]) + messageHtml(m)).join(""));
+          syncDivider(count);
+          observeHistory(prefix);
+          renderPinnedStrip();
+          applyChoiceHighlight();
+        } else {
+          renderMessages(false);
+        }
         if (anchorId) {
           const anchorEl = document.getElementById?.("msg-" + anchorId);
           if (anchorEl && body) {
@@ -911,6 +1005,7 @@
     renderDrafts(true);
     updateTypingBar();
     loadRuns();
+    if (typeof reconcileDrafts === "function") reconcileDrafts();
     refreshAutoHint(groupId);
     focusGroupComposer();
     if (hot) {
@@ -960,6 +1055,14 @@
         }
         if (!Array.isArray(rows)) throw new Error("任务列表响应异常");
         state.runs = rows;
+        if (typeof isSummaryRun === "function" && rows.some(isSummaryRun)) {
+          for (const r of rows) {
+            if (!isSummaryRun(r)) continue;
+            if (state.drafts.get(r.id)?.synthetic) removeDraft(r.id);
+            if (state.members.some(m => m.active_run_id === r.id)) updateMemberRuntimeDom(r.member_id);
+          }
+          updateTypingBar();
+        }
         runsStatus.set(groupId, "ready");
         renderWork();
         renderRuns();
@@ -1112,6 +1215,7 @@
     let connected = false;
     es.addEventListener("connected", () => {
       if (connected || snapshots.get(loadedGroupId)?.gapCursor !== undefined) recoverMessages().catch(err => showToast("消息补拉失败：" + err.message, "error"));
+      if (connected) reconcileDrafts();
       connected = true;
       statusEl.textContent = "● 已连接";
       statusEl.classList.remove("off");
@@ -1154,6 +1258,7 @@
       entry.eventEpoch++;
       mergeMessages(entry, [msg], "edit");
     });
+    es.addEventListener("threads_changed", () => scheduleGroupRefresh());
     es.addEventListener("group_deleted", e => {
       snapshots.delete(JSON.parse(e.data).id);
       scheduleGroupRefresh();
@@ -1224,7 +1329,7 @@
     es.addEventListener("member_status", (e) => {
       const d = JSON.parse(e.data);
       if (d.status === "running" && d.active_run_id) {
-        if (!state.drafts.has(d.active_run_id)) {
+        if (!state.drafts.has(d.active_run_id) && !isSummaryId(d.active_run_id)) {
           upsertDraft({
             run_id: d.active_run_id,
             group_id: d.group_id,
@@ -1232,7 +1337,7 @@
             phase: "启动中…",
             draft_text: "",
             trace: [],
-            elapsed_ms: 0,
+            elapsed_ms: 0, synthetic: true,
           });
         }
       } else if (d.status !== "queued") {
@@ -1274,7 +1379,16 @@
       let r = null;
       try {
         r = JSON.parse(e.data);
+        // member_status is also emitted for silent compaction in other conversations.
+        if (r?.id && r.chain_id?.startsWith("sum-") && r.trigger_msg_id == null) {
+          state.summaryIds ??= new Set();
+          if (!TERMINAL_RUN_STATUSES.has(r.status)) {
+            state.summaryIds.add(r.id);
+            if (state.summaryIds.size > 128) state.summaryIds.delete(state.summaryIds.values().next().value);
+          }
+        }
         if (r?.id && TERMINAL_RUN_STATUSES.has(r.status)) {
+          state.summaryIds?.delete(r.id);
           removeDraft(r.id);
           stopping.delete(r.id);
         }
@@ -1300,34 +1414,159 @@
 
   // ── Rendering ──────────────────────────────────────────────────────────────
 
+  const expandedRoots = new Set(), showArchived = new Set();
+  let lastRevealedThread = null;
+  const threadLabel = g => g?.thread?.title || "默认会话";
+  const rootId = g => g.thread?.root || g.id;
+  function threadSeen(g) {
+    const id = g.last_message?.id || 0;
+    const key = "agent.seen." + g.id;
+    try {
+      const prev = localStorage.getItem(key);
+      if (prev === null || g.id === loadedGroupId) {
+        if (prev !== String(id)) localStorage.setItem(key, String(id));
+        return false;
+      }
+      return id > Number(prev);
+    } catch { return false; }
+  }
+
+  async function openThread(id) {
+    switchView("chat");
+    await selectGroup(id);
+  }
+
+  async function createThread(root, btn) {
+    btn.disabled = true;
+    try {
+      const result = await api("/api/groups/" + root + "/threads", {method:"POST", body:"{}"});
+      expandedRoots.add(root);
+      $("globalSearchInput").value = "";
+      await loadGroups();
+      await openThread(result.id);
+    } finally { btn.disabled = false; }
+  }
+
+  function threadMenu(g) {
+    const meta = g.thread, isDefault = g.id === meta.root;
+    openModal("管理会话", `
+      <div class="form-field"><label for="topicName">会话名称</label>
+        <input id="topicName" maxlength="60" value="${esc(meta.title)}" />
+      </div>
+      <div class="modal-actions">
+        ${isDefault ? "" : '<button class="btn-danger" id="topicDelete">删除会话</button>'}
+        ${isDefault ? "" : '<button class="mini-btn" id="topicArchive">' + (meta.archived ? "恢复" : "归档") + '</button>'}
+        <button class="mini-btn" id="topicPin">${meta.pinned ? "取消置顶" : "置顶"}</button>
+        <button class="btn-primary" id="topicSave">保存名称</button>
+      </div>`);
+    let busy = false;
+    async function edit(change) {
+      if (busy) return;
+      if (!change && !confirm("永久删除「" + meta.title + "」及该会话的历史记录？其他会话不受影响。")) return;
+      busy = true;
+      try {
+        if (change) await api("/api/groups/" + g.id + "/thread", {method:"PATCH",body:JSON.stringify(change)});
+        else await api("/api/groups/" + g.id, {method:"DELETE"});
+        closeModal();
+        if ((!change || change.archived) && state.currentGroupId === g.id) await openThread(meta.root);
+        if (!change) { snapshots.delete(g.id); state.composerDrafts.delete(g.id); }
+        await loadGroups();
+      } catch (err) { showToast(err.message, "error"); }
+      finally { busy = false; }
+    }
+    $("topicPin").onclick = () => edit({pinned:!meta.pinned});
+    $("topicSave").onclick = () => edit({title:$("topicName").value.trim()});
+    $("topicName").onkeydown = e => {
+      if (!e.isComposing && e.key === "Enter") { e.stopPropagation(); $("topicSave").click(); }
+    };
+    if (!isDefault) {
+      $("topicArchive").onclick = () => edit({archived:!meta.archived});
+      $("topicDelete").onclick = () => edit(null);
+    }
+    $("topicName").select();
+  }
+
   function renderGroupList() {
-    const kw = ($("globalSearchInput").value || "").trim().toLowerCase();
-    const list = state.groups.filter((g) => !kw || g.name.toLowerCase().includes(kw) || (g.last_message?.content || "").toLowerCase().includes(kw));
-    $("groupList").innerHTML = list.map((g) => {
-      const active = g.id === state.currentGroupId ? "active" : "";
-      const last = g.last_message ? `${g.last_message.sender_id}: ${g.last_message.content}` : "暂无消息";
-      const badge = g.active_count > 0 ? `<span class="group-badge">${g.active_count}</span>` : "";
-      return `
-        <div class="group-item ${active}" data-gid="${esc(g.id)}">
-          ${renderGroupAvatar(g)}
-          <div class="group-item-info">
-            <div class="group-item-top">
-              <span class="group-item-name">${esc(g.name)}</span>
-              <span class="group-item-time">${fmtTime(g.last_message?.created_at || g.updated_at)}</span>
-            </div>
-            <div class="group-item-top">
-              <span class="group-item-last">${esc(last)}</span>
-              ${badge}
-            </div>
-          </div>
-        </div>`;
-    }).join("") || `<div style="padding:18px;color:var(--text-muted);text-align:center;font-size:12.5px">没有匹配的群聊</div>`;
-    $("groupList").querySelectorAll(".group-item").forEach((el) => {
-      el.addEventListener("click", () => {
-        switchView("chat");
-        selectGroup(el.dataset.gid).catch(reportSwitchFailure);
-      });
-    });
+    $("globalSearchInput").placeholder = "搜索群聊 / 会话";
+    const kw = $("globalSearchInput").value.trim().toLowerCase();
+    const box = $("groupList");
+    // Snapshot search hits until the query changes: a reply replaces last_message.
+    if (!kw) state.threadSearch = null;
+    else if (state.threadSearch?.kw !== kw) {
+      const hits = state.groups.filter(g =>
+        [g.name,threadLabel(g),g.last_message?.content].join(" ").toLowerCase().includes(kw));
+      state.threadSearch = {kw, ids:new Set(hits.map(g => g.id))};
+    }
+    const families = new Map();
+    const order = [], gaps = new Map();
+    for (const g of state.groups) {
+      const root = rootId(g);
+      if (!families.has(root)) families.set(root, []);
+      families.get(root).push(g);
+    }
+    const active = state.groups.find(g => g.id === state.currentGroupId);
+    // Reveal on navigation only. SSE refreshes must respect a manual collapse.
+    if (active && active.id !== lastRevealedThread) {
+      lastRevealedThread = active.id;
+      expandedRoots.add(rootId(active));
+      if (active.thread?.archived) showArchived.add(rootId(active));
+    }
+    if (active && $("chatGroupName")) $("chatGroupName").textContent = active.name + (active.thread ? " · " + threadLabel(active) : "");
+    box.innerHTML = [...families].map(([root, rows]) => {
+      const main = rows.find(g => g.id === root) || rows[0];
+      const items = rows.filter(g => !kw || state.threadSearch.ids.has(g.id));
+      for (const g of rows) gaps.set(g.id, order.length);
+      if (!items.length) return "";
+      const open = !!kw || expandedRoots.has(root);
+      const archived = items.filter(g => g.thread?.archived);
+      const expanded = showArchived.has(root) || !!kw;
+      const unread = new Set(items.filter(threadSeen).map(g => g.id));
+      const visible = open ? items.filter(g=>!g.thread?.archived)
+        .sort((a,b)=>Number(!!b.thread?.pinned)-Number(!!a.thread?.pinned)) : [];
+      for (const g of visible) order.push(g.id);
+      for (const g of archived) gaps.set(g.id, order.length);
+      const render = g => `<div class="thread-line ${g.id===state.currentGroupId ? "selected":""}" data-id="${esc(g.id)}">
+        <button class="thread-link" title="${esc(threadLabel(g))}" data-op="open">
+          <span class="thread-dot ${g.active_count ? "busy" : unread.has(g.id) ? "unread" : ""}"></span>
+          <span class="thread-name">${g.thread?.pinned ? "↑ " : ""}${esc(threadLabel(g))}</span>
+        </button>
+        ${g.thread ? '<button class="thread-options" data-op="menu" aria-label="管理会话">···</button>' : ""}
+      </div>`;
+      return `<section class="thread-family" data-root="${esc(root)}">
+        <div class="thread-head">
+          <button data-op="fold" aria-expanded="${open}" title="${esc(main.name)}">
+            <span class="thread-caret">${open ? "⌄" : "›"}</span>${renderGroupAvatar(main)}
+            <span class="thread-name">${esc(main.name)}</span>
+            ${!open && unread.size ? '<span class="thread-dot unread"></span>' : ""}
+          </button>
+          ${main.thread ? '<button class="thread-new" data-op="new" title="新建会话" aria-label="新建会话">＋</button>' : ""}
+        </div>
+        ${visible.map(render).join("")}
+        ${open && archived.length ? '<button class="thread-archive" data-op="archive">'+(expanded?"收起":"已归档")+" · "+archived.length+"</button>"+(expanded?archived.map(render).join(""):"") : ""}
+      </section>`;
+    }).join("") || '<div class="thread-empty">没有匹配的群聊或会话</div>';
+    state.knobRows = {order, gaps};
+    box.onclick = async e => {
+      const btn = e.target.closest("[data-op]");
+      if (!btn || btn.disabled) return;
+      const root = btn.closest("[data-root]").dataset.root;
+      const id = btn.closest("[data-id]")?.dataset.id;
+      const op = btn.dataset.op;
+      try {
+        if (op === "open") { expandedRoots.add(root); await openThread(id); }
+        else if (op === "new") await createThread(root,btn);
+        else if (op === "menu") threadMenu(state.groups.find(g=>g.id===id));
+        else {
+          const set = op === "fold" ? expandedRoots : showArchived;
+          if (set.has(root)) set.delete(root); else set.add(root);
+          renderGroupList();
+        }
+      } catch (err) { showToast(err.message, "error"); }
+    };
+    box.oncontextmenu = e => {
+      const button = e.target.closest(".thread-line")?.querySelector(".thread-options");
+      if (button) { e.preventDefault(); button.click(); }
+    };
   }
 
   function renderGroupHeader() {
@@ -1338,14 +1577,10 @@
     const accessMeta = ACCESS_MODES[accessKey];
     const triggerMeta = TRIGGER_MODES[triggerKey];
 
-    $("chatGroupName").textContent = g.name;
+    const current = state.groups.find(row=>row.id===g.id);
+    $("chatGroupName").textContent = g.name + (current?.thread ? " · " + threadLabel(current) : "");
     $("chatMemberCount").textContent = `(${state.members.length})`;
-    $("chatRpBadge").textContent = RP_LABELS[g.rp_mode] || "轻度 RP";
-
-    const accessPill = $("accessModePill");
-    accessPill.className = `mode-pill access-pill ${accessMeta.cls}`;
-    accessPill.textContent = `${accessMeta.icon} ${accessMeta.label}`;
-    accessPill.title = `${accessMeta.title}（点击修改）`;
+    $("chatRpBadge").textContent = "角色模式 · " + (RP_LABELS[g.rp_mode] || "轻度 RP");
 
     const composerAccess = $("composerAccessBadge");
     composerAccess.className = `mode-pill access-pill ${accessMeta.cls} composer-access-badge`;
@@ -1365,6 +1600,7 @@
     const hopEl = $("chatHopBadge");
     hopEl.textContent = label ? `${label} (${lastHop}/${maxH})` : `接力 ${lastHop}/${maxH}`;
     hopEl.classList.toggle("paused", !!label);
+    $("moreBtn").title = "更多群聊操作 · " + hopEl.textContent;
     $("togglePauseBtn").textContent = g.paused ? "恢复接力" : "暂停接力";
     $("continueRelayBtn").hidden = reason !== "hop_limit";
     $("togglePauseBtn").hidden = !["none", "manual"].includes(reason);
@@ -1646,7 +1882,16 @@
     });
   }
 
+  function isSummaryRun(run) {
+    return run?.trigger_msg_id == null && run?.chain_id?.startsWith("sum-");
+  }
+
+  function isSummaryId(id) {
+    return !!id && (state.summaryIds?.has(id) || isSummaryRun(state.runs.find(r => r.id === id)));
+  }
+
   function memberStatusSubText(member) {
+    if (isSummaryId(member.active_run_id)) return member.runtime_status === "queued" ? "摘要排队中" : "正在整理摘要";
     const statusCls = member.runtime_status || "idle";
     const modelTxt = member.adapter_type === "mcp_live" ? "MCP 活会话" : (member.effective_model || "默认模型");
     return `${STATUS_LABELS[statusCls] || statusCls} · ${modelTxt}`;
@@ -1744,15 +1989,27 @@
         imgs.push(`<img class="att-img-only" src="/api/files/${esc(a.id)}/thumb" data-full="/api/files/${esc(a.id)}/download" title="${esc(a.original_name)}" />`);
       } else {
         const srcTag = a.source_type === "local_ref" ? "本机路径" : "群文件";
-        const icon = a.original_name.endsWith(".pdf") ? "📕" : /\.(xlsx|xlsm|csv|tsv)$/i.test(a.original_name) ? "📊" : /\.docx?$/i.test(a.original_name) ? "📘" : /\.pptx?$/i.test(a.original_name) ? "📙" : /\.zip$/i.test(a.original_name) ? "🗜️" : "📄";
+        const ext = a.original_name.match(/\.([a-z0-9]{1,8})$/i)?.[1]?.toLowerCase() || "";
+        const tone = ({pdf:"red",xlsx:"green",csv:"green",docx:"blue",pptx:"orange"})[ext] || "plain";
+        const native = /^(pdf|docx|xlsx|pptx|png|jpg|jpeg|webp|gif|txt|log|json|md)$/i.test(ext) ||
+          (typeof sourceFile !== "undefined" && sourceFile.test(a.original_name));
+        const local = typeof location === "undefined" || ["127.0.0.1","localhost","[::1]"].includes(location.hostname);
+        const direct = native && local;
         cards.push(`
-          <div class="att-card" data-att-id="${esc(a.id)}">
-            <span style="font-size:20px">${icon}</span>
-            <div class="att-info">
-              <div class="att-name">${esc(a.original_name)}</div>
-              <div class="att-sub">${srcTag} · ${fmtSize(a.size_bytes)} · ${esc(a.parse_status)}</div>
-            </div>
-            <button type="button" class="att-folder-btn" data-reveal-att="${esc(a.id)}" title="打开所在文件夹">📂</button>
+          <div class="att-card" data-att-id="${esc(a.id)}" data-tone="${esc(tone)}">
+            <button type="button" class="file-primary" ${direct ? `data-open-att="${esc(a.id)}" data-name="${esc(a.original_name)}"` : `data-preview-att="${esc(a.id)}"`} title="${direct ? "打开文件" : "预览"}：${esc(a.original_name)}">
+              <svg class="file-mark" viewBox="0 0 32 38" aria-hidden="true">
+                <path fill="currentColor" d="M5 1h15l10 10v22a4 4 0 0 1-4 4H5a4 4 0 0 1-4-4V5a4 4 0 0 1 4-4Z"/>
+                <path fill="#fff" opacity=".44" d="M20 1v7a3 3 0 0 0 3 3h7Z"/>
+                <path fill="none" stroke="white" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" d="${tone === "green" ? "M8 16h15v13H8zM8 20h15M8 24.5h15M13 16v13" : "M8 17h15M8 22h15M8 27h9"}"/>
+              </svg>
+              <span class="att-info">
+                <span class="att-name">${esc(a.original_name)}</span>
+                <span class="att-sub">${esc(ext.toUpperCase() || srcTag)}　${fmtSize(a.size_bytes)}</span>
+              </span>
+            </button>
+            ${direct ? `<button type="button" class="file-secondary" data-preview-att="${esc(a.id)}" title="预览" aria-label="预览"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M1.5 10Q10-3 18.5 10Q10 23 1.5 10Z"/><circle cx="10" cy="10" r="2.7"/></svg></button>` : ""}
+            ${local ? `<button type="button" class="file-secondary" data-reveal-att="${esc(a.id)}" title="📂 打开所在文件夹" aria-label="打开所在文件夹"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 15V5a1 1 0 0 1 1-1h5l2 2h7a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1ZM2 8h16"/></svg></button>` : ""}
           </div>`);
       }
     }
@@ -1782,12 +2039,6 @@
     const badge = (!isMe && member?.effective_group_title)
       ? `<span class="qq-title-badge" style="background:${esc(member.color)}">${esc(member.effective_group_title)}</span>` : "";
     const modelChip = (!isMe && msg.metadata?.model_used) ? `<span class="model-chip">${esc(msg.metadata.model_used)}</span>` : "";
-    const cacheStat = (!isMe && Number(msg.metadata?.cache_read_tokens) > 0)
-      ? computeCacheStats(msg.metadata?.input_tokens, msg.metadata?.cache_read_tokens, msg.metadata?.cache_hit_rate)
-      : null;
-    const cacheChip = (cacheStat && cacheStat.shortChip)
-      ? `<span class="cache-chip" title="${esc(cacheStat.title)}">${esc(cacheStat.shortChip)}</span>` : "";
-    const hopChip = msg.hop > 0 ? `<span class="hop-chip">hop ${msg.hop}</span>` : "";
     const editedTag = msg.edited_at ? `<span class="hop-chip">(已编辑)</span>` : "";
     const pinTag = msg.pinned ? `<span class="hop-chip">📌</span>` : "";
     const quoteHtml = msg.reply_to_preview
@@ -1807,7 +2058,7 @@
         ${avatarHtml}
         <div class="msg-col">
           <div class="msg-meta">
-            ${isMe ? `${pinTag}${editedTag}<span class="msg-nick">${esc(nick)}</span>` : `<span class="msg-nick">${esc(nick)}</span>${adminBadge}${badge}${modelChip}${cacheChip}${hopChip}${editedTag}${pinTag}`}
+            ${isMe ? `${pinTag}${editedTag}<span class="msg-nick">${esc(nick)}</span>` : `<span class="msg-nick">${esc(nick)}</span>${adminBadge}${badge}${modelChip}${editedTag}${pinTag}`}
           </div>
           <div class="bubble" data-bubble-id="${msg.id}">
             ${msg.deleted ? "" : renderHistoricalTraceBoxHtml(msg.metadata?.trace, msg.id)}
@@ -2012,10 +2263,31 @@
     selectChoice(msg.id, focus.index);
   }
 
+  // Keep native find, selection and jump targets. Skip layout/paint off screen
+  // only after measuring the real height (variable code blocks and images).
+  let historySizer;
+  function observeHistory(rows) {
+    if (typeof IntersectionObserver !== "function" || !globalThis.CSS?.supports?.("content-visibility", "auto")) return;
+    historySizer ??= new IntersectionObserver(entries => {
+      for (const { target, boundingClientRect } of entries) {
+        if (!target.isConnected || !boundingClientRect.height) continue;
+        historySizer.unobserve(target);
+        target.style.containIntrinsicBlockSize = "auto " + boundingClientRect.height + "px";
+        target.style.contentVisibility = "auto";
+      }
+    });
+    for (const m of rows) {
+      const row = $("msg-" + m.id);
+      if (row?.classList.contains("msg-row")) historySizer.observe(row);
+    }
+  }
+
   function renderMessages(scrollBottom) {
+    historySizer?.disconnect();
     renderPinnedStrip();
     $("messageStream").innerHTML = state.messages.map((msg, i) =>
       dividerHtml(msg, state.messages[i - 1]) + messageHtml(msg)).join("");
+    observeHistory(state.messages);
     applyChoiceHighlight();
     if (scrollBottom) scrollChatBottom();
   }
@@ -2038,6 +2310,7 @@
     } else {
       $("messageStream").insertAdjacentHTML("beforeend", html);
     }
+    observeHistory([state.messages[index]]);
     syncDivider(index);
     syncDivider(index + 1);
     applyChoiceHighlight();
@@ -2045,7 +2318,10 @@
 
   function replaceMessageRow(index) {
     const msg = state.messages[index];
-    $("msg-" + msg.id).outerHTML = messageHtml(msg);
+    const oldRow = $("msg-" + msg.id);
+    historySizer?.unobserve(oldRow);
+    oldRow.outerHTML = messageHtml(msg);
+    observeHistory([msg]);
     syncDivider(index);
     syncDivider(index + 1);
     applyChoiceHighlight();
@@ -2061,8 +2337,8 @@
       if (!state.contextMsg) return;
       const menu = $("msgContextMenu");
       menu.hidden = false;
-      menu.style.left = `${Math.min(e.clientX, window.innerWidth - 170)}px`;
-      menu.style.top = `${Math.min(e.clientY, window.innerHeight - 250)}px`;
+      menu.style.left = `${Math.min(e.clientX, Math.max(0, window.innerWidth - menu.offsetWidth - 4))}px`;
+      menu.style.top = `${Math.min(e.clientY, Math.max(0, window.innerHeight - menu.offsetHeight - 4))}px`;
     });
     stream.addEventListener("toggle", e => {
       const det = e.target.closest("details[data-trace-msg-id]");
@@ -2097,8 +2373,25 @@
       link.textContent = "图片加载失败，点此打开";
       img.replaceWith(link);
     }, true);
+    // Shared by final messages, in-progress drafts, the cabinet and preview.
+    document.addEventListener("click", async e => {
+      const b = e.target.closest(".md-file button,[data-open-att],[data-preview-att],[data-reveal-att]");
+      if (!b || b.disabled) return;
+      const d = b.dataset;
+      try {
+        if (d.openPath) await localFileAction({path:d.openPath}, d.openPath, d.line);
+        else if (d.revealPath) await revealLocal({path:d.revealPath});
+        else if (d.copyPath) {
+          await navigator.clipboard.writeText(d.copyPath);
+          showToast("已复制路径", "success");
+        } else if (d.openAtt) await localFileAction({att_id:d.openAtt}, d.name);
+        else if (d.previewAtt) await openFilePreview(d.previewAtt);
+        else if (d.revealAtt) await revealLocal({att_id:d.revealAtt});
+      } catch (err) { showToast(err.message, "error"); }
+    });
     stream.addEventListener("click", async e => {
-      const el = e.target.closest("[data-owner-profile],[data-profile],[data-jump],[data-retry],[data-view-run],[data-open-path],[data-reveal-path],[data-reveal-att],.att-card,.att-img-only,.md-img,.copy-code-btn,[data-choice-custom],.choice-btn[data-choice-idx]");
+      if (e.target.closest(".md-file,.att-card button")) return;
+      const el = e.target.closest("[data-owner-profile],[data-profile],[data-jump],[data-retry],[data-view-run],.att-card,.att-img-only,.md-img,.copy-code-btn,[data-choice-custom],.choice-btn[data-choice-idx]");
       if (!el) return;
       const data = el.dataset;
       if (data.ownerProfile) openOwnerProfileModal();
@@ -2106,9 +2399,6 @@
       else if (data.jump) jumpToMessage(Number(data.jump));
       else if (data.retry) triggerRetry(data.retry);
       else if (data.viewRun) openRunModal(data.viewRun);
-      else if (data.openPath) openLocal({ path: data.openPath });
-      else if (data.revealPath) revealLocal({ path: data.revealPath });
-      else if (data.revealAtt) revealLocal({ att_id: data.revealAtt });
       else if (el.matches("[data-choice-custom]")) {
         if (!el.disabled) chooseCustomInput(Number(el.dataset.choiceCustom));
       }
@@ -2142,6 +2432,58 @@
   }
 
   // ── Live Streaming Draft Bubbles ───────────────────────────────────────────
+
+  // SSE deltas can be lost when Edge sleeps. A missing row in the capped
+  // /runs list is not proof of completion: check that exact id separately.
+  const checkingDrafts = new Set();
+  async function reconcileDrafts() {
+    const gid = loadedGroupId;
+    if (!gid || gid !== state.currentGroupId || document.hidden || checkingDrafts.has(gid)) return;
+    const pending = new Set();
+    for (const d of state.drafts.values()) if (d.group_id === gid) pending.add(d.run_id);
+    for (const m of state.members) {
+      if (m.active_run_id && ["running","queued"].includes(m.runtime_status)) pending.add(m.active_run_id);
+    }
+    for (const r of state.runs) if (r.group_id === gid && activeRun(r)) pending.add(r.id);
+    if (!pending.size) return;
+    checkingDrafts.add(gid);
+    try {
+      const rows = await api("/api/groups/" + gid + "/runs");
+      if (!Array.isArray(rows)) return;
+      const byId = new Map(rows.map(r => [r.id,r]));
+      const done = new Map();
+      for (const id of pending) {
+        if (gid !== loadedGroupId) return;
+        let run = byId.get(id);
+        if (!run) {
+          try { run = await api("/api/runs/" + encodeURIComponent(id)); }
+          catch { continue; } // Offline or unavailable: do not hide working agents.
+        }
+        if (run?.group_id === gid && run.id === id && TERMINAL_RUN_STATUSES.has(run.status)) done.set(id,run);
+      }
+      if (gid !== loadedGroupId || !done.size) return;
+      for (const id of done.keys()) {
+        if (state.drafts.get(id)?.group_id === gid) removeDraft(id);
+        stopping.delete(id);
+      }
+      for (const m of state.members) {
+        if (!done.has(m.active_run_id)) continue;
+        m.runtime_status = "idle";
+        m.active_run_id = null;
+        updateMemberRuntimeDom(m.id);
+      }
+      state.runs = state.runs.map(r => done.has(r.id) ? {...r,status:done.get(r.id).status} : r);
+      updateTypingBar();
+      renderWork();
+      syncControls();
+      // Recover a missed final response without touching the composer or other groups.
+      await Promise.allSettled([recoverMessages(), loadRuns()]);
+    } catch (err) {
+      console.warn("任务状态核对失败，将重试", err.message);
+    } finally {
+      checkingDrafts.delete(gid);
+    }
+  }
 
   function ensureDraftTimer() {
     if (state.draftTimerInterval) return;
@@ -2207,8 +2549,16 @@
     if (!det || det.dataset.traceBound === "1") return;
     det.dataset.traceBound = "1";
     det.addEventListener("toggle", () => {
-      if (det.open) state.openDraftTraces.add(runId);
-      else state.openDraftTraces.delete(runId);
+      if (!det.isConnected) return;
+      const list = det.querySelector(".trace-list");
+      if (det.open) {
+        state.openDraftTraces.add(runId);
+        const draft = state.drafts.get(runId);
+        if (draft && list) list.innerHTML = renderTraceStepsHtml(draft.trace);
+      } else {
+        state.openDraftTraces.delete(runId);
+        list?.replaceChildren();
+      }
     });
   }
 
@@ -2263,11 +2613,32 @@
     }
   }
 
-  function renderDraftDom(draft) {
+  // Reuse completed plain lines. A newline bounds mentions and links, but
+  // bold/code can span lines: fall back to the full renderer for those prefixes.
+  function patchDraftText(slot, draft, previous) {
+    const next = draft.draft_text || "";
+    const body = slot.querySelector(".draft-text");
+    const split = previous.lastIndexOf("\n") + 1;
+    if (body && split && next.startsWith(previous) && !/[\x00*\x60]/.test(previous.slice(0, split))) {
+      const cursor = body.querySelector(".draft-cursor");
+      let boundary = cursor?.previousSibling;
+      while (boundary && boundary.nodeName !== "BR") boundary = boundary.previousSibling;
+      if (boundary && cursor) {
+        while (cursor.previousSibling !== boundary) cursor.previousSibling.remove();
+        cursor.insertAdjacentHTML("beforebegin", renderMarkdown(next.slice(split)));
+        bindCopyCodeButtons(body);
+        return;
+      }
+    }
+    slot.innerHTML = buildDraftTextHtml(draft);
+    bindCopyCodeButtons(slot);
+  }
+
+  function renderDraftDom(draft, batched = false) {
     if (!draft || draft.group_id !== state.currentGroupId) return;
     const container = $("draftStream");
     if (!container) return;
-    const nearBottom = isChatNearBottom();
+    const nearBottom = !batched && isChatNearBottom();
     const traceSig = JSON.stringify(draft.trace);
     const bodySig = draft.draft_text ? `text:${draft.draft_text}` : `ph:${draft.phase || "思考中…"}`;
     let el = container.querySelector(`[data-draft-run-id="${CSS.escape(draft.run_id)}"]`);
@@ -2299,7 +2670,7 @@
               const summaryEl = det.querySelector(".trace-summary");
               if (summaryEl) summaryEl.innerHTML = renderLiveTraceSummaryHtml(draft.trace);
               const listEl = det.querySelector(".trace-list");
-              if (listEl) {
+              if (det.open && listEl) {
                 const stickBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 28;
                 const prevTop = listEl.scrollTop;
                 listEl.innerHTML = renderTraceStepsHtml(draft.trace);
@@ -2326,8 +2697,8 @@
         } else {
           const textSlot = el.querySelector(".draft-text-slot");
           if (textSlot) {
-            textSlot.innerHTML = buildDraftTextHtml(draft);
-            bindCopyCodeButtons(textSlot);
+            const old = el.dataset.bodySig || "";
+            patchDraftText(textSlot, draft, old.startsWith("text:") ? old.slice(5) : "");
           }
           meta.lastMarkdownAt = now;
           draftRenderMeta.set(draft.run_id, meta);
@@ -2335,7 +2706,7 @@
         }
       }
     }
-    updateTypingBar();
+    if (!batched) updateTypingBar();
     if (nearBottom) scrollChatBottom();
   }
 
@@ -2347,10 +2718,12 @@
       draftRenderRafIsTimeout = false;
       const ids = [...pendingDraftRenders.keys()];
       pendingDraftRenders.clear();
-      for (const rid of ids) {
-        const d = state.drafts.get(rid);
-        if (d && d.group_id === state.currentGroupId) renderDraftDom(d);
-      }
+      const visible = ids.map(id => state.drafts.get(id)).filter(d => d && d.group_id === state.currentGroupId);
+      if (!visible.length) return;
+      const follow = isChatNearBottom();
+      for (const d of visible) renderDraftDom(d, true);
+      updateTypingBar();
+      if (follow) scrollChatBottom();
     };
     if (typeof requestAnimationFrame === "function") {
       draftRenderRaf = requestAnimationFrame(cb);
@@ -2393,6 +2766,7 @@
     if (!existing && data.elapsed_ms == null) {
       draft.startedAt = Date.now();
     }
+    draft.synthetic = !!data.synthetic;
     state.drafts.set(draft.run_id, draft);
     ensureDraftTimer();
 
@@ -2446,18 +2820,27 @@
   }
 
   function updateTypingBar() {
+    syncStopVisibility();
+    const draftMembers = new Set();
     const draftRunIds = new Set();
     for (const d of state.drafts.values()) {
-      if (d.group_id === state.currentGroupId) draftRunIds.add(d.run_id);
+      if (d.group_id !== state.currentGroupId) continue;
+      draftRunIds.add(d.run_id);
+      draftMembers.add(d.member_id);
     }
     const pending = state.members.filter((m) => {
-      if (m.runtime_status === "queued") return true;
-      if (m.runtime_status === "running" && (!m.active_run_id || !draftRunIds.has(m.active_run_id))) return true;
-      return false;
+      if (!["queued", "running"].includes(m.runtime_status)) return false;
+      if (m.active_run_id) return !isSummaryId(m.active_run_id) && !draftRunIds.has(m.active_run_id);
+      return !draftMembers.has(m.id);
     });
     const bar = $("typingBar");
+    const key = JSON.stringify([state.currentGroupId, ...pending.map(m =>
+      [m.id, m.display_name, m.runtime_status, m.active_run_id])]);
+    if (bar.dataset.pendingKey === key) return;
+    bar.dataset.pendingKey = key;
     if (!pending.length) {
       bar.hidden = true;
+      bar.replaceChildren();
       return;
     }
     bar.hidden = false;
@@ -2627,7 +3010,18 @@
 
   const locks = new Set(), stopping = new Set(), stoppingGroups = new Set();
   const activeRun = r => ["queued","running"].includes(r.status);
+  function syncStopVisibility() {
+    const id = state.currentGroupId;
+    const running = stoppingGroups.has(id) ||
+      (state.members || []).some(m => ["running", "queued"].includes(m.runtime_status)) ||
+      (state.runs || []).some(r => (!r.group_id || r.group_id === id) && activeRun(r)) ||
+      Array.from(state.drafts?.values() || []).some(d => d.group_id === id);
+    const button = $("stopRound");
+    if (button.hidden !== !running) button.hidden = !running;
+  }
+
   function syncControls() {
+    syncStopVisibility();
     const id = state.currentGroupId;
     const busy = locks.has(id), legacy = !state.currentGroup?.pause_reason;
     $("stopRound").textContent = stoppingGroups.has(id) ? "正在停止…" : "打断本轮";
@@ -2680,6 +3074,7 @@
   }
 
   function renderWork() {
+    syncStopVisibility();
     const list = $("workList");
     if (list.hidden) return;
     list.innerHTML = state.members.map(m => {
@@ -2690,7 +3085,7 @@
           const start = Date.parse(r.started_at || r.created_at);
           return `<small><span data-phase="${esc(r.id)}">${r.status === "queued" ? "排队中" : "执行中"}</span>
             <time data-start="${start}"></time></small>
-            <button class="mini-link-btn" data-source="${Number(r.trigger_msg_id)}">#${Number(r.trigger_msg_id)} ${esc(msg?.content?.slice(0,60) || "触发消息")}</button>
+            ${isSummaryRun(r) ? "<small>整理会话摘要</small>" : `<button class="mini-link-btn" data-source="${Number(r.trigger_msg_id)}">#${Number(r.trigger_msg_id)} ${esc(msg?.content?.slice(0,60) || "触发消息")}</button>`}
             <button class="mini-link-btn" data-stop="${esc(r.id)}" ${stopping.has(r.id) ? "disabled" : ""}>${stopping.has(r.id) ? "正在停止…" : "打断"}</button>`;
         }).join("") || `<small>${["running","queued"].includes(m.runtime_status) ? "同步中…" : "空闲"}</small>`) + "</div>";
     }).join("");
@@ -2788,8 +3183,8 @@
   ]);
   const SHORTCUT_DEFS = [
     { id: "openPicker", label: "切群弹窗（可选，默认未绑定）", scope: "全局", def: null },
-    { id: "prevGroup", label: "上一群（旋钮左）", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "BracketLeft" } },
-    { id: "nextGroup", label: "下一群（旋钮右）", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "BracketRight" } },
+    { id: "prevGroup", label: "上一会话（旋钮左）", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "BracketLeft" } },
+    { id: "nextGroup", label: "下一会话（旋钮右）", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "BracketRight" } },
     { id: "newGroup", label: "新建群聊", scope: "全局", def: { ctrl: true, alt: true, shift: false, meta: false, code: "KeyN" } },
     { id: "focusComposer", label: "聚焦输入框（旋钮按下）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "KeyI" } },
     { id: "sendMessage", label: "发送消息（K2）", scope: "聊天视图", def: { ctrl: true, alt: true, shift: true, meta: false, code: "Enter" } },
@@ -3013,7 +3408,10 @@
   }
 
   function switchView(name) {
-    if (name !== "settings") cancelShortcutRecording(false);
+    if (name !== "settings") {
+      cancelShortcutRecording(false);
+      if ($("view-settings")?.classList.contains("active")) lockVault();
+    }
     document.querySelectorAll(".rail-btn[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
     document.querySelectorAll(".view-pane").forEach((p) => p.classList.toggle("active", p.id === `view-${name}`));
     if (name === "contacts") loadAllMembers();
@@ -3153,17 +3551,17 @@
         </div>
         <div style="font-size:11px;color:var(--text-muted);word-break:break-all">${esc(a.storage_path)}</div>
         <div class="file-card-actions">
+          ${fileOpenButton(a)}
           <button class="mini-btn" data-prev="${esc(a.id)}">预览解析</button>
           <a class="mini-btn" style="text-decoration:none" href="/api/files/${esc(a.id)}/download">下载</a>
           <button class="mini-btn" data-quote-att="${esc(a.id)}">引用到群</button>
-          <button class="mini-btn" data-reveal-att="${esc(a.id)}" title="打开所在文件夹">📂</button>
+          <button class="mini-btn" data-reveal-att="${esc(a.id)}" title="打开所在文件夹">定位</button>
           <button class="mini-btn" data-reparse="${esc(a.id)}">重解析</button>
           <button class="mini-btn" style="color:var(--danger)" data-del-att="${esc(a.id)}">删除</button>
         </div>
       </div>`).join("")}</div>` : `<div style="color:var(--text-muted)">群文件柜为空，拖文件进聊天窗即可上传。</div>`;
 
     $("cabinetList").querySelectorAll("[data-prev]").forEach((b) => b.onclick = () => openFilePreview(b.dataset.prev));
-    $("cabinetList").querySelectorAll("[data-reveal-att]").forEach((b) => b.onclick = () => revealLocal({ att_id: b.dataset.revealAtt }));
     $("cabinetList").querySelectorAll("[data-reparse]").forEach((b) => b.onclick = async () => {
       await api(`/api/files/${b.dataset.reparse}/reparse`, { method: "POST" });
       loadFiles();
@@ -3299,36 +3697,188 @@
   }
 
   // ── Credential Vault (write-only admin panel; never stores secrets in JS/localStorage) ──
-  let vaultAdminToken = "";
+  let vaultAdminToken = "", vaultSeq = 0;
+  function lockVault() {
+    ++vaultSeq;
+    vaultAdminToken = "";
+    $("vaultPane")?.replaceChildren();
+  }
+
+  // Secrets are write-only. Never initialise a field with a stored credential.
+  function vaultForm(item, choices) {
+    const edit = !!item, meta = item?.meta || {};
+    const groups = choices.filter(g => !g.thread?.archived);
+    const controls = $("vaultEditor");
+    const field = (id,label,type="text",value="") => `<label>${label}<input id="${id}" type="${type}" value="${esc(value)}" autocomplete="${type==="password"?"new-password":"off"}" spellcheck="false"></label>`;
+    const secret = (id,label) => field(id,label,"password");
+    controls.innerHTML = `
+      <div class="vault-row"><strong>${edit?"编辑凭证":"新增凭证"}</strong><button type="button" id="vaultBack" class="mini-btn">取消</button></div>
+      <div class="vault-hint">别名和用途可见，不要填入密码。密钥字段只写不读。${edit?"默认保留原密钥和授权。":""}</div>
+      <div class="vault-grid">
+        ${field("vAlias","别名（英文、数字、点、短横线或下划线）","text",item?.alias)}
+        <label>凭证类型<select id="vKind" ${edit?"disabled":""}><option value="api_key">API Key</option><option value="http">HTTP 接口</option><option value="ssh">SSH 登录资料（仅保存）</option></select></label>
+      </div>
+      ${field("vDesc","用途说明（可选）","text",meta.description)}
+      ${edit ? '<label><input type="checkbox" id="vChangeScope"> 重新指定授权（替换原有授权）</label>' : ""}
+      <div id="vScope" ${edit?"hidden":""}>
+        <label>授权会话<select id="vGroup"><option value="">请选择群和会话</option>${groups.map(g=>`<option value="${esc(g.id)}">${esc(g.name)} / ${esc(threadLabel(g))}</option>`).join("")}</select></label>
+        <div id="vMembers" class="vault-row vault-hint">选择会话后勾选成员，不会自动授权给其他会话。</div>
+      </div>
+      ${edit ? '<label><input type="checkbox" id="vRotate"> 替换密钥或登录资料</label>' : ""}
+      <div id="vDetails"></div>
+      <div class="vault-row"><label><input type="checkbox" id="vEnabled" ${item?.enabled?"checked":""}> 启用凭证</label>
+        <button type="button" id="vaultCreateBtn" class="btn-primary">保存凭证</button>
+      </div>
+      <div id="vError" role="alert" style="color:var(--danger)"></div>`;
+    controls.hidden=false;
+    const kind=$("vKind"), scope=$("vGroup"), members=$("vMembers"), details=$("vDetails");
+    const save=$("vaultCreateBtn"), error=$("vError");
+    kind.value=item?.kind || "api_key";
+    let request=0;
+    scope.onchange=async()=>{
+      const seq=++request;
+      members.textContent="正在加载成员…";
+      if (!scope.value) { members.textContent="请选择会话"; return; }
+      try {
+        const rows=await api("/api/groups/"+encodeURIComponent(scope.value)+"/members");
+        if (request!==seq || !members.isConnected) return;
+        members.innerHTML=rows.filter(m=>m.adapter_type==="cli_worker").map(m=>
+          `<label><input type="checkbox" value="${esc(m.id)}"> ${esc(m.display_name)} · @${esc(m.id)}</label>`
+        ).join("") || "这个会话没有可授权的自动执行成员";
+      } catch { if(request===seq)members.textContent="成员读取失败，请重新选择会话"; }
+    };
+    function refresh() {
+      const replacing=!edit || $("vRotate").checked;
+      const type=kind.value;
+      if (type==="api_key") {
+        details.innerHTML=`
+          <div class="vault-grid">
+            ${field("vEnv","成员 KeyEnv（留空时用别名）","text",meta.env_name)}
+            ${replacing?secret("vKey","API Key"):""}
+          </div>
+          ${field("vBases","允许的 API 地址（多个用逗号分隔）","text",(meta.allowed_api_bases||[]).join(", "))}
+          <div class="vault-hint">OpenAI 兼容成员的 KeyEnv 和 API 地址必须与这里匹配。保存不会修改成员配置。</div>`;
+      } else if (type==="http") {
+        const ops=meta.operations || {};
+        const [name,op]=Object.entries(ops)[0]||["read",{}];
+        const complex=Object.keys(ops).length>1 || op.allow_body || op.query_keys?.length || op.description;
+        details.innerHTML=`
+          ${replacing ? field("vBase","服务地址（不含令牌）")+secret("vKey","接口密钥")+
+            '<label>认证方式<select id="vAuth"><option>Bearer</option><option>X-API-Key</option></select></label>' : ""}
+          <label><input id="vAdvanced" type="checkbox" ${complex?"checked":""}> 高级操作白名单</label>
+          <div id="vSimple" class="vault-grid" ${complex?"hidden":""}>
+            ${field("vOp","操作名称","text",name)}
+            <label>请求方法<select id="vMethod">${["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"].map(m=>`<option ${m===op.method?"selected":""}>${m}</option>`).join("")}</select></label>
+            ${field("vPath","固定路径","text",op.path||"/")}
+          </div>
+          <label id="vAdvancedBox" ${complex?"":"hidden"}>白名单 JSON（非密钥）<textarea id="vOps" rows="4" spellcheck="false">${esc(JSON.stringify(ops,null,2))}</textarea></label>`;
+        $("vAdvanced").onchange=()=>{ $("vSimple").hidden=$("vAdvanced").checked; $("vAdvancedBox").hidden=!$("vAdvanced").checked; };
+      } else {
+        details.innerHTML=replacing?`
+          <div class="vault-grid">${field("vHost","主机")}${field("vPort","端口","number",22)}${field("vUser","用户名")}</div>
+          ${secret("vPassword","登录密码（与私钥至少填一项）")}
+          <label>私钥文件（可选，最多 64 KB）<input type="file" id="vKeyFile"></label>
+          ${secret("vPass","私钥口令（可选）")}
+          <div class="vault-hint">仅加密保存，不建立 SSH 连接。</div>`:"";
+      }
+    }
+    kind.onchange=refresh;
+    if(edit) {
+      $("vRotate").onchange=refresh;
+      $("vChangeScope").onchange=()=>{ $("vScope").hidden=!$("vChangeScope").checked; };
+    }
+    refresh();
+    $("vaultBack").onclick=()=>{ controls.replaceChildren(); controls.hidden=true; };
+    save.onclick=async()=>{
+      if(save.disabled) return;
+      save.disabled=true;
+      error.textContent="";
+      const text=id=>$(id).value.trim();
+      const split=s=>s.split(/[,，\n]/).map(s=>s.trim()).filter(Boolean);
+      try {
+        const type=kind.value, replacing=!edit || $("vRotate").checked;
+        const data={alias:text("vAlias"),kind:type,enabled:$("vEnabled").checked,meta:{description:text("vDesc")}};
+        if(!/^[A-Za-z_][A-Za-z0-9_.-]{1,63}$/.test(data.alias)) throw Error("别名需 2–64 字符，以英文字母或下划线开头。");
+        if(!edit || $("vChangeScope").checked) {
+          const ids=Array.from(members.querySelectorAll("input:checked"),m=>m.value);
+          if(!scope.value || !ids.length) throw Error("请选择一个会话和至少一位成员。");
+          data.scope={group_ids:[scope.value],member_ids:ids};
+        }
+        if(type==="api_key") {
+          data.meta.allowed_api_bases=split(text("vBases"));
+          if(!data.meta.allowed_api_bases.length) throw Error("请填写允许的 API 地址。");
+          data.meta.env_name=text("vEnv");
+          if(replacing) data.payload={value:text("vKey")};
+        } else if(type==="http") {
+          if($("vAdvanced").checked) {
+            try { data.meta.operations=JSON.parse(text("vOps")); } catch { throw Error("操作白名单 JSON 格式错误"); }
+          } else {
+            data.meta.operations={[text("vOp")]:{method:text("vMethod"),path:text("vPath")}};
+          }
+          if(replacing) data.payload={base_url:text("vBase"),secret:text("vKey"),
+            ...(text("vAuth")==="Bearer"?{}:{auth_header:"X-API-Key",auth_prefix:""})};
+        } else if(replacing) {
+          const f=$("vKeyFile").files[0];
+          if(!f && !$("vPassword").value) throw Error("请选择私钥文件或输入登录密码。");
+          if(f && (!f.size || f.size>65536)) throw Error("私钥文件为空或超过 64 KB。");
+          data.payload={host:text("vHost"),port:Number(text("vPort")),username:text("vUser"),
+            password:$("vPassword").value,passphrase:$("vPass").value};
+          if(!Number.isInteger(data.payload.port)||data.payload.port<1||data.payload.port>65535) throw Error("端口需为 1–65535。");
+          if(f) {
+            const key=await f.text();
+            if(!/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(key)) throw Error("请选择 PEM 或 OpenSSH 私钥文件。");
+            data.payload.private_key=key;
+          }
+        }
+        if(!save.isConnected || !vaultAdminToken) return;
+        if(data.enabled && !confirm("确认按以上授权范围启用凭证？授权成员将可以使用它。")) return;
+        await vaultAdminApi("/api/vault/items"+(edit?"/"+encodeURIComponent(item.id):""),{method:edit?"PUT":"POST",body:JSON.stringify(data)});
+        if(!save.isConnected) return;
+        controls.replaceChildren();
+        showToast("凭证已保存","success");
+        await loadVaultPane();
+      } catch(err) { error.textContent=err.message.length<120 && !err.message.includes("[object") ? err.message : "保存失败，请检查配置。"; }
+      finally { save.disabled=false; }
+    };
+    $("vAlias").focus();
+  }
+
+
 
   async function vaultAdminApi(url, opts = {}) {
     return api(url, {
       ...opts,
-      headers: { ...(opts.headers || {}), "X-Vault-Admin-Token": vaultAdminToken },
+      headers: { "Content-Type":"application/json", ...(opts.headers || {}), "X-Vault-Admin-Token": vaultAdminToken },
+      redirect: "error", cache: "no-store",
     });
   }
 
   async function loadVaultPane() {
     const pane = $("vaultPane");
     if (!pane) return;
-    let status = { dpapi_available: true, item_count: 0, admin_token_file: "" };
-    try { status = await api("/api/vault/status"); } catch {}
+    const seq=++vaultSeq;
+    if (!["localhost","127.0.0.1","[::1]"].includes(location.hostname)) { lockVault(); return; }
+    let status = { dpapi_available: false, item_count: 0, admin_token_file: "" };
+    try { status = await api("/api/vault/status"); } catch { if(seq===vaultSeq) pane.textContent="无法连接凭证库"; return; }
+    if(seq!==vaultSeq) return;
     pane.innerHTML = `
       <div class="adapter-card vault-card">
-        <strong>🔐 凭证库（Vault）</strong>
-        <div class="vault-hint">铁律：Harness 有权「使用」凭证，不等于有权「读取」明文。列表永不回显密钥；Prompt 只放别名与用途。</div>
-        <div class="vault-hint">边界：DPAPI 绑定当前 Windows 用户（漫游配置等跨机例外见微软说明）；SSH Profile 一期仅加密保存、不执行命令；常驻桌面 GUI MCP 一期不授予凭证调用权。</div>
+        <strong>凭证库 · ${Number(status.item_count)} 条</strong>
+        <div class="vault-hint">仅限本机管理 · Windows 加密${status.dpapi_available?"可用":"不可用"} · 离开设置页自动锁定</div>
+        ${status.admin_token_source==="env" ? "" : '<div class="vault-hint">当前服务未开启管理模式。请先退出托盘程序，再用「凭证管理启动.cmd」启动，设置临时令牌。</div>'}
         <div class="vault-row">
           <input id="vaultAdminTokenInput" type="password" autocomplete="off" placeholder="${vaultAdminToken ? "管理令牌已在本页内存中" : "输入管理令牌（AGENT_GROUP_VAULT_ADMIN_TOKEN）"}">
           <button id="vaultConnectBtn" type="button" class="mini-btn">${vaultAdminToken ? "刷新" : "连接"}</button>
           ${vaultAdminToken ? '<button id="vaultDisconnectBtn" type="button" class="mini-btn">断开</button>' : ""}
         </div>
-        <div class="vault-hint">DPAPI: ${status.dpapi_available ? "可用" : "不可用（非 Windows 将 fail-closed）"} · 条目数: ${status.item_count} · 管理令牌: ${status.admin_token_source === "env" ? "由环境变量 <code>AGENT_GROUP_VAULT_ADMIN_TOKEN</code> 提供" : "未配置（已锁定，请设置 <code>AGENT_GROUP_VAULT_ADMIN_TOKEN</code> 后重启；不落盘、不继承给子进程）"}（前端仅保存在当前页面内存，不写 localStorage）</div>
-        <div class="vault-hint">可用能力：HTTP 绑定端点代理 ✔ · openai_compat 内存绑定 ✔ · SSH 执行 ✘（二期）</div>
+        <div class="vault-hint">支持 API Key、HTTP 绑定接口和 SSH 登录资料。仅向指定会话与成员授权，SSH 仅保存，不执行。</div>
       </div>
       <div id="vaultItemsPane"></div>
       <div id="vaultAuditPane"></div>`;
     const input = $("vaultAdminTokenInput");
+    $("vaultConnectBtn").disabled = status.admin_token_source !== "env" || !status.dpapi_available;
+    input.disabled = $("vaultConnectBtn").disabled;
+    input.onkeydown = e => { if(!e.isComposing && e.key==="Enter") $("vaultConnectBtn").click(); };
     $("vaultConnectBtn").onclick = async () => {
       const val = (input.value || "").trim();
       if (val) vaultAdminToken = val;
@@ -3343,44 +3893,39 @@
       $("vaultAuditPane").innerHTML = "";
       return;
     }
-    let items = [];
+    let items = [], choices = [];
     let audit = [];
     try {
       const res = await vaultAdminApi("/api/vault/items");
+      if(seq!==vaultSeq) return;
       items = res.items || [];
+      choices = await api("/api/groups");
+      if(seq!==vaultSeq) return;
       const aud = await vaultAdminApi("/api/vault/audit?limit=30");
+      if(seq!==vaultSeq) return;
       audit = aud.audit || [];
     } catch (err) {
+      if(seq!==vaultSeq) return;
+      vaultAdminToken = "";
       $("vaultItemsPane").innerHTML = `<div class="adapter-card vault-hint">读取失败：${esc(err.message)}</div>`;
       return;
     }
-    const kindOpts = '<option value="api_key">API Key（openai_compat 内存绑定）</option><option value="http">HTTP 绑定端点（代理）</option><option value="ssh">SSH Profile（仅加密保存）</option>';
+    const labelFor=id=>{const g=choices.find(x=>x.id===id);return g ? g.name+" / "+threadLabel(g) : id;};
     const rows = items.map(it => `
       <tr>
         <td>${esc(it.alias)}</td><td>${esc(it.kind)}</td>
-        <td>${esc((it.scope?.group_ids || []).join(","))} / ${esc((it.scope?.member_ids || []).join(","))}</td>
+        <td>${esc((it.scope?.group_ids || []).map(labelFor).join(","))} / ${esc((it.scope?.member_ids || []).join(","))}</td>
         <td>${it.enabled ? "启用" : "停用"}</td>
         <td>${esc(it.meta?.description || "")}</td>
-        <td><button type="button" class="mini-btn" data-vault-toggle="${esc(it.id)}" data-vault-enabled="${it.enabled ? "1" : "0"}">${it.enabled ? "停用" : "启用"}</button> <button type="button" class="mini-btn" data-vault-del="${esc(it.id)}">删除</button></td>
+        <td><button type="button" class="mini-btn" data-vault-edit="${esc(it.id)}">编辑</button> <button type="button" class="mini-btn" data-vault-toggle="${esc(it.id)}" data-vault-enabled="${it.enabled ? "1" : "0"}">${it.enabled ? "停用" : "启用"}</button> <button type="button" class="mini-btn" data-vault-del="${esc(it.id)}">删除</button></td>
       </tr>`).join("");
     const auditRows = audit.map(a => `
       <tr><td>${esc(a.ts)}</td><td>${esc(a.actor)}</td><td>${esc(a.action)}</td><td>${esc(a.result)}</td><td>${esc(a.item_alias || "")}</td><td><code>${esc(JSON.stringify(a.detail || {}))}</code></td></tr>
     `).join("");
     $("vaultItemsPane").innerHTML = `
       <div class="adapter-card vault-card">
-        <strong>新增凭证（只写不读）</strong>
-        <div class="vault-grid">
-          <input id="vaultAliasInput" placeholder="别名，例如 MIMO_API_KEY / github-api / prod-web">
-          <select id="vaultKindInput">${kindOpts}</select>
-          <input id="vaultGroupsInput" placeholder="授权群 ID（逗号分隔，必填）">
-          <input id="vaultMembersInput" placeholder="授权成员 ID（逗号分隔，必填）">
-          <input id="vaultDescInput" placeholder="用途说明（会进入 Prompt 目录）">
-        </div>
-        <textarea id="vaultPayloadInput" class="vault-json" placeholder='密钥载荷 JSON（只写不读，保存后不再显示）：api_key={"value":"..."} http={"base_url":"https://api.example.com","secret":"..."} ssh={"host":"...","port":22,"username":"root","private_key":"..."}'></textarea>
-        <textarea id="vaultMetaInput" class="vault-json" placeholder='非密钥配置 JSON：api_key={"description":"…","allowed_api_bases":["https://api.example.com/v1"]}；http={"description":"…","operations":{"get_user":{"method":"GET","path":"/user","query_keys":[]}}}'></textarea>
-        <div class="vault-row"><label><input id="vaultEnabledInput" type="checkbox" checked> 启用</label><button type="button" class="mini-btn" id="vaultCreateBtn">保存凭证</button></div>
-      </div>
-      <div class="adapter-card vault-card">
+        <div class="vault-row"><button type="button" class="btn-primary" id="vaultNew">＋ 新增凭证</button></div>
+        <div class="vault-editor" id="vaultEditor" hidden></div>
         <strong>已保存条目（不回显明文）</strong>
         <table class="vault-table"><thead><tr><th>别名</th><th>类型</th><th>群 / 成员</th><th>状态</th><th>说明</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="vault-hint">暂无条目</td></tr>'}</tbody></table>
       </div>`;
@@ -3389,41 +3934,13 @@
         <strong>审计记录（最近 30 条，不含密钥/query/header）</strong>
         <table class="vault-table"><thead><tr><th>时间</th><th>主体</th><th>动作</th><th>结果</th><th>别名</th><th>详情</th></tr></thead><tbody>${auditRows || '<tr><td colspan="6" class="vault-hint">暂无审计</td></tr>'}</tbody></table>
       </div>`;
-    $("vaultCreateBtn").onclick = async () => {
-      const parseJson = (id, label, required) => {
-        const raw = ($(id).value || "").trim();
-        if (!raw) {
-          if (required) throw new Error(label + " 不能为空");
-          return {};
-        }
-        try { return JSON.parse(raw); } catch { throw new Error(label + " 不是合法 JSON"); }
-      };
-      try {
-        const payload = parseJson("vaultPayloadInput", "载荷", true);
-        const meta = parseJson("vaultMetaInput", "配置", false);
-        const alias = ($("vaultAliasInput").value || "").trim();
-        if (!alias) throw new Error("别名不能为空");
-        const splitIds = (raw) => raw.split(",").map(x => x.trim()).filter(Boolean);
-        const body = {
-          alias,
-          kind: $("vaultKindInput").value,
-          scope: {
-            group_ids: splitIds($("vaultGroupsInput").value || ""),
-            member_ids: splitIds($("vaultMembersInput").value || ""),
-          },
-          meta: { ...meta, description: ($("vaultDescInput").value || "").trim() },
-          payload,
-          enabled: $("vaultEnabledInput").checked,
-        };
-        await vaultAdminApi("/api/vault/items", { method: "POST", body: JSON.stringify(body) });
-        showToast("凭证已保存（明文不会回显）", "success");
-        await loadVaultPane();
-      } catch (err) {
-        showToast("保存失败：" + err.message, "error");
-      }
-    };
+    $("vaultNew").onclick=()=>vaultForm(null,choices);
+    pane.querySelectorAll("[data-vault-edit]").forEach(btn=>{
+      btn.onclick=()=>vaultForm(items.find(it=>it.id===btn.dataset.vaultEdit),choices);
+    });
     pane.querySelectorAll("[data-vault-toggle]").forEach(btn => {
       btn.onclick = async () => {
+        if(btn.dataset.vaultEnabled !== "1" && !confirm("确认启用此凭证供已授权的成员使用？")) return;
         try {
           await vaultAdminApi(`/api/vault/items/${encodeURIComponent(btn.dataset.vaultToggle)}`, {
             method: "PUT",
@@ -3492,7 +4009,7 @@
   function renderGroupPicker(keyword = "") {
     const kw = String(keyword || "").trim().toLowerCase();
     const list = (state.groups || []).filter((g) =>
-      !kw || String(g.name || "").toLowerCase().includes(kw) || String(g.id || "").toLowerCase().includes(kw)
+      !kw || String(g.thread?.title || "").toLowerCase().includes(kw) || String(g.name || "").toLowerCase().includes(kw) || String(g.id || "").toLowerCase().includes(kw)
     );
     pickerState.items = list;
     if (pickerState.active >= list.length) pickerState.active = Math.max(0, list.length - 1);
@@ -3502,7 +4019,7 @@
       ? list.map((g, i) => `
         <div class="group-picker-item ${i === pickerState.active ? "active" : ""}" role="option"
              aria-selected="${i === pickerState.active}" data-gid="${esc(g.id)}" data-idx="${i}">
-          <span class="group-picker-name">${esc(g.name || g.id)}</span>
+          <span class="group-picker-name">${esc(g.name || g.id)}${g.thread ? " · " + esc(g.thread.title) : ""}</span>
           <span class="group-picker-meta">${g.active_goal ? "🎯 " + esc(g.active_goal) : esc(g.id)}</span>
         </div>`).join("")
       : `<div class="group-picker-empty">没有匹配的群聊</div>`;
@@ -3563,12 +4080,21 @@
 
   function cycleGroup(dir) {
     if (!$("modalBackdrop").hidden) return;
-    const list = state.groups || [];
-    if (list.length <= 1) return;
-    const idx = list.findIndex((g) => g.id === (pendingGroupId || state.currentGroupId));
-    const next = idx < 0 ? 0 : (idx + dir + list.length) % list.length;
+    const current = pendingGroupId || state.currentGroupId;
+    const order = state.knobRows?.order ?? (state.groups || []).filter(g => !g.thread?.archived).map(g => g.id);
+    if (!order.length) return;
+    const idx = order.indexOf(current);
+    // A collapsed, filtered or archived selection sits between two visible rows.
+    const gap = state.knobRows?.gaps.get(current) ?? 0;
+    const step = idx < 0 ? gap + (dir < 0 ? -1 : 0) : idx + dir;
+    const target = order[(step + order.length) % order.length];
+    if (target === current) return;
     switchView("chat");
-    selectGroup(list[next].id).catch(reportSwitchFailure);
+    selectGroup(target).then(() => {
+      if (!pendingGroupId && state.currentGroupId === target) {
+        $("groupList").querySelector?.(".thread-line.selected")?.scrollIntoView({block:"nearest"});
+      }
+    }).catch(reportSwitchFailure);
   }
 
   function buildGroupedModelSelectHtml(selectId, options, currentVal, placeholderText) {
@@ -4504,6 +5030,12 @@
     };
   }
 
+  function fileOpenButton(a) {
+    if (!["127.0.0.1","localhost","[::1]"].includes(location.hostname) ||
+        !(sourceFile.test(a.original_name) || /\.(pdf|docx|xlsx|pptx|png|jpe?g|webp|gif|txt|log)$/i.test(a.original_name))) return "";
+    return `<button type="button" class="mini-btn" data-open-att="${esc(a.id)}" data-name="${esc(a.original_name)}">打开原件</button>`;
+  }
+
   async function openFilePreview(attId) {
     const a = await api(`/api/files/${attId}/preview`);
     openModal(`文件预览 · ${a.original_name}`, `
@@ -4512,6 +5044,7 @@
       ${a.thumb_path ? `<img src="/api/files/${esc(a.id)}/thumb" style="max-width:100%;max-height:220px;object-fit:contain;border-radius:8px;background:var(--bg-hover)" />` : ""}
       <div class="code-box">${esc(a.extracted_text || "(无提取文本)")}</div>
       <div class="modal-actions">
+        ${fileOpenButton(a)}
         <a class="btn-primary" style="text-decoration:none" href="/api/files/${esc(a.id)}/download">下载原件</a>
       </div>
     `);
@@ -4590,7 +5123,7 @@
         </div>
         <div class="builtin-avatar-grid" id="gsAvatarBuiltins" style="margin-top:6px" hidden></div>
       </div>
-      <div class="form-field"><label>群名称</label><input id="gsName" value="${esc(g.name)}" /></div>
+      <div class="form-field"><label>群名称（本群所有会话共享名称、成员、工作区与权限）</label><input id="gsName" value="${esc(g.name)}" /></div>
       <div class="form-field"><label>群公告</label><textarea id="gsAnn" rows="3">${esc(g.announcement)}</textarea></div>
       <div class="form-field"><label>绑定工作区路径（可选）</label><input id="gsWs" value="${esc(g.workspace_path || "")}" placeholder="如 F:\\dev\\my-project" /></div>
       <div class="form-grid-2">
@@ -4759,13 +5292,16 @@
         btn.textContent = "保存";
       }
     };
+    const row = state.groups.find(x=>x.id===g.id);
+    $("gsDel").hidden = !!row && (rootId(row)!==g.id || state.groups.some(x=>x.id!==g.id && rootId(x)===g.id));
     $("gsDel").onclick = async () => {
       if (!confirm("确定删除该群聊及全部历史记录？")) return;
-      await api(`/api/groups/${g.id}`, { method: "DELETE" });
+      try { await api(`/api/groups/${g.id}`, { method: "DELETE" }); }
+      catch (err) { showToast(err.message, "error"); return; }
       snapshots.delete(g.id);
       state.currentGroupId = null;
       await loadGroups();
-      if (state.groups.length) await selectGroup(state.groups[0].id);
+      if (state.groups.length) await selectGroup((state.groups.find(g=>!g.thread?.archived) || state.groups[0]).id);
       closeModal();
     };
   }
@@ -4959,6 +5495,101 @@
     };
   }
 
+  function openSchedules() {
+    const gid = loadedGroupId;
+    if (!gid || pendingGroupId || state.currentGroupId !== gid) return;
+    const base = "/api/groups/" + gid + "/schedules";
+    const group = state.groups.find(g => g.id === gid);
+    const members = state.members.filter(m => m.effective_enabled && m.adapter_type === "cli_worker" &&
+      !/^(all|user|所有人)$/i.test(m.id));
+    const labels = {once:"仅一次",daily:"每天",weekdays:"周一至周五",weekly:"每周"};
+    const statuses = {queued:"排队中",running:"执行中",succeeded:"已完成",failed:"执行失败",timeout:"超时",cancelled:"已取消"};
+    const date = seconds => new Date(seconds*1000).toLocaleString("zh-CN", {hour12:false});
+    const scope = esc(group?.name) + " / " + esc(threadLabel(group));
+    const hint = 'style="font-size:12px;color:var(--text-sub);line-height:1.7"';
+    const note = `<div ${hint}>仅在本机后台服务运行时派发。忙碌或离线时最多等 10 分钟，过时跳过，不连续补发。清空上下文不会取消定时任务。</div>`;
+    const fail = e => showToast(e.message === "Not Found" ? "请先从系统托盘重启服务" : e.message, "error");
+    function list() {
+      openModal("定时任务", `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+        <strong style="overflow-wrap:anywhere">${scope}</strong><button id="timerNew" class="btn-primary" style="flex:none">＋ 新建任务</button></div>
+        <div id="timerList" aria-live="polite">加载中…</div>${note}`, {wide:true});
+      $("timerNew").onclick = () => form();
+      const box = $("timerList");
+      let stopped = false, busy = false, old = "";
+      async function refresh() {
+        if (stopped || busy) return;
+        busy = true;
+        try {
+          const rows = await api(base);
+          if (stopped) return;
+          const html = rows.map((t,i) => {
+            const next = t.enabled ? (t.due*1000<=Date.now() ? "等待派发" : "下次 "+date(t.due)) : (t.due ? "已暂停" : "已结束");
+            return `<section style="padding:14px 0;border-top:1px solid var(--border)">
+              <div style="display:flex;justify-content:space-between;gap:12px"><strong>${esc(labels[t.cadence])} · @${esc(t.member_id)}</strong><span ${hint}>${esc(next)}</span></div>
+              <div style="margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:110px;overflow:auto">${esc(t.prompt)}</div>
+              ${t.last_at ? `<div ${hint}>上次 ${date(t.last_at)} · ${esc(statuses[t.run_status]||t.last_status)}</div>` : ""}
+              <div class="modal-actions">
+              ${t.due ? `<button class="mini-btn" data-i="${i}" data-task="toggle">${t.enabled?"暂停":"恢复"}</button>`:""}
+              <button class="mini-btn" data-i="${i}" data-task="edit">编辑</button>
+              <button class="mini-btn" data-i="${i}" data-task="delete">删除</button></div></section>`;
+          }).join("") || '<div style="padding:28px;text-align:center;color:var(--text-muted)">此会话还没有定时任务</div>';
+          if (old === html) return;
+          old = box.innerHTML = html;
+          box.onclick = async e => {
+            const b = e.target.closest("[data-task]");
+            if (!b || busy) return;
+            const t = rows[b.dataset.i];
+            if (b.dataset.task === "edit") return form(t);
+            const del = b.dataset.task === "delete";
+            if (del && !confirm("删除该定时任务？已派发的任务不受影响。")) return;
+            busy = true;
+            try {
+              await api(base+"/"+t.id, del ? {method:"DELETE"} : {method:"PATCH",body:JSON.stringify({enabled:!t.enabled})});
+            } catch (err) { fail(err); }
+            finally { busy = false; refresh(); }
+          };
+        } catch (err) {
+          if (!stopped) { box.textContent = "未能加载定时任务"; fail(err); stopped = true; }
+        } finally { busy = false; }
+      }
+      const poll = setInterval(refresh,5000);
+      state.modalCleanup = () => {stopped=true;clearInterval(poll);};
+      refresh();
+    }
+    function form(task) {
+      const soon = new Date(Date.now()+5*60000);
+      const start = task?.start_local || new Date(soon.getTime()-soon.getTimezoneOffset()*60000).toISOString().slice(0,16);
+      openModal(task ? "编辑定时任务" : "新建定时任务", `
+        <strong>${scope}</strong>
+        <div class="form-field"><label for="timerWho">执行成员</label><select id="timerWho">
+        ${members.map(m=>`<option value="${esc(m.id)}" ${m.id===task?.member_id?"selected":""}>${esc(m.display_name)} · @${esc(m.id)}</option>`).join("")}</select></div>
+        <div class="form-grid-2">
+          <div class="form-field"><label for="timerTime">首次执行（本机时间）</label><input type="datetime-local" id="timerTime" value="${esc(start)}"/></div>
+          <div class="form-field"><label for="timerRepeat">重复（每周按首次日期的星期）</label><select id="timerRepeat">
+            ${Object.entries(labels).map(([k,v])=>`<option value="${k}" ${k===task?.cadence?"selected":""}>${v}</option>`).join("")}
+          </select></div>
+        </div>
+        <div class="form-field"><label for="timerPrompt">任务指令</label><textarea id="timerPrompt" rows="5" maxlength="4000" placeholder="例如：汇总本会话中尚未解决的问题，按优先级列出。">${esc(task?.prompt||"")}</textarea></div>
+        <div ${hint}>${members.length ? "按本会话权限自动发送，可能消耗模型额度。" : "本会话没有已启用的自动执行成员。"}</div>${note}
+        <div class="modal-actions"><button id="timerBack" class="mini-btn">返回</button><button id="timerSave" class="btn-primary" ${members.length?"":"disabled"}>保存并启用</button></div>`,{wide:true});
+      $("timerBack").onclick = list;
+      const save = $("timerSave");
+      save.onclick = async () => {
+        const data = {member_id:$("timerWho").value, start_local:$("timerTime").value,
+          cadence:$("timerRepeat").value, prompt:$("timerPrompt").value.trim()};
+        if (!data.prompt || !data.start_local || !data.member_id) return showToast("请填写成员、时间和任务指令","error");
+        save.disabled=true;
+        try {
+          await api(base+(task?"/"+task.id:""),{method:task?"PATCH":"POST",body:JSON.stringify(data)});
+          showToast("定时任务已启用","success");
+          if (save.isConnected && !$("modalBackdrop").hidden) list();
+        } catch (err) { fail(err); }
+        finally { save.disabled=false; }
+      };
+    }
+    list();
+  }
+
   function openGoalModal() {
     if (!state.currentGroupId) {
       showToast("请先选择一个群聊", "error");
@@ -5150,7 +5781,6 @@
     $("groupSettingsBtn").onclick = () => openGroupSettings();
     $("editAnnBtn").onclick = () => openGroupSettings("gsAnn");
     $("chatRpBadge").onclick = () => openGroupSettings("gsRp");
-    $("accessModePill").onclick = () => openGroupSettings("gsAccessMode");
     $("composerAccessBadge").onclick = () => openGroupSettings("gsAccessMode");
     $("triggerModePill").onclick = () => openGroupSettings("gsTriggerMode");
     $("sendToAllBtn").onclick = sendToAllFromHint;
@@ -5168,6 +5798,9 @@
     }
     $("workTab").onclick = () => selectWork(true);
     $("rightMemberTitle").onclick = () => selectWork(false);
+    window.addEventListener("focus", reconcileDrafts);
+    document.addEventListener("visibilitychange", reconcileDrafts);
+    setInterval(reconcileDrafts, 15000);
     setInterval(tickWork, 1000);
     $("workList").onclick = async e => {
       const {source, stop} = e.target.dataset;
@@ -5202,9 +5835,40 @@
         btn.textContent = prev;
       }
     };
-    $("roundtableHeaderBtn").onclick = openRoundtableModal;
     $("roundtableComposerBtn").onclick = openRoundtableModal;
     $("goalBtn").onclick = openGoalModal;
+    const clearBtn = $("clearContextBtn");
+    clearBtn.hidden = !["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+    $("schedulesBtn").hidden = clearBtn.hidden;
+    $("schedulesBtn").onclick = openSchedules;
+    clearBtn.onclick = async () => {
+      const id = loadedGroupId;
+      if (!id || pendingGroupId || state.currentGroupId !== id || clearBtn.disabled) return;
+      const last = state.messages.at(-1)?.id || 0;
+      if (!confirm(`清空「${state.currentGroup.name}」的上下文？\n\n下次发言将从新对话开始。重置本群 Agent 会话和摘要，结束当前目标并取消待确认操作。\n聊天记录、文件和群设置保留。外部桌面会话的记忆不受影响。\n\n此操作不能撤销。`)) return;
+      clearBtn.disabled = true;
+      try {
+        const result = await api(`/api/groups/${id}/clear-context`, {
+          method: "POST", body: JSON.stringify({ last_message_id: last }),
+        });
+        if (loadedGroupId !== id || state.currentGroupId !== id) return;
+        state.currentGroup = result.group;
+        const entry = snapshotFor(id);
+        entry.group = result.group;
+        mergeMessages(entry, [result.message], "add");
+        state.replyTo = null;
+        renderReplyBar();
+        renderGroupHeader();
+        renderGoalBanner();
+        renderDecisionBanner();
+        renderMessages(true);
+        showToast("已清空上下文，聊天记录已保留", "success");
+      } catch (err) {
+        showToast("清空失败：" + err.message, "error");
+      } finally {
+        clearBtn.disabled = false;
+      }
+    };
     $("summarizeBtn").onclick = async () => {
       if (!confirm("调用默认可用 Worker 生成本群阶段性总结并置顶？")) return;
       $("summarizeBtn").disabled = true;
@@ -5212,11 +5876,32 @@
       catch (err) { showToast("总结失败：" + err.message, "error"); }
       finally { $("summarizeBtn").disabled = false; }
     };
-    $("exportBtn").onclick = (e) => { e.stopPropagation(); $("exportMenu").hidden = !$("exportMenu").hidden; };
+    const more = $("chatMore"), menu = $("moreMenu"), trigger = $("moreBtn");
+    function setMore(open) {
+      menu.hidden = !open;
+      trigger.setAttribute("aria-expanded", String(open));
+      if (!open) $("exportMenu").open = false;
+    }
+    trigger.onclick = () => setMore(menu.hidden);
+    menu.addEventListener("click", e => {
+      if (e.target.closest("button")) setMore(false);
+    });
+    document.addEventListener("click", e => {
+      if (!menu.hidden && !more.contains(e.target)) setMore(false);
+    }, true);
+    document.addEventListener("focusin", e => {
+      if (!menu.hidden && !more.contains(e.target)) setMore(false);
+    });
+    document.addEventListener("keydown", e => {
+      if (menu.hidden || e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setMore(false);
+      trigger.focus();
+    }, true);
     $("exportMenu").querySelectorAll("button").forEach((b) => {
       b.onclick = () => {
         window.open(`/api/groups/${state.currentGroupId}/export?format=${b.dataset.export}`, "_blank");
-        $("exportMenu").hidden = true;
       };
     });
     $("openSearchBtn").onclick = () => {
@@ -5473,7 +6158,6 @@
     // Global click dismiss popovers
     document.addEventListener("click", () => {
       $("msgContextMenu").hidden = true;
-      $("exportMenu").hidden = true;
       $("emojiPopover").hidden = true;
       $("mentionPopover").hidden = true;
     });
@@ -5491,6 +6175,15 @@
           const updated = prompt("编辑消息：", m.content);
           if (updated != null && updated.trim()) await api(`/api/messages/${m.id}`, { method: "PATCH", body: JSON.stringify({ content: updated }) });
         } else if (act === "rerun") await api(`/api/messages/${m.id}/rerun`, { method: "POST" });
+        else if (act === "details") {
+          const meta = m.metadata || {};
+          const cs = computeCacheStats(meta.input_tokens, meta.cache_read_tokens, meta.cache_hit_rate);
+          openModal("消息详情", [
+            ["消息编号", m.id], ["发送者", m.sender_id], ["发送时间", fmtTime(m.created_at)],
+            ["接力轮次", m.hop ?? 0], ["模型", meta.model_used], ["缓存读取", cs?.text],
+          ].filter(([, v]) => v != null).map(([k,v]) =>
+            `<p>${k}：${esc(String(v))}</p>`).join(""));
+        }
         else if (act === "view_run") {
           if (m.metadata?.run_id) openRunModal(m.metadata.run_id);
           else showToast("这条消息没有关联的 Run 记录。", "error");

@@ -307,6 +307,11 @@ def test_api_continue_relay_cursor_upload_limit_and_inbox(tmp_path: Path):
         # Deleting the group clears scheduler lock/status entries
         sched = app.state.scheduler
         assert any(k[0] == gid for k in sched._member_locks)
+        # A relay can still be running after the first Codex message appears.
+        deadline = time.monotonic() + 4
+        while sched._group_has_active_runs(gid) and time.monotonic() < deadline:
+            time.sleep(0.025)
+        assert not sched._group_has_active_runs(gid)
         assert client.delete(f"/api/groups/{gid}").status_code == 200
         assert not any(k[0] == gid for k in sched._member_locks)
         assert not any(k[0] == gid for k in sched._member_status)

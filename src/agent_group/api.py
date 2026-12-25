@@ -119,6 +119,52 @@ def create_app(
     # Treat the management token itself as a secret for logs/SSE/trace/message redaction.
     vault_service.redactor.register(vault_admin_token)
 
+    async def run_due_schedules():
+        now = int(time.time())
+        for task in store.due_schedules(now):
+            gid, mid = task["group_id"], task["member_id"]
+            group = store.get_group(gid)
+            if not group:
+                continue
+            member = store.get_member_view(gid, mid)
+            if store.thread_info(gid)["archived"] or not store.schedule_scope_matches(task, group):
+                store.claim_schedule(task, now, "会话归档或权限变化，已暂停", disable=True)
+                continue
+            if not member or not member.effective_enabled or member.adapter_type != "cli_worker":
+                store.claim_schedule(task, now, "成员不可用，已暂停", disable=True)
+                continue
+            if now - task["due"] > 600:
+                store.claim_schedule(task, now, "超过 10 分钟，已跳过")
+                continue
+            if (group.paused or group.goal_status not in ("idle","done") or group.pending_action_json
+                    or scheduler._group_has_active_runs(gid) or store.list_pending_deferred(gid)
+                    or scheduler._auto_group_lock(gid).locked()):
+                continue
+            if not store.claim_schedule(task, now, "已领取，未确认派发"):
+                continue
+            msg_id = None
+            try:
+                msg = store.append_message(group_id=gid, sender_id="user", sender_type="human",
+                    content=f"⏱ 定时任务 · @{mid}\n{task['prompt']}", mentions=[mid],
+                    chain_id="timer-" + uuid.uuid4().hex, metadata={"schedule_id":task["id"]})
+                msg_id = msg.id
+                store.begin_human_chain(gid)
+                await bus.publish("message", msg.model_dump(), group_id=gid)
+                runs = await scheduler.handle_new_message(msg)
+                store.finish_schedule(task, "已派发" if runs else "未派发，请检查成员状态", msg_id)
+            except Exception:
+                logger.exception("Scheduled dispatch failed: %s", task["id"])
+                store.finish_schedule(task, "派发异常，请核对运行记录", msg_id)
+
+    async def schedule_loop():
+        while True:
+            try:
+                await run_due_schedules()
+                await scheduler.check_stalled_workers()
+            except Exception:
+                logger.exception("Schedule tick failed")
+            await asyncio.sleep(2)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         # Non-blocking initial adapter probe
@@ -165,9 +211,12 @@ def create_app(
                 logger.info("resumed auto pending batches for %d group(s)", resumed)
         except Exception:
             logger.exception("auto pending recovery failed")
+        timer_job = asyncio.create_task(schedule_loop())
         try:
             yield
         finally:
+            timer_job.cancel()
+            await asyncio.gather(timer_job, return_exceptions=True)
             try:
                 await scheduler.shutdown_auto_flush()
             except Exception:
@@ -175,8 +224,9 @@ def create_app(
             await scheduler.close_compactions()
             store.close()
 
-    app = FastAPI(title="agent-group", version="0.3.4", lifespan=lifespan)
+    app = FastAPI(title="agent-group", version="0.4.0", lifespan=lifespan)
     app.state.settings = cfg
+    app.state.run_due_schedules = run_due_schedules
     app.state.store = store
     app.state.bus = bus
     app.state.files = file_pipe
@@ -427,7 +477,7 @@ def create_app(
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "version": "0.3.4"}
+        return {"ok": True, "version": "0.4.0"}
 
     @app.get("/api/health/adapters")
     async def adapters_health():
@@ -508,6 +558,56 @@ def create_app(
             return {"local": False, "authenticated": False, "group_ids": [], "expires_at": None}
         return {"local": False, "authenticated": True, **info}
 
+    def require_thread_access(request: Request, gid: str):
+        if not is_local_request(request) or request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin","none"):
+            raise HTTPException(403, "仅本机可管理会话")
+        if not store.get_group(gid):
+            raise HTTPException(404, "会话不存在")
+
+    @app.get("/api/groups/{group_id}/schedules")
+    async def list_schedules(group_id: str, request: Request):
+        require_thread_access(request, group_id)
+        return store.schedules(group_id)
+
+    def save_schedule(group_id, request, body, task_id=None):
+        require_thread_access(request, group_id)
+        try:
+            tid = store.change_schedule(group_id, body, int(time.time()), task_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"id":tid}
+
+    @app.post("/api/groups/{group_id}/schedules")
+    async def create_schedule(group_id: str, request: Request, body: dict):
+        return save_schedule(group_id,request,body)
+
+    @app.patch("/api/groups/{group_id}/schedules/{task_id}")
+    async def update_schedule(group_id: str, task_id: str, request: Request, body: dict):
+        if "delete" in body:
+            raise HTTPException(422, "无效操作")
+        return save_schedule(group_id,request,body,task_id)
+
+    @app.delete("/api/groups/{group_id}/schedules/{task_id}")
+    async def delete_schedule(group_id: str, task_id: str, request: Request):
+        return save_schedule(group_id,request,{"delete":True},task_id)
+
+    @app.post("/api/groups/{group_id}/threads")
+    async def new_thread(group_id: str, request: Request):
+        require_thread_access(request, group_id)
+        tid = store.create_thread(group_id)
+        await bus.publish("threads_changed", {"id":tid}, group_id=tid)
+        return {"id":tid, "thread":store.thread_info(tid)}
+
+    @app.patch("/api/groups/{group_id}/thread")
+    async def edit_thread(group_id: str, request: Request, body: dict):
+        require_thread_access(request, group_id)
+        try:
+            thread = store.edit_thread(group_id, body)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        await bus.publish("threads_changed", {"id":group_id}, group_id=group_id)
+        return thread
+
     @app.get("/api/groups")
     async def list_groups(request: Request):
         groups = store.list_groups()
@@ -528,6 +628,7 @@ def create_app(
             out.append(
                 {
                     **(g.model_dump() if local else _remote_safe_group(g)),
+                    **({"thread": store.thread_info(g.id)} if local else {}),
                     "last_message": last_msg,
                     "member_count": len(members),
                     "active_count": sum(1 for m in members if m.runtime_status in ("running", "queued")),
@@ -580,7 +681,13 @@ def create_app(
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
         _require_group_access(request, group_id, write=True)
-        ok = store.delete_group(group_id)
+        if scheduler._group_has_active_runs(group_id) or store.list_pending_deferred(group_id):
+            raise HTTPException(409, "请先结束该会话中的任务")
+        try:
+            ok = store.delete_group(group_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        await bus.publish("group_deleted", {"id":group_id}, group_id=group_id)
         if not ok:
             raise HTTPException(404, "群聊不存在")
         scheduler.cleanup_group(group_id)
@@ -1111,6 +1218,26 @@ def create_app(
             "updated_at": None,
         }
 
+    @app.post("/api/groups/{group_id}/clear-context")
+    async def clear_context(group_id: str, request: Request, body: dict):
+        if not is_local_request(request) or request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+            raise HTTPException(403, "仅限本机群聊窗口操作")
+        _require_group_access(request, group_id, write=True)
+        if not store.get_group(group_id):
+            raise HTTPException(404, "群聊不存在")
+        expected = body.get("last_message_id")
+        if type(expected) is not int or expected < 0:
+            raise HTTPException(422, "需要最后一条消息编号")
+        try:
+            marker = scheduler.clear_context(group_id, expected)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        group = store.get_group(group_id).model_dump()
+        message = store.get_message(marker).model_dump()
+        await bus.publish("group_updated", group, group_id=group_id)
+        await bus.publish("message", message, group_id=group_id)
+        return {"group": group, "message": message}
+
     @app.post("/api/groups/{group_id}/members/{member_id}/reset-session")
     async def reset_member_session(group_id: str, member_id: str):
         if not store.get_group(group_id):
@@ -1270,6 +1397,10 @@ def create_app(
             raise HTTPException(404, "群聊不存在")
         _require_group_access(request, group_id, write=True)
 
+        if payload.reply_to_id is not None:
+            parent = store.get_message(payload.reply_to_id)
+            if not parent or parent.group_id != group_id:
+                raise HTTPException(400, "不能跨会话引用消息")
         att_ids = list(payload.attachment_ids)
         # Ingest explicit local file paths + auto-detected existing paths in text
         local_paths = list(payload.local_file_paths)
@@ -1404,6 +1535,8 @@ def create_app(
         if not msg:
             raise HTTPException(404, "消息不存在")
         _require_group_access(request, msg.group_id, write=True)
+        if msg.id <= store.context_floor(msg.group_id):
+            raise HTTPException(409, "该消息属于旧上下文，请重新发送")
         runs = await scheduler.handle_new_message(msg, force_relay=True)
         return {"dispatched_runs": [_run_summary(r) for r in runs]}
 
@@ -1445,6 +1578,8 @@ def create_app(
         old = store.get_run(run_id)
         if old is not None:
             _require_group_access(request, old.group_id, write=True)
+            if old.trigger_msg_id and old.trigger_msg_id <= store.context_floor(old.group_id):
+                raise HTTPException(409, "该任务属于旧上下文，请重新发送")
         active_before = (
             store.find_active_run(old.group_id, old.member_id, old.trigger_msg_id)
             if old is not None and old.trigger_msg_id is not None

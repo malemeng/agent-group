@@ -61,7 +61,7 @@ a_gui = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["pytest", "_pytest", "tkinter", "matplotlib", "numpy", "scipy"],
+    excludes=["pytest", "_pytest", "matplotlib", "numpy", "scipy"],
     noarchive=False,
 )
 
@@ -74,7 +74,7 @@ a_cli = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["pytest", "_pytest", "tkinter", "matplotlib", "numpy", "scipy"],
+    excludes=["pytest", "_pytest", "matplotlib", "numpy", "scipy"],
     noarchive=False,
 )
 

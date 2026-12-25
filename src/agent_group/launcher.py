@@ -315,6 +315,7 @@ def start_server_process(
     port: int,
     *,
     server_log_path: Path,
+    vault_session: str | None = None,
     python_exe: Path | None = None,
     cwd: Path | None = None,
 ) -> tuple[subprocess.Popen[bytes], IO[str]]:
@@ -327,6 +328,8 @@ def start_server_process(
 
     cmd = build_server_command(host, port, python_exe=python_exe)
     env = os.environ.copy()
+    if vault_session:
+        env["AGENT_GROUP_VAULT_ADMIN_TOKEN"] = vault_session
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
@@ -653,6 +656,31 @@ def _load_tray_image(icon_path: Path):
     return fallback
 
 
+def _ask_vault_token() -> str | None:
+    """Explicit desktop launch only; do not use the clipboard, argv or token files."""
+    from tkinter import Tk, simpledialog, messagebox
+    root = Tk()
+    root.withdraw()
+    try:
+        while True:
+            value = simpledialog.askstring("Agent QQ 群 · 凭证管理", "设置本次运行的临时管理令牌（至少 20 位可见英文字符或数字）。"
+                "\n稍后在设置页输入同一令牌。请勿使用业务密码或 API Key。"
+                "\n退出托盘程序后失效，取消则不启动。", show="*", parent=root)
+            if value is None:
+                return None
+            if not (20 <= len(value) <= 128 and value.isascii() and value.isprintable() and " " not in value):
+                messagebox.showwarning("格式不符","请输入 20–128 个非空格 ASCII 可见字符。", parent=root)
+                continue
+            again = simpledialog.askstring("确认管理令牌","请再次输入本次临时管理令牌",show="*",parent=root)
+            if again is None:
+                return None
+            if value == again:
+                return value
+            messagebox.showwarning("令牌不一致","两次输入不同，请重试。",parent=root)
+    finally:
+        root.destroy()
+
+
 class AgentGroupTrayApp:
     def __init__(self, settings: AppSettings | None = None, *, host: str = DEFAULT_HOST) -> None:
         self.settings = settings or AppSettings(host=host)
@@ -666,6 +694,7 @@ class AgentGroupTrayApp:
         self._shutting_down = False
         self._icon: Any = None
         self._mutex = _SingleInstanceMutex()
+        self._vault_session = None
 
     @property
     def url(self) -> str:
@@ -691,6 +720,7 @@ class AgentGroupTrayApp:
                 self.host,
                 self.port,
                 server_log_path=self.paths["server_log"],
+                vault_session=self._vault_session,
                 cwd=self.paths["project_root"],
             )
             save_launcher_state(
@@ -806,6 +836,10 @@ class AgentGroupTrayApp:
         # 1. Fast single-instance check against already-healthy server
         existing_url = find_running_server_url(self.paths["state_path"], host=self.host)
         if existing_url:
+            if "--vault-admin" in sys.argv:
+                from tkinter import messagebox
+                messagebox.showinfo("凭证管理", "检测到已有服务。请先等待任务完成，右键托盘图标选择退出，再启动凭证管理。")
+                return 1
             logger.info("Existing server detected at %s; opening window and exiting", existing_url)
             open_app_window(existing_url, self.paths["browser_profile"])
             return 0
@@ -826,6 +860,10 @@ class AgentGroupTrayApp:
 
         atexit.register(self.shutdown)
         try:
+            if "--vault-admin" in sys.argv and not self.settings.vault_admin_token:
+                self._vault_session = _ask_vault_token()
+                if self._vault_session is None:
+                    return 0
             ready = self._start_server(preferred_port=DEFAULT_PORT)
             if ready:
                 open_app_window(self.url, self.paths["browser_profile"])

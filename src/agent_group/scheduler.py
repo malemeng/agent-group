@@ -443,6 +443,8 @@ class ActiveRunHandle:
     member_id: str
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
+    progress_at: float | None = None
+    reported: bool = False
 
 
 class GroupScheduler:
@@ -480,6 +482,8 @@ class GroupScheduler:
         self._max_slots = clamp_global_concurrency(initial_slots)
         self._active_slots = 0
         self._slot_cond = asyncio.Condition()
+        self._admin_waiters = 0
+        self._admin_slots = 0
         self._member_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_runs: dict[str, ActiveRunHandle] = {}
         self._member_runs: dict[tuple[str, str], dict[str, str]] = {}
@@ -606,31 +610,103 @@ class GroupScheduler:
             return
         self._spawn(self._notify_slot_waiters())
 
-    async def _acquire_slot(self, cancel_event: asyncio.Event | None = None) -> bool:
+    def _slot_role(self, gid: str, mid: str, *, summary: bool = False) -> str:
+        group = self.store.get_group(gid)
+        if not group or not group.admin_member_id or group.trigger_mode != "smart":
+            return "normal"
+        admin, _ = self._resolve_usable_admin(group)
+        if not admin:
+            return "normal"
+        return "admin" if not summary and mid == admin.id else "worker"
+
+    def _worker_snapshot(self, gid: str, admin: str) -> str:
+        lines = []
+        now = time.monotonic()
+        for h in self._active_runs.values():
+            if h.group_id != gid or h.member_id == admin or h.cancel_event.is_set():
+                continue
+            status = self._member_runs.get((gid,h.member_id), {}).get(h.run_id)
+            if status == "running" and h.progress_at is not None:
+                lines.append(f"{h.member_id}：执行中，距上次可见进展 {int(now-h.progress_at)} 秒")
+            elif status == "queued":
+                lines.append(f"{h.member_id}：排队中")
+        return "；".join(lines[:16])
+
+    async def check_stalled_workers(self) -> None:
+        """One observation per silent run. No interruption, retry or automatic delegation."""
+        now = time.monotonic()
+        stalled: dict[str, list[ActiveRunHandle]] = {}
+        for h in list(self._active_runs.values()):
+            if (h.progress_at is not None and not h.reported and not h.cancel_event.is_set()
+                    and now - h.progress_at >= 300):
+                stalled.setdefault(h.group_id, []).append(h)
+        for gid, handles in stalled.items():
+            group = self.store.get_group(gid)
+            if (not group or not group.admin_member_id or group.paused or group.pending_action_json
+                    or group.admin_mode != "proactive" or group.trigger_mode != "smart"
+                    or group.goal_status in ("paused","waiting_user") or self.store.thread_info(gid)["archived"]):
+                continue
+            admin, _ = self._resolve_usable_admin(group)
+            if (not admin or self._member_runs.get((gid, admin.id)) or self.store.list_pending_deferred(gid)
+                    or self._active_slots >= self._max_slots):
+                continue
+            targets = [h for h in handles if h.member_id != admin.id and not h.cancel_event.is_set()
+                       and self._member_runs.get((gid,h.member_id), {}).get(h.run_id) == "running"
+                       and time.monotonic()-h.progress_at >= 300]
+            if not targets:
+                continue
+            names = "、".join(h.member_id for h in targets)
+            notice = self.store.append_message(group_id=gid, sender_id="system", sender_type="system",
+                msg_type="system", chain_id="watch-"+uuid.uuid4().hex[:12],
+                content=f"进度巡检：{names} 已超过 5 分钟没有可见进展，任务仍在运行。请管理员核对。",
+                metadata={"reason":"worker_stall","run_ids":[h.run_id for h in targets]})
+            for h in targets:
+                h.reported = True
+            await self.bus.publish("message", notice.model_dump(), group_id=gid)
+            await self._dispatch_goal_admin(gid, notice.id, chain_id=notice.chain_id, hop=1,
+                hint="这是进度巡检。仅根据当前运行状态简短向群主报告；无新输出不等于失败。"
+                     "不要调用工具、派单、重试、取消、修改目标或要求用户拍板。", report_only=True)
+
+    async def _acquire_slot(self, cancel_event: asyncio.Event | None = None, *, role: str = "normal") -> bool:
         """Wait for a global slot; cancels promptly when cancel_event is set."""
         async with self._slot_cond:
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    return False
-                if self._active_slots < self._max_slots:
-                    self._active_slots += 1
-                    return True
-                await self._slot_cond.wait()
+            priority = role == "admin"
+            if priority:
+                self._admin_waiters += 1
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False
+                    # Managed workers leave the last slot available for the admin.
+                    # A user-configured hard cap (including one) is never exceeded.
+                    reserve = int(role == "worker" and self._max_slots > 1 and not self._admin_slots)
+                    if (priority or not self._admin_waiters) and self._active_slots < self._max_slots - reserve:
+                        self._active_slots += 1
+                        if priority:
+                            self._admin_slots += 1
+                        return True
+                    await self._slot_cond.wait()
+            finally:
+                if priority:
+                    self._admin_waiters -= 1
+                    self._slot_cond.notify_all()
 
-    async def _release_slot(self) -> None:
+    async def _release_slot(self, *, role: str = "normal") -> None:
         async with self._slot_cond:
+            if role == "admin":
+                self._admin_slots -= 1
             if self._active_slots > 0:
                 self._active_slots -= 1
             self._slot_cond.notify_all()
 
     @asynccontextmanager
-    async def _slot_gate(self, cancel_event: asyncio.Event | None = None):
-        acquired = await self._acquire_slot(cancel_event)
+    async def _slot_gate(self, cancel_event: asyncio.Event | None = None, *, role: str = "normal"):
+        acquired = await self._acquire_slot(cancel_event, role=role)
         try:
             yield acquired
         finally:
             if acquired:
-                await self._release_slot()
+                await self._release_slot(role=role)
 
     def cleanup_group(self, group_id: str) -> None:
         """Cancel active runs and evict per-group lock/status caches when a group is deleted."""
@@ -799,11 +875,12 @@ class GroupScheduler:
         chain_id: str,
         hop: int,
         hint: str,
+        report_only: bool = False,
     ) -> RunRecord | None:
         group = self.store.get_group(group_id)
         if not group:
             return None
-        if hint and "[[CHOICES" not in hint.upper():
+        if not report_only and hint and "[[CHOICES" not in hint.upper():
             hint = (
                 hint
                 + "\n如需群主拍板：末尾附 [[NEED_USER]]，并紧跟一行 [[CHOICES: 推荐项 | 备选项 | ...]]"
@@ -834,6 +911,7 @@ class GroupScheduler:
                 run.id,
                 trigger_msg_id,
                 handle,
+                skip_relay=report_only,
                 admin_review_hint=hint,
             )
         )
@@ -1027,6 +1105,9 @@ class GroupScheduler:
                 cur_trace = last_trace
                 cur_trace_sig = last_trace_sig
 
+            handle = self._active_runs.get(run_id)
+            if handle and (draft_text != last_draft or phase != last_phase or cur_trace_sig != last_trace_sig):
+                handle.progress_at = now
             if not force:
                 phase_changed = phase != last_phase
                 trace_state_changed = cur_trace_sig != last_trace_sig
@@ -1083,7 +1164,7 @@ class GroupScheduler:
         mentions from earlier messages without mutating the stored trigger message.
         """
         group = self.store.get_group(msg.group_id)
-        if not group or msg.deleted or msg.msg_type in ("system", "error", "summary"):
+        if not group or msg.id <= self.store.context_floor(msg.group_id) or msg.deleted or msg.msg_type in ("system", "error", "summary"):
             return []
         if group.pause_reason in ("manual", "goal_paused") and not force_relay:
             return []
@@ -1227,6 +1308,11 @@ class GroupScheduler:
                 return [run] if run else []
 
         trigger_mode = getattr(group, "trigger_mode", None) or "mention"
+        if msg.sender_type == "human" and not mentions and trigger_mode == "smart" and group.admin_member_id:
+            admin, reason = self._resolve_usable_admin(group)
+            if not admin:
+                await self._notify_admin_unavailable(group, reason or "管理员不可用")
+                return []
         last_agent_id = (
             self.store.get_last_agent_sender(group.id)
             if msg.sender_type == "human" and not mentions and hasattr(self.store, "get_last_agent_sender")
@@ -1309,7 +1395,7 @@ class GroupScheduler:
 
     async def retry_run(self, run_id: str) -> RunRecord | None:
         old = self.store.get_run(run_id)
-        if not old or old.trigger_msg_id is None:
+        if not old or old.trigger_msg_id is None or old.trigger_msg_id <= self.store.context_floor(old.group_id):
             return None
         existing = self.store.find_active_run(old.group_id, old.member_id, old.trigger_msg_id)
         if existing is not None:
@@ -1483,8 +1569,23 @@ class GroupScheduler:
         if blocked or not claimed:
             # Paused groups keep the batch pending; a later resume/unpause re-arms the flush.
             return None
+        group = self.store.get_group(group_id)
+        if group and group.admin_member_id:
+            # A fresh address is not a continuation of an older queued request.
+            # Coalesce only adjacent messages addressed to the same recipients.
+            batches: list[list[Message]] = []
+            for item in claimed:
+                if not batches or set(batches[-1][-1].mentions) != set(item.mentions):
+                    batches.append([])
+                batches[-1].append(item)
+            result = []
+            for batch in batches:
+                result.extend(await self._dispatch_claimed(group_id, batch, []))
+            return result
+        return await self._dispatch_claimed(group_id, claimed, self.cancel_queued_before(group_id, claimed[-1].id))
+
+    async def _dispatch_claimed(self, group_id: str, claimed: list[Message], carried: list[str]) -> list[RunRecord]:
         trigger = claimed[-1]
-        carried = self.cancel_queued_before(group_id, trigger.id)
         union: list[str] = []
         for item in claimed:
             for mention in item.mentions:
@@ -1553,6 +1654,16 @@ class GroupScheduler:
         self.schedule_auto_flush(group_id, immediate=True)
         return True
 
+    def clear_context(self, group_id: str, expected_id: int) -> int:
+        if (self._group_has_active_runs(group_id) or self._auto_group_lock(group_id).locked()
+                or group_id in self._compact_tasks):
+            raise ValueError("群任务尚未结束，请稍后再试")
+        marker = self.store.clear_context(group_id, expected_id)
+        self._auto_last_result.pop(group_id, None)
+        self._summary_cooldown.pop(group_id, None)
+        self._summary_backoff_until.pop(group_id, None)
+        return marker
+
     def _group_has_active_runs(self, group_id: str) -> bool:
         if any(handle.group_id == group_id for handle in self._active_runs.values()):
             return True
@@ -1569,12 +1680,13 @@ class GroupScheduler:
             preferred = self.store.get_message(preferred_id)
             if (
                 preferred
+                and preferred.id > self.store.context_floor(group_id)
                 and not preferred.deleted
                 and preferred.group_id == group_id
                 and preferred.msg_type == "chat"
             ):
                 return preferred
-        recent = self.store.list_messages(group_id, limit=60)
+        recent = self.store.context_messages(group_id, limit=60)
         return next(
             (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),
             None,
@@ -1725,7 +1837,7 @@ class GroupScheduler:
         if admin_member is None:
             await self._notify_admin_unavailable(group, reason or "管理员不可用")
             return None
-        recent = self.store.list_messages(group_id, limit=60)
+        recent = self.store.context_messages(group_id, limit=60)
         trigger_msg = next(
             (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),
             None,
@@ -1849,7 +1961,8 @@ class GroupScheduler:
                     await self._finish_cancelled(run)
                     return
 
-                async with self._slot_gate(handle.cancel_event) as acquired:
+                role = self._slot_role(run.group_id, run.member_id)
+                async with self._slot_gate(handle.cancel_event, role=role) as acquired:
                     if not acquired:
                         await self._finish_cancelled(run)
                         return
@@ -1861,7 +1974,7 @@ class GroupScheduler:
                     all_members = self.store.list_group_members(run.group_id)
                     member = next((m for m in all_members if m.id == run.member_id), None)
                     trigger_msg = self.store.get_message(trigger_msg_id)
-                    if not group or not member or not trigger_msg:
+                    if not group or not member or not trigger_msg or trigger_msg.id <= self.store.context_floor(run.group_id):
                         updated = self.store.update_run(
                             run_id,
                             status="failed",
@@ -1906,7 +2019,7 @@ class GroupScheduler:
 
                     # Snapshot must count non-deleted rows, otherwise tombstones
                     # silently consume window slots and drop real unread messages.
-                    messages = self.store.list_messages(group.id, limit=60, exclude_deleted=True)
+                    messages = self.store.context_messages(group.id, limit=60, exclude_deleted=True)
                     max_seen_id = max((m.id for m in messages), default=trigger_msg.id)
                     context_gap: dict[str, Any] | None = None
                     context_gap_note: str | None = None
@@ -1916,7 +2029,7 @@ class GroupScheduler:
                         if callable(counter):
                             total_unread = int(counter(group.id, session.last_seen_msg_id))
                             if 60 < total_unread <= 100:
-                                messages = self.store.list_messages(
+                                messages = self.store.context_messages(
                                     group.id,
                                     after_id=session.last_seen_msg_id,
                                     limit=100,
@@ -1957,6 +2070,10 @@ class GroupScheduler:
                     admin_id = getattr(group, "admin_member_id", None)
                     admin_mode = getattr(group, "admin_mode", "proactive") or "proactive"
                     is_admin = bool(admin_id and member.id == admin_id)
+                    if is_admin and (trigger_msg.sender_type == "human" or run.chain_id.startswith("watch-")):
+                        snapshot = self._worker_snapshot(group.id, member.id)
+                        if snapshot:
+                            admin_review_hint = ((admin_review_hint or "") + "\n成员状态快照（不要等待其完成再回答群主）：" + snapshot).strip()
                     goal_active_for_run = (not skip_relay) and self._is_goal_active(group)
                     if goal_active_for_run and not is_admin:
                         # A non-admin successful reply means the admin delegated correctly; reset empty-loop guard.
@@ -2357,7 +2474,7 @@ class GroupScheduler:
                     stripped_action_text, raw_actions = extract_actions(res.text)
                     extracted_actions: list[dict[str, Any]] = []
                     if raw_actions:
-                        if is_admin:
+                        if is_admin and not run.chain_id.startswith("watch-"):
                             extracted_actions = raw_actions
                         else:
                             logger.warning(
@@ -3052,7 +3169,7 @@ class GroupScheduler:
         # was woken at all (no pending, or mention-mode batch with no @) do we fall back to
         # the admin nudge — exactly once, never duplicating an existing dispatch.
         if action in ("resume", "extend") and not flush_failed and updated.admin_member_id and not flushed_members:
-            recent = self.store.list_messages(group_id, limit=60)
+            recent = self.store.context_messages(group_id, limit=60)
             trigger_msg = next(
                 (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),
                 None,
@@ -3145,7 +3262,7 @@ class GroupScheduler:
             )
             await self.bus.publish("message", anchor_msg.model_dump(), group_id=group_id)
         else:
-            recent = self.store.list_messages(group_id, limit=60)
+            recent = self.store.context_messages(group_id, limit=60)
             anchor_msg = next(
                 (m for m in reversed(recent) if not m.deleted and m.msg_type == "chat"),
                 None,
@@ -3206,7 +3323,7 @@ class GroupScheduler:
             for member_id in order:
                 step_idx += 1
                 cur_group = self.store.get_group(group_id)
-                if not cur_group:
+                if not cur_group or anchor_msg_id <= self.store.context_floor(group_id):
                     return
                 if cur_group.paused:
                     pause_msg = self.store.append_message(
@@ -3349,6 +3466,10 @@ class GroupScheduler:
                 if not candidates:
                     return
                 admin_id = getattr(group, "admin_member_id", None)
+                if admin_id and group.trigger_mode == "smart":
+                    candidates = [m for m in candidates if m.id != admin_id]
+                    if not candidates:
+                        return
                 worker = min(
                     candidates,
                     key=lambda m: (
@@ -3449,7 +3570,8 @@ class GroupScheduler:
                     await self._finish_cancelled(run)
                     raise RuntimeError("总结任务已取消")
 
-                async with self._slot_gate(handle.cancel_event) as acquired:
+                role = self._slot_role(group_id, chosen.id, summary=True)
+                async with self._slot_gate(handle.cancel_event, role=role) as acquired:
                     if not acquired:
                         await self._finish_cancelled(run)
                         raise RuntimeError("总结任务已取消")

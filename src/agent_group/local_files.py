@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from PIL import Image
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from .store import GroupStore
 
@@ -192,27 +192,77 @@ def reveal(request: Request, target: Target):
     return {"ok": True, "resolved": str(path)}
 
 
+# Only named formats are opened with their registered document viewer.
+_OFFICE = {".docx": "word/document.xml", ".xlsx": "xl/workbook.xml", ".pptx": "ppt/presentation.xml"}
+_SOURCE = frozenset((".py .js .jsx .ts .tsx .mjs .cjs .json .jsonl .yml .yaml .toml .ini .xml "
+                    ".html .css .scss .vue .svelte .c .cpp .h .hpp .java .go .rs .cs .sql .sh "
+                    ".ps1 .rb .php .swift .kt .dart .md .txt .log .csv .tsv .rst .conf .diff .patch").split())
+
+
+class OpenTarget(Target):
+    editor: bool = False
+    line: int | None = Field(default=None, ge=1, le=10000000)
+
+
+def _code_editor() -> Path | None:
+    # Resolve the registered editor, never a command from the message or the project.
+    import winreg
+    key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Code.exe"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            editor = Path(winreg.QueryValue(hive, key).strip('"'))
+            if (re.fullmatch(r"[a-zA-Z]:", editor.drive) and editor.is_absolute()
+                    and editor.name.casefold() == "code.exe" and editor.is_file()):
+                return editor
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _check_document(path: Path, ext: str) -> None:
+    if ext == ".pdf":
+        with path.open("rb") as src:
+            if src.read(5) == b"%PDF-":
+                return
+    else:
+        # Inspect names only; never unpack attachments or launch macro documents.
+        import zipfile
+        try:
+            with zipfile.ZipFile(path) as package:
+                names = package.namelist()
+                if ("[Content_Types].xml" in names and _OFFICE[ext] in names
+                        and not any(n.lower().endswith("vbaproject.bin") for n in names)):
+                    return
+        except (zipfile.BadZipFile, ValueError):
+            pass
+    raise HTTPException(415, "格式不符或包含宏，请定位文件后检查")
+
+
 @router.post("/open")
-def open_local(request: Request, target: Target):
+def open_local(request: Request, target: OpenTarget):
     path = _checked(request, target)
     ext = path.suffix.lower()
-    directory = path.is_dir()
-    image = not directory and ext in _FORMATS
-    if image:
-        _read_image(path)
-    elif not directory and ext not in {".md", ".txt", ".log", ".json"}:
-        raise HTTPException(403, "该类型仅支持定位文件，不允许直接打开")
     if os.name != "nt":
         raise HTTPException(501, "仅支持 Windows 本机打开")
     system = Path(os.environ["SystemRoot"])
     try:
-        if directory:
+        if path.is_dir():
             subprocess.Popen([str(system / "explorer.exe"), str(path)], shell=False)
-        elif image:
-            # Only verified raster files may use the Windows image association.
+        elif ext in _FORMATS:
+            _read_image(path)
             os.startfile(str(path), "open")
+        elif ext in _OFFICE or ext == ".pdf":
+            _check_document(path, ext)
+            os.startfile(str(path), "open")
+        elif (target.editor and ext in _SOURCE) or ext in {".md", ".txt", ".log", ".json"}:
+            editor = _code_editor() if target.editor else None
+            if editor:
+                args = ["--goto", f"{path}:{target.line}"] if target.line else [str(path)]
+                subprocess.Popen([str(editor), "--reuse-window", *args], shell=False)
+            else:
+                subprocess.Popen([str(system / "System32/notepad.exe"), str(path)], shell=False)
         else:
-            subprocess.Popen([str(system / "System32/notepad.exe"), str(path)], shell=False)
+            raise HTTPException(403, "该类型仅支持定位文件，不允许直接打开")
     except OSError:
         raise HTTPException(503, "无法打开文件或目录，请尝试定位文件") from None
     return {"ok": True, "resolved": str(path)}

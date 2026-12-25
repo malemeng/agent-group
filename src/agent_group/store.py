@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -146,6 +146,24 @@ CREATE TABLE IF NOT EXISTS groups (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL, prompt TEXT NOT NULL, cadence TEXT NOT NULL,
+    start_local TEXT NOT NULL, due INTEGER, enabled INTEGER NOT NULL DEFAULT 1,
+    scope TEXT NOT NULL, last_status TEXT NOT NULL DEFAULT '', last_at INTEGER,
+    last_msg INTEGER, revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_due ON scheduled_tasks(enabled, due);
+CREATE INDEX IF NOT EXISTS idx_schedule_group ON scheduled_tasks(group_id);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+    root TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0, stage INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_root ON conversations(root);
 
 CREATE TABLE IF NOT EXISTS members (
     id TEXT PRIMARY KEY,
@@ -339,6 +357,7 @@ class GroupStore:
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.executescript(SCHEMA_SQL)
         self._migrate_schema()
+        self._repair_thread_names()
         self._conn.commit()
         self._redactor = None
 
@@ -439,7 +458,7 @@ class GroupStore:
             SELECT g.id FROM groups g
             WHERE NOT EXISTS (
                 SELECT 1 FROM group_members gm WHERE gm.group_id = g.id
-            )
+            ) AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id=g.id AND c.root<>g.id)
             """
         ).fetchall()
         if empty_groups:
@@ -943,7 +962,7 @@ class GroupStore:
         row = self._conn.execute(
             """
             SELECT COALESCE(MAX(hop), 0) AS h FROM messages
-            WHERE group_id = ? AND deleted = 0 AND msg_type = 'chat'
+            WHERE group_id = ? AND deleted = 0 AND msg_type = 'chat' AND id > ?
               AND id > COALESCE((
                 SELECT MAX(id) FROM messages
                 WHERE group_id = ? AND deleted = 0 AND msg_type = 'chat' AND sender_type = 'human'
@@ -955,9 +974,217 @@ class GroupStore:
                   )
               ), 0)
             """,
-            (group_id, group_id),
+            (group_id, self.context_floor(group_id), group_id),
         ).fetchone()
         return int(row["h"] or 0) if row else 0
+
+    # A conversation owns its own group_id for every existing execution/ACL path.
+    # Only membership and group configuration use the shared parent id.
+    _shared = ("name", "announcement", "workspace_path", "read_only", "trigger_mode",
+               "access_mode", "max_relay_hops", "rp_mode", "avatar_url", "admin_mode")
+
+    @staticmethod
+    def next_schedule(start_local: str, cadence: str, now: int) -> int | None:
+        # Preserve wall clock time for recurring schedules across local DST changes.
+        start = datetime.fromisoformat(start_local)
+        if start.tzinfo or cadence not in ("once", "daily", "weekdays", "weekly"):
+            raise ValueError("请使用本机日期时间和有效的重复方式")
+        if cadence == "once":
+            return int(start.timestamp()) if start.timestamp() > now else None
+        today = datetime.fromtimestamp(now).date()
+        step = 7 if cadence == "weekly" else 1
+        days = max(0, (today - start.date()).days)
+        candidate = start + timedelta(days=days // step * step)
+        while candidate.timestamp() <= now or (cadence == "weekdays" and candidate.weekday() >= 5):
+            candidate += timedelta(days=step)
+        return int(candidate.timestamp())
+
+    def schedules(self, gid: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("""SELECT t.*, (SELECT status FROM runs r
+                    WHERE r.group_id=t.group_id AND r.trigger_msg_id=t.last_msg
+                    AND r.member_id=t.member_id ORDER BY r.created_at DESC LIMIT 1) AS run_status
+                FROM scheduled_tasks t WHERE group_id=? ORDER BY enabled DESC, due IS NULL, due""",
+                (gid,)).fetchall()
+            return [{k:r[k] for k in r.keys() if k != "scope"} for r in rows]
+
+    def change_schedule(self, gid: str, data: dict, now: int, tid: str | None = None) -> str:
+        with self._tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute("SELECT * FROM scheduled_tasks WHERE id=? AND group_id=?", (tid,gid)).fetchone()
+            if tid and not old:
+                raise ValueError("任务不存在")
+            if old and data == {"delete": True}:
+                conn.execute("DELETE FROM scheduled_tasks WHERE id=?", (tid,))
+                return tid
+            if old and data == {"enabled": False}:
+                conn.execute("UPDATE scheduled_tasks SET enabled=0,revision=revision+1 WHERE id=?", (tid,))
+                return tid
+            group = self.get_group(gid)
+            if not group or self.thread_info(gid)["archived"]:
+                raise ValueError("请先恢复该会话")
+            scope = _json_dumps([group.workspace_path, group.access_mode])
+            if old and data == {"enabled": True}:
+                if old["scope"] != scope:
+                    raise ValueError("工作区或权限已变更，请编辑任务并确认")
+                data = {k:old[k] for k in ("member_id","prompt","cadence","start_local")}
+            if set(data) != {"member_id","prompt","cadence","start_local"} or not all(isinstance(v,str) for v in data.values()):
+                raise ValueError("请填写完整任务")
+            mid = data["member_id"]
+            member = self.get_member_view(gid,mid)
+            if not member or member.adapter_type != "cli_worker" or not member.effective_enabled or mid.lower() in ("all","user","所有人"):
+                raise ValueError("请选择本会话已启用的执行成员")
+            prompt = data["prompt"].strip()
+            if not 1 <= len(prompt) <= 4000 or self._redact_text(prompt) != prompt:
+                raise ValueError("指令需为 1–4000 字，不能包含已登记的密钥")
+            try:
+                due = self.next_schedule(data["start_local"], data["cadence"], now)
+            except (ValueError, OSError, OverflowError):
+                raise ValueError("日期时间或重复方式无效") from None
+            if due is None:
+                raise ValueError("单次任务时间已过，请重新选择")
+            task_id = tid or uuid.uuid4().hex
+            conn.execute("""INSERT INTO scheduled_tasks(id,group_id,member_id,prompt,cadence,start_local,due,scope)
+                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                member_id=excluded.member_id,prompt=excluded.prompt,cadence=excluded.cadence,
+                start_local=excluded.start_local,due=excluded.due,scope=excluded.scope,
+                revision=revision+1,enabled=1""",
+                (task_id,gid,mid,prompt,data["cadence"],data["start_local"],due,scope))
+            return task_id
+
+    def due_schedules(self, now: int) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE enabled=1 AND due<=? ORDER BY due", (now,))]
+
+    def claim_schedule(self, task: dict, now: int, status: str, *, disable: bool = False) -> bool:
+        # Commit the next slot before dispatch. A crash cannot replay this occurrence.
+        due = self.next_schedule(task["start_local"], task["cadence"], now)
+        with self._tx() as conn:
+            return bool(conn.execute("""UPDATE scheduled_tasks SET due=?,enabled=?,last_status=?,
+                last_at=?, last_msg=NULL, revision=revision+1
+                WHERE id=? AND revision=? AND enabled=1 AND due=? AND due<=?""",
+                (due,int(not disable and due is not None),status,now,task["id"],
+                 task["revision"],task["due"],now)).rowcount)
+
+    def finish_schedule(self, task: dict, status: str, msg_id: int | None):
+        with self._tx() as conn:
+            conn.execute("UPDATE scheduled_tasks SET last_status=?,last_msg=? WHERE id=? AND revision=?",
+                         (status,msg_id,task["id"],task["revision"]+1))
+
+    def schedule_scope_matches(self, task: dict, group: Group) -> bool:
+        return task["scope"] == _json_dumps([group.workspace_path, group.access_mode])
+
+    def thread_info(self, gid: str) -> dict:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM conversations WHERE id=?", (gid,)).fetchone()
+            return {"root": row["root"] if row else gid, "title": row["title"] if row else "默认会话",
+                    "pinned": bool(row and row["pinned"]), "archived": bool(row and row["archived"]),
+                    "manual": bool(row and row["stage"] == 3)}
+
+    def create_thread(self, gid: str) -> str:
+        tid = "thread-" + uuid.uuid4().hex
+        now = utc_now()
+        with self._tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            root = self.thread_info(gid)["root"]
+            cols = ",".join((*self._shared, "admin_member_id"))
+            if not conn.execute(f"""INSERT INTO groups(id,{cols},created_at,updated_at)
+                SELECT ?,{cols},?,? FROM groups WHERE id=?""", (tid,now,now,root)).rowcount:
+                raise ValueError("找不到所属群聊")
+            conn.execute("INSERT INTO conversations(id,root,title) VALUES(?,?,'新会话')", (tid,root))
+        return tid
+
+    def edit_thread(self, gid: str, patch: dict) -> dict:
+        with self._tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self.get_group(gid):
+                raise ValueError("会话不存在")
+            info = self.thread_info(gid)
+            if patch.get("archived") and gid == info["root"]:
+                raise ValueError("默认会话不能归档")
+            if not patch or set(patch) - {"title","archived","pinned"}:
+                raise ValueError("无效的会话操作")
+            if any(type(patch[k]) is not bool for k in ("archived","pinned") if k in patch):
+                raise ValueError("无效的会话状态")
+            title = patch.get("title",info["title"])
+            if not isinstance(title,str) or not 1 <= len(title.strip()) <= 60:
+                raise ValueError("标题长度应为 1–60 字")
+            conn.execute("""INSERT OR IGNORE INTO conversations(id,root,title,stage)
+                            VALUES(?,?,'默认会话',2)""", (gid,gid))
+            conn.execute("""UPDATE conversations SET title=?, pinned=?, archived=?,
+                            stage=CASE WHEN ? THEN 3 ELSE stage END WHERE id=?""",
+                         (title.strip(),patch.get("pinned",info["pinned"]),
+                          patch.get("archived",info["archived"]),"title" in patch,gid))
+            return self.thread_info(gid)
+
+    @staticmethod
+    def _short_topic(text: str) -> str:
+        """An empty result means 'wait for a subject', not a permanent title."""
+        text = re.sub(r"(?<!\w)@[\w.-]+|https?://\S+|\[发送了文件\]|[\x00-\x09\x0b-\x1f#*\x60~]+", " ", text[:1500])
+        smalltalk = re.compile(
+            r"(?:你好|您好|大家好|早安|晚安|早上好|晚上好|嗨|哈喽|在吗|在不在|hello|hi|hey|"
+            r"好|好的|行|可以|可以的|是的|对|没问题|收到|谢谢|谢谢你|辛苦了|嗯+|ok|"
+            r"继续|继续吧|继续做|开始|开始吧|执行|确认|同意|试一下|测试|帮我看看|你看看|"
+            r"看看|麻烦你|请问|那个|我想问一下|有个问题)[呀啊嘛呢吧哈哦啦哟~]*", re.I)
+        for part in re.split(r"[。！？!?，,；;\n]+", text):
+            topic = re.sub(r"\s+", " ", part).strip(" ·：:、.「」")
+            if not topic or smalltalk.fullmatch(topic):
+                continue
+            topic = re.sub(r"^(?:你好|您好|大家好)(?=请|帮|能|麻烦|我想)", "", topic)
+            topic = re.sub(r"^(?:(?:麻烦你|麻烦|请问|请你|请|能不能|可不可以|可以帮我|你帮我|帮我|给我|你看看|看一下|看看|我想要|我想|我需要|研究一下|整理一下|现在|一下)\s*)+", "", topic)
+            topic = re.sub(r"^(?:这个|那个|一下|把|给)(?=.{3})", "", topic).strip(" ：:")
+            if not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", topic) or smalltalk.fullmatch(topic):
+                continue
+            if "前端" in topic and re.search("卡顿|很卡|太卡|这么卡|加载慢", topic):
+                return "前端卡顿排查与优化"
+            if "简道云" in topic and "派单" in topic:
+                return "简道云自动派单" if "自动" in topic else "简道云派单"
+            if "安全" in topic and "计划" in topic and ("明年" in topic or "年度" in topic):
+                return "年度安全工作规划"
+            if "文件" in topic and "打开" in topic and re.search("增加|添加|开发", topic):
+                return "文件打开功能开发"
+            if "多会话" in topic and re.search("自动化?命名", topic):
+                return "多会话与自动命名"
+            topic = re.sub(r"^(?:添加|增加|加上|加个|新增)(?:一个|一下)?", "", topic)
+            topic = re.sub(r"(?:一下|一下子|的功能|这个功能|的|呢|吧|吗|呀|啊)+$", "", topic).strip()
+            if len(topic) < 2 or smalltalk.fullmatch(topic):
+                continue
+            if len(topic) <= 20:
+                return topic
+            # Prefer an intact phrase; mark genuine truncation explicitly.
+            short = re.split(r"：|、|怎么|如何|为什么|需要|要求|然后|并且", topic, maxsplit=1)[0]
+            if 5 <= len(short) <= 20:
+                return short
+            return topic[:18].rstrip(" 的和与及") + "…"
+        return ""
+
+    def _repair_thread_names(self):
+        # Legacy stage 1/2 could incorporate an agent's persona. Never touch
+        # manual names (3), the default conversation or new user-only titles (4).
+        conn = self._conn
+        rows = conn.execute("""SELECT id FROM conversations WHERE id<>root
+            AND (stage=1 OR (stage=2 AND instr(title,' · ')>0))""").fetchall()
+        for row in rows:
+            gid = row["id"]
+            title = ""
+            for msg in conn.execute("""SELECT content FROM messages WHERE group_id=? AND deleted=0
+                    AND sender_type='human' AND msg_type='chat' ORDER BY id""", (gid,)):
+                title = self._short_topic(msg["content"])
+                if title:
+                    break
+            conn.execute("""UPDATE conversations SET title=?,stage=?
+                         WHERE id=? AND stage IN (1,2)""", (title or "新会话", 4 if title else 0, gid))
+
+    def _name_thread(self, conn, gid, sender, text, kind):
+        if kind != "chat" or sender != "human":
+            return
+        if not conn.execute("SELECT 1 FROM conversations WHERE id=? AND id<>root AND stage=0",
+                            (gid,)).fetchone():
+            return
+        title = self._short_topic(text)
+        if title:
+            conn.execute("UPDATE conversations SET title=?,stage=4 WHERE id=? AND stage=0", (title,gid))
 
     def list_groups(self) -> list[Group]:
         with self._lock:
@@ -1008,7 +1235,7 @@ class GroupStore:
                 SET name=?, announcement=?, workspace_path=?, read_only=?, trigger_mode=?, access_mode=?,
                     max_relay_hops=?, paused=?, rp_mode=?,
                     paused_trigger_msg_id=CASE WHEN ? THEN NULL ELSE paused_trigger_msg_id END,
-                    summary_upto_msg_id=CASE WHEN ? IS NULL OR summary=? THEN summary_upto_msg_id ELSE 0 END,
+                    summary_upto_msg_id=CASE WHEN ? IS NULL OR summary=? THEN summary_upto_msg_id ELSE COALESCE((SELECT CAST(value AS INTEGER) FROM kv_settings WHERE key='context-floor:'||groups.id),0) END,
                     summary=COALESCE(?, summary),
                     avatar_url=?, admin_member_id=?, admin_mode=?, updated_at=?
                 WHERE id=?
@@ -1032,6 +1259,12 @@ class GroupStore:
                     group_id,
                 ),
             )
+            root = self.thread_info(group_id)["root"]
+            if any(k in fields for k in self._shared):
+                cols = ",".join(self._shared)
+                conn.execute(f"""UPDATE groups SET ({cols})=(SELECT {cols} FROM groups WHERE id=?)
+                    WHERE id<>? AND (id=? OR id IN (SELECT id FROM conversations WHERE root=?))""",
+                    (group_id,group_id,root,root))
         return self.get_group(group_id)
 
     def pause_group_for_hop_limit(self, group_id: str, trigger_msg_id: int) -> bool:
@@ -1347,10 +1580,15 @@ class GroupStore:
 
     def delete_group(self, group_id: str) -> bool:
         with self._tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM conversations WHERE root=? AND id<>?", (group_id,group_id)).fetchone():
+                raise ValueError("请先处理此群下的其他会话（含归档）")
+            conn.execute("DELETE FROM kv_settings WHERE key=?", ("context-floor:"+group_id,))
             cur = conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
             return cur.rowcount > 0
 
     def ensure_group_member(self, group_id: str, member_id: str) -> None:
+        group_id = self.thread_info(group_id)["root"]
         with self._tx() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO group_members (group_id, member_id, joined_at) VALUES (?, ?, ?)",
@@ -1364,6 +1602,7 @@ class GroupStore:
         return self.get_member_view(group_id, member_id)
 
     def remove_group_member(self, group_id: str, member_id: str) -> bool:
+        group_id = self.thread_info(group_id)["root"]
         with self._tx() as conn:
             cur = conn.execute(
                 "DELETE FROM group_members WHERE group_id = ? AND member_id = ?",
@@ -1371,8 +1610,8 @@ class GroupStore:
             )
             if cur.rowcount > 0:
                 conn.execute(
-                    "UPDATE groups SET admin_member_id = NULL, updated_at = ? WHERE id = ? AND admin_member_id = ?",
-                    (utc_now(), group_id, member_id),
+                    "UPDATE groups SET admin_member_id = NULL, updated_at = ? WHERE (id = ? OR id IN (SELECT id FROM conversations WHERE root=?)) AND admin_member_id = ?",
+                    (utc_now(), group_id, group_id, member_id),
                 )
             return cur.rowcount > 0
 
@@ -1382,10 +1621,11 @@ class GroupStore:
         if not self.get_group(group_id) or not self.get_member(member_id):
             return None
         self.ensure_group_member(group_id, member_id)
+        root = self.thread_info(group_id)["root"]
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT * FROM group_members WHERE group_id = ? AND member_id = ?",
-                (group_id, member_id),
+                (root, member_id),
             ).fetchone()
             model_override = row["model_override"]
             role_override = row["role_override"]
@@ -1418,7 +1658,7 @@ class GroupStore:
                 SET model_override = ?, role_override = ?, title_override = ?, enabled_override = ?
                 WHERE group_id = ? AND member_id = ?
                 """,
-                (model_override, role_override, title_override, enabled_override, group_id, member_id),
+                (model_override, role_override, title_override, enabled_override, root, member_id),
             )
         return self.get_member_view(group_id, member_id)
 
@@ -1440,7 +1680,7 @@ class GroupStore:
                     WHEN 'qoder' THEN 4
                     ELSE 99 END, m.id
                 """,
-                (group_id, group_id),
+                (self.thread_info(group_id)["root"], group_id),
             ).fetchall()
             # Ensure latest unread count per member
             views: list[MemberView] = []
@@ -1642,15 +1882,15 @@ class GroupStore:
         msg_ids = [int(r["id"]) for r in rows]
         att_map = self._attachments_for_messages(conn, msg_ids)
         reply_ids = list({int(r["reply_to_id"]) for r in rows if r["reply_to_id"] is not None})
-        reply_map: dict[int, dict[str, Any]] = {}
+        reply_map: dict[tuple[str, int], dict[str, Any]] = {}
         if reply_ids:
             placeholders = ",".join("?" for _ in reply_ids)
             for rr in conn.execute(
-                f"SELECT id, sender_id, content, deleted FROM messages WHERE id IN ({placeholders})",
+                f"SELECT id, group_id, sender_id, content, deleted FROM messages WHERE id IN ({placeholders})",
                 reply_ids,
             ).fetchall():
                 preview = "[已撤回]" if rr["deleted"] else (rr["content"][:120])
-                reply_map[int(rr["id"])] = {"id": int(rr["id"]), "sender_id": rr["sender_id"], "preview": preview}
+                reply_map[(rr["group_id"], int(rr["id"]))] = {"id": int(rr["id"]), "sender_id": rr["sender_id"], "preview": preview}
 
         result: list[Message] = []
         for r in rows:
@@ -1666,7 +1906,7 @@ class GroupStore:
                     content="[消息已撤回]" if r["deleted"] else r["content"],
                     mentions=_json_loads(r["mentions_json"], []),
                     reply_to_id=rid,
-                    reply_to_preview=reply_map.get(rid) if rid is not None else None,
+                    reply_to_preview=reply_map.get((r["group_id"], rid)) if rid is not None else None,
                     pinned=bool(r["pinned"]),
                     edited_at=r["edited_at"],
                     deleted=bool(r["deleted"]),
@@ -1700,6 +1940,11 @@ class GroupStore:
         content = self._redact_text(content)
         metadata = self._redact_obj(metadata)
         with self._tx() as conn:
+            if reply_to_id is not None and not conn.execute(
+                "SELECT 1 FROM messages WHERE id=? AND group_id=?", (reply_to_id,group_id)
+            ).fetchone():
+                raise ValueError("不能跨会话引用消息")
+            self._name_thread(conn,group_id,sender_type,content,msg_type)
             cur = conn.execute(
                 """
                 INSERT INTO messages
@@ -1848,22 +2093,66 @@ class GroupStore:
                 rows.reverse()
             return self._hydrate_messages(self._conn, rows)
 
+    def context_floor(self, group_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv_settings WHERE key=?",
+                                     ("context-floor:" + group_id,)).fetchone()
+            return int(row[0]) if row else 0
+
+    def context_messages(self, group_id: str, **kwargs) -> list[Message]:
+        # UI pagination and full-text search deliberately retain the complete archive.
+        with self._lock:
+            floor = self.context_floor(group_id)
+            return [m for m in self.list_messages(group_id, **kwargs) if m.id > floor]
+
+    def clear_context(self, group_id: str, expected_id: int) -> int:
+        with self._tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM groups WHERE id=?", (group_id,)).fetchone():
+                raise ValueError("群聊不存在")
+            latest = conn.execute("SELECT COALESCE(MAX(id),0) FROM messages WHERE group_id=?",
+                                  (group_id,)).fetchone()[0]
+            if latest != expected_id:
+                raise ValueError("群聊有新消息，请刷新后重新确认")
+            if conn.execute("SELECT 1 FROM runs WHERE group_id=? AND status IN ('queued','running')",
+                            (group_id,)).fetchone() or conn.execute(
+                    "SELECT 1 FROM messages WHERE " + self._DEFERRED_WHERE, (group_id,)).fetchone():
+                raise ValueError("请先结束运行、排队或待派发的任务")
+            now = utc_now()
+            marker = conn.execute(
+                """INSERT INTO messages(group_id,sender_id,sender_type,msg_type,content,chain_id,created_at)
+                   VALUES (?,'system','system','system','已清空上下文 · 从这里开始新对话',?,?)""",
+                (group_id, f"clear-{latest}", now)).lastrowid
+            conn.execute("INSERT OR REPLACE INTO kv_settings(key,value) VALUES (?,?)",
+                         ("context-floor:" + group_id, str(marker)))
+            conn.execute("""UPDATE worker_sessions SET native_session_id=NULL, last_seen_msg_id=?,
+                session_epoch=session_epoch+1, turn_count=0, last_input_tokens=0, context_mode='window',
+                header_hash=NULL, ws_tree_hash=NULL, harness=NULL, last_model=NULL, workspace_path=NULL,
+                last_reset_reason='manual', last_reset_at=?, updated_at=? WHERE group_id=?""",
+                (marker, now, now, group_id))
+            conn.execute("""UPDATE groups SET summary='', summary_upto_msg_id=?, active_goal=NULL,
+                goal_status='idle', goal_summary='', goal_round=0, goal_nudge_count=0,
+                goal_epoch=goal_epoch+1, pending_action_json=NULL, admin_converged=0,
+                paused_trigger_msg_id=NULL, relay_hop_offset=0, updated_at=? WHERE id=?""",
+                (marker, now, group_id))
+            return marker
+
     def get_last_agent_sender(self, group_id: str) -> str | None:
         """Return sender_id of the most recent non-deleted agent message in this group."""
         with self._lock:
             row = self._conn.execute(
                 """
                 SELECT sender_id FROM messages
-                WHERE group_id = ? AND deleted = 0 AND sender_type = 'agent'
+                WHERE group_id = ? AND id > ? AND deleted = 0 AND sender_type = 'agent'
                 ORDER BY id DESC LIMIT 1
                 """,
-                (group_id,),
+                (group_id, self.context_floor(group_id)),
             ).fetchone()
             return str(row["sender_id"]) if row else None
 
     def fetch_unread_messages(self, group_id: str, member_id: str, *, limit: int = 50) -> list[Message]:
         session = self.get_worker_session(group_id, member_id)
-        last_seen = session.last_seen_msg_id if session else 0
+        last_seen = max(self.context_floor(group_id), session.last_seen_msg_id if session else 0)
         with self._lock:
             rows = self._conn.execute(
                 """

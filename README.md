@@ -43,7 +43,7 @@
 
 无需配置 Python 环境：
 
-1. 前往 [Releases](https://github.com/malemeng/agent-group/releases/latest) 下载 **`agent-group-v0.3.4-win64.zip`** 并解压。
+1. 前往 [Releases](https://github.com/malemeng/agent-group/releases/latest) 下载 **`agent-group-v0.4.0-win64.zip`** 并解压。
 2. 双击 **`AgentQQGroup.exe`**，程序会在后台启动并自动打开独立聊天窗口（常驻系统托盘）。
 
 同目录下的 **`agent-group.exe`** 为命令行与 MCP 入口，右键托盘菜单选择 **“复制 Qoder MCP 配置”** 即可一键获取配置。
@@ -143,3 +143,12 @@ agent-group-gui                                      # 启动桌面独立窗口�
 - **内置头像素材与图标（非 MIT）**：`web/avatars/` 下的 **81 张** 社区二创 AI 娘头像及应用图标 `web/avatars/app_icon.ico` **不在 MIT 授权范围内**，著作权归各自原作者所有，仅限个人/非商业学习与交流使用，二次分发请遵守 **CC BY-NC-SA 4.0** 并保留署名。完整来源与署名链见 [web/avatars/ATTRIBUTION.md](web/avatars/ATTRIBUTION.md)。
 
 > 如果你是素材原作者并希望调整署名或移除相关文件，欢迎提交 Issue 告知。
+
+
+### v0.4.0 使用说明
+
+- 群名旁的「＋」新建会话，旧记录留在默认会话；会话间共享工作区、权限和成员，不共享群聊上下文。右键可管理会话。
+- 智能接话下，有管理员的会话默认由管理员响应未点名的消息。主动主持模式会在工作成员持续 5 分钟没有可见进展时发起一次进度巡检，可能使用模型额度。
+- 聊天窗口「更多」中可清空上下文或管理定时任务。定时任务只在本机后台运行时派发，延迟超过 10 分钟跳过；清空上下文不会取消计划。
+- 凭证管理：先退出托盘程序，再从解压目录运行 `AgentQQGroup.exe --vault-admin`（源码版：`python -m agent_group.launcher --vault-admin`），按提示设置临时管理令牌，在设置页连接。已配置环境变量时沿用原令牌。SSH 资料仅保存，不执行。
+- 升级前退出托盘程序，备份整个 data 目录。解压到新目录，不覆盖旧数据；需要迁移时在首次启动前复制原 data 目录。不要同时运行两个实例读写同一份数据。

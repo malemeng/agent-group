@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import argparse
 import asyncio
 import json
@@ -18,6 +19,8 @@ from .bus import EventBus
 
 def _cmd_serve(args: argparse.Namespace) -> None:
     cfg = AppSettings(host=args.host, port=args.port)
+    # Retain the admin capability in server memory, not the child environment.
+    os.environ.pop("AGENT_GROUP_VAULT_ADMIN_TOKEN", None)
     app = create_app(cfg)
     print(f"agent-group QQ 群协作框架已启动: http://{cfg.host}:{cfg.port}")
     # Never let a local reverse proxy's X-Forwarded-For rewrite scope["client"] to
