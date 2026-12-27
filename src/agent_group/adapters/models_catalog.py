@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
+import time
 import subprocess
 from pathlib import Path
 
 import yaml
 
-from ..config import discover_agy_exe, discover_dsh_command
+from ..config import discover_agy_exe, discover_dsh_command, discover_qoder_cli_exe
+from .base import build_child_env
 from ..models import ModelOption
 
 
@@ -223,10 +227,49 @@ def list_dsh_models() -> list[ModelOption]:
     return out
 
 
+_qoder_lock = threading.Lock()
+_qoder_cache: tuple[str, float, list[ModelOption]] = ("", 0.0, [])
+
+
+def list_qoder_models() -> list[ModelOption]:
+    """CLI catalog is account-specific. Cache briefly in memory, never in config."""
+    global _qoder_cache
+    exe = discover_qoder_cli_exe()
+    if not exe:
+        return []
+    with _qoder_lock:
+        path, expires, models = _qoder_cache
+        if exe == path and time.monotonic() < expires:
+            return list(models)
+        try:
+            proc = subprocess.run(
+                [exe, "--list-models"], stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=build_child_env(), timeout=8, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return []
+        if proc.returncode != 0:
+            return []
+        options = {}
+        for line in proc.stdout.splitlines():
+            clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", line).strip().lstrip("\ufeff")
+            model = clean.split("\t", 1)[0].strip()
+            if model.lower() in {"model", "models", "error", "name", "id"}:
+                continue
+            if re.fullmatch(r"[\w][\w./:@+-]{0,159}", model) and "://" not in model:
+                options[model] = ModelOption(id=model, label=model, source="qoder-cli")
+        models = list(options.values())
+        if models:
+            _qoder_cache = (exe, time.monotonic() + 45, models)
+        return list(models)
+
+
 def get_full_model_catalog() -> dict[str, list[ModelOption]]:
     return {
         "agy": list_agy_models(),
         "dsh": list_dsh_models(),
         "codex": list_codex_models(),
-        "qoder_cli": [],
+        "qoder_cli": list_qoder_models(),
     }

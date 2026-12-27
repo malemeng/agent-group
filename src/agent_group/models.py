@@ -50,6 +50,8 @@ class GoalControl(BaseModel):
 
 
 class Group(BaseModel):
+    # Only set on the scheduler’s transient, restricted view. Never persisted or exported.
+    control_source_mode: AccessMode | None = Field(default=None, exclude=True)
     id: str
     name: str
     announcement: str = ""
@@ -59,6 +61,8 @@ class Group(BaseModel):
     access_mode: AccessMode = "readonly"
     max_relay_hops: int = 6
     relay_hop_offset: int = 0  # increased by "+6" continue action
+    plan_mode: bool = False
+    stall_minutes: int = 0
     auto_extend_limit: int = 0
     relay_extensions: int = 0
     goal_extensions: int = 0
@@ -113,6 +117,7 @@ class GroupCreate(BaseModel):
 
 
 class GroupUpdate(BaseModel):
+    stall_minutes: Literal[0, 10, 15, 30, 60] | None = None
     auto_extend_limit: StrictInt | None = Field(default=None, ge=0, le=3)
     name: str | None = Field(default=None, min_length=1, max_length=120)
     announcement: str | None = None
@@ -261,6 +266,7 @@ class Message(BaseModel):
 
 
 class MessageCreate(BaseModel):
+    expected_plan_mode: bool | None = None
     sender_id: str = "user"
     sender_type: SenderType = "human"
     msg_type: MsgType = "chat"

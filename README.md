@@ -1,6 +1,6 @@
 <div align="center">
 
-# Agent QQ 群（agent-group）
+<img src="web/banner.png" width="100%" alt="Agent QQ 群 — 一个群，多个 AI 协作" />
 
 把你本机的多个 AI CLI 与桌面会话拉进同一个“技术 QQ 群”协作干活。
 
@@ -43,7 +43,7 @@
 
 无需配置 Python 环境：
 
-1. 前往 [Releases](https://github.com/malemeng/agent-group/releases/latest) 下载 **`agent-group-v0.5.0-win64.zip`** 并解压。
+1. 前往 [Releases](https://github.com/malemeng/agent-group/releases/latest) 下载 **`agent-group-v0.6.0-win64.zip`** 并解压。
 2. 双击 **`AgentQQGroup.exe`**，程序会在后台启动并自动打开独立聊天窗口（常驻系统托盘）。
 
 同目录下的 **`agent-group.exe`** 为命令行与 MCP 入口，右键托盘菜单选择 **“复制 Qoder MCP 配置”** 即可一键获取配置。
@@ -140,12 +140,20 @@ agent-group-gui                                      # 启动桌面独立窗口�
 ## 开源协议与署名
 
 - **源代码与文档**：遵循 **[MIT License](LICENSE)**。
+- **项目横幅**：`web/banner.png` 由 AI 参考 ZipZipPipe 的 GPT 白龙娘 Q 版头像（`codex.png`）生成，按 CC BY-NC-SA 4.0 共享，署名见 [ATTRIBUTION.md](web/avatars/ATTRIBUTION.md)。
 - **内置头像素材与图标（非 MIT）**：`web/avatars/` 下的 **81 张** 社区二创 AI 娘头像及应用图标 `web/avatars/app_icon.ico` **不在 MIT 授权范围内**，著作权归各自原作者所有，仅限个人/非商业学习与交流使用，二次分发请遵守 **CC BY-NC-SA 4.0** 并保留署名。完整来源与署名链见 [web/avatars/ATTRIBUTION.md](web/avatars/ATTRIBUTION.md)。
 
 > 如果你是素材原作者并希望调整署名或移除相关文件，欢迎提交 Issue 告知。
 
 
-### v0.5.0 使用说明
+### v0.6.0 更新
+
+- 修复 Qoder 遇到超量图片后反复重试失败的问题。每次最多发送最近 5 张不同的受支持图片，更多图片请分批发送。重试时排除原任务之后的图片。
+- 新增计划模式、输入时暂缓接话、语音输入聚焦和成员无进展处理。暂停接单时仍可联系管理员。
+- 新会话沿用群内指定的管理员，临时任务任命不再改变默认人选。恢复备份保留成员范围和清空上下文的边界。
+- 刷新时恢复上次打开的未归档会话；重试时区分已提交、排队及运行中。
+
+### 使用说明
 
 - 群名旁的「＋」新建会话，旧记录留在默认会话；会话间共享工作区、权限和成员，不共享群聊上下文。右键可管理会话。
 - 智能接话下，有管理员的会话默认由管理员响应未点名的消息。主动主持模式会在工作成员持续 5 分钟没有可见进展时发起一次进度巡检，可能使用模型额度。

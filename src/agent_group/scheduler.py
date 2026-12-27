@@ -445,6 +445,9 @@ class ActiveRunHandle:
     task: asyncio.Task[None] | None = None
     progress_at: float | None = None
     reported: bool = False
+    warned_at: float | None = None
+    stall_stop_at: float | None = None
+    stop_unconfirmed: bool = False
     stopped_by_admin: str | None = None
     control: bool = False
     priority: int = 0
@@ -509,6 +512,8 @@ class GroupScheduler:
         self._auto_window_start: dict[str, float] = {}
         self._burst_ids: dict[int, tuple[int, ...]] = {}
         self._typing_until: dict[str, float] = {}
+        self._draft_leases: dict[tuple[str,str], float] = {}
+        self._draft_reviews: dict[str, asyncio.Task] = {}
         # Serializes auto-flush claim/dispatch against goal resume/extend decisions per group.
         self._auto_group_locks: dict[str, asyncio.Lock] = {}
         # Last auto batch outcome: (trigger_msg_id, dispatched member ids), for concurrent resume checks.
@@ -733,7 +738,7 @@ class GroupScheduler:
             h.priority = {"high":1,"normal":0,"low":-1}[value]
             await self._notify_slot_waiters()
             return f"{rid} 排队优先级已改为 {value}，不抢占执行中的任务。"
-        if group.paused or self.store.thread_info(gid)["archived"]:
+        if group.plan_mode or group.paused or self.store.thread_info(gid)["archived"]:
             raise ValueError("暂停或归档的会话不能启动新任务")
         msg = self.store.get_message(old.trigger_msg_id)
         if not msg or msg.group_id!=gid or msg.deleted or msg.msg_type!="chat":
@@ -817,6 +822,12 @@ class GroupScheduler:
             return True
         action = {"op":ops[verb]}
         if verb == "/停止" and len(words)>1:
+            if len(words)==2 and words[1].startswith("run-"):
+                rid = words[1]
+                requested = self._request_single_stop(group.id,admin.id,rid)
+                summary = f"已请求打断 {rid}，其他任务保留。" if requested else "本会话没有可打断的对应成员任务。"
+                await self._stall_notice(group.id,summary,"owner_stop_run",[rid] if requested else [])
+                return True
             if words[1:] == ["全部"]:
                 action["op"] = "stop_all"
             else:
@@ -848,40 +859,88 @@ class GroupScheduler:
                 lines.append(f"{h.member_id}：排队中")
         return "；".join(lines[:16])
 
+    def _request_single_stop(self, group_id: str, admin_id: str, rid: str, *, automatic=False) -> bool:
+        """Never turn a single-run cancellation into a member-wide one."""
+        h = self._active_runs.get(rid)
+        if (not h or h.group_id != group_id or h.member_id == admin_id
+                or h.control or h.cancel_event.is_set()):
+            return False
+        run = self.store.get_run(rid)
+        if (not run or run.group_id != group_id or run.member_id != h.member_id
+                or run.status not in ("running", "queued")):
+            return False
+        if automatic and (run.status != "running" or run.trigger_msg_id is None
+                          or run.roundtable_hint or run.chain_id.startswith(("watch-", "plan-", "sum-"))):
+            return False
+        h.stopped_by_admin = admin_id
+        if automatic:
+            h.stall_stop_at = time.monotonic()
+        h.cancel_event.set()
+        self._wake_slot_waiters()
+        return True
+
+    async def _stall_notice(self, gid, text, reason, ids):
+        msg = self.store.append_message(group_id=gid, sender_id="system", sender_type="system",
+            msg_type="system", chain_id="watch-"+uuid.uuid4().hex[:12], content=text,
+            metadata={"reason":reason, "run_ids":ids})
+        await self.bus.publish("message", msg.model_dump(), group_id=gid)
+        return msg
+
     async def check_stalled_workers(self) -> None:
-        """One observation per silent run. No interruption, retry or automatic delegation."""
+        """Two stages: report first; only an explicit per-thread limit authorizes stopping."""
         now = time.monotonic()
         stalled: dict[str, list[ActiveRunHandle]] = {}
         for h in list(self._active_runs.values()):
-            if (h.progress_at is not None and not h.reported and not h.cancel_event.is_set()
-                    and now - h.progress_at >= 300):
+            if h.stall_stop_at is not None and not h.stop_unconfirmed and now-h.stall_stop_at >= 30:
+                h.stop_unconfirmed = True
+                run = self.store.get_run(h.run_id)
+                if run and run.status == "running":
+                    await self._stall_notice(h.group_id,
+                        f"{h.member_id} 的 {h.run_id} 停止请求已发出 30 秒，仍未确认停止。请检查工作栏，避免重复派发。",
+                        "stall_unconfirmed", [h.run_id])
+            if (h.progress_at is not None and not h.control and not h.cancel_event.is_set()
+                    and now - h.progress_at >= 300 and (not h.reported or h.warned_at is not None)):
                 stalled.setdefault(h.group_id, []).append(h)
         for gid, handles in stalled.items():
             group = self.store.get_group(gid)
-            if (not group or not group.admin_member_id or group.paused or group.pending_action_json
+            if (not group or group.plan_mode or not group.admin_member_id or group.paused or group.pending_action_json
                     or group.admin_mode != "proactive" or group.trigger_mode != "smart"
                     or group.goal_status in ("paused","waiting_user") or self.store.thread_info(gid)["archived"]):
                 continue
             admin, _ = self._resolve_usable_admin(group)
-            if (not admin or any(j.control and j.group_id == gid for j in self._active_runs.values()) or self.store.list_pending_deferred(gid)
-                    or self._active_slots >= self._max_slots):
+            if not admin:
                 continue
-            targets = [h for h in handles if h.member_id != admin.id and not h.cancel_event.is_set()
-                       and self._member_runs.get((gid,h.member_id), {}).get(h.run_id) == "running"
-                       and time.monotonic()-h.progress_at >= 300]
-            if not targets:
+            minutes = group.stall_minutes
+            warn, stopped = [], []
+            for h in handles:
+                if (h.member_id == admin.id or h.cancel_event.is_set()
+                        or self._member_runs.get((gid,h.member_id), {}).get(h.run_id) != "running"
+                        or now-h.progress_at < 300):
+                    continue
+                if not h.reported:
+                    h.reported = True
+                    h.warned_at = now if minutes else None
+                    warn.append(h)
+                elif (minutes in (10,15,30,60) and h.warned_at is not None
+                      and now-h.warned_at >= 60 and now-h.progress_at >= minutes*60
+                      and self._request_single_stop(gid,admin.id,h.run_id,automatic=True)):
+                    stopped.append(h)
+            if stopped:
+                names = "、".join(f"{h.member_id}（{h.run_id}）" for h in stopped)
+                await self._stall_notice(gid, f"管理员巡检：{names} 连续 {minutes} 分钟无新进展，已请求打断，等待确认。排队任务保留。",
+                                         "stall_stop", [h.run_id for h in stopped])
+            if not warn:
                 continue
-            names = "、".join(h.member_id for h in targets)
-            notice = self.store.append_message(group_id=gid, sender_id="system", sender_type="system",
-                msg_type="system", chain_id="watch-"+uuid.uuid4().hex[:12],
-                content=f"进度巡检：{names} 已超过 5 分钟没有可见进展，任务仍在运行。请管理员核对。",
-                metadata={"reason":"worker_stall","run_ids":[h.run_id for h in targets]})
-            for h in targets:
-                h.reported = True
-            await self.bus.publish("message", notice.model_dump(), group_id=gid)
+            names = "、".join(f"{h.member_id}（{h.run_id}）" for h in warn)
+            policy = f"连续无进展达 {minutes} 分钟后将请求打断。" if minutes else "当前仅提醒，不自动打断。"
+            notice = await self._stall_notice(gid, f"进度巡检：{names} 已超过 5 分钟没有可见进展。{policy}",
+                                              "worker_stall", [h.run_id for h in warn])
+            if (any(j.control and j.group_id == gid for j in self._active_runs.values())
+                    or self.store.list_pending_deferred(gid) or self._active_slots >= self._max_slots):
+                continue
             await self._dispatch_goal_admin(gid, notice.id, chain_id=notice.chain_id, hop=1,
-                hint="这是进度巡检。仅根据当前运行状态简短向群主报告；无新输出不等于失败。"
-                     "不要调用工具、派单、重试、取消、修改目标或要求用户拍板。", report_only=True)
+                hint="这是进度巡检。仅报告运行状态，未输出不等于失败。" + policy +
+                     "系统按会话设置处理超时，不要自行调用工具、派单、重试或取消。", report_only=True)
 
     async def _acquire_slot(self, cancel_event: asyncio.Event | None = None, *, role: str = "normal") -> bool:
         """Wait for a global slot; cancels promptly when cancel_event is set."""
@@ -1017,7 +1076,7 @@ class GroupScheduler:
         failure_msg_id: int | None = None,
     ) -> None:
         """Tell the admin about a final failure, guarded against stale goal/session epochs."""
-        if member.id == getattr(group, "admin_member_id", None):
+        if group.plan_mode or member.id == getattr(group, "admin_member_id", None):
             return
         cur = self.store.get_group(group.id)
         if not cur:
@@ -1352,6 +1411,8 @@ class GroupScheduler:
 
             handle = self._active_runs.get(run_id)
             if handle and (draft_text != last_draft or phase != last_phase or cur_trace_sig != last_trace_sig):
+                handle.reported = False
+                handle.warned_at = None
                 handle.progress_at = now
                 handle.phase = phase or "执行中"
                 handle.steps = len(cur_trace)
@@ -1375,6 +1436,8 @@ class GroupScheduler:
                 "draft_text": draft_text,
                 "elapsed_ms": int((now - run_t0) * 1000),
             }
+            if handle and handle.control:
+                event_data["channel"] = "control"
             if cur_trace or isinstance(incoming_trace, list):
                 event_data["trace"] = cur_trace
             if payload.get("done"):
@@ -1398,6 +1461,77 @@ class GroupScheduler:
 
         return _on_stream, _emit_forced
 
+    PLAN_HARNESSES = frozenset({"agy", "codex", "openai_compat", "qoder_cli"})
+
+    def planners(self, gid):
+        return [m for m in self.store.list_group_members(gid)
+                if m.adapter_type == "cli_worker" and m.effective_enabled
+                and m.harness in self.PLAN_HARNESSES and m.harness in self.adapters]
+
+    async def _plan_reply(self, group, msg, extra_mentions):
+        if msg.sender_type != "human" or group.paused:
+            return []
+        members = self.planners(group.id)
+        names = list(dict.fromkeys(x.lower() for x in [*msg.mentions, *(extra_mentions or [])]))
+        if names:
+            # Never silently substitute a different model for a requested member.
+            targets, _ = resolve_smart_targets(names, msg.sender_id, "human", "mention", None, members)
+        elif group.trigger_mode == "mention":
+            return []
+        else:
+            admin = next((m for m in members if m.id == group.admin_member_id), None)
+            targets = [admin] if admin else members[:1]
+        if not targets:
+            notice = self.store.append_message(group_id=group.id, sender_id="system", sender_type="system",
+                msg_type="system", content="未找到支持计划模式的指定成员，请选择已启用的 Codex、Antigravity、Qoder CLI 或 OpenAI 兼容成员。",
+                chain_id=msg.chain_id, hop=0)
+            await self.bus.publish("message", notice.model_dump(), group_id=group.id)
+            return []
+        runs = []
+        for target in targets:
+            run = self.store.create_run(group_id=group.id, member_id=target.id, trigger_msg_id=msg.id,
+                chain_id="plan-"+uuid.uuid4().hex[:12], hop=0, model_used=target.effective_model)
+            h = ActiveRunHandle(run.id,group.id,target.id)
+            h.burst_ids = self._burst_ids.get(msg.id, ())
+            self._active_runs[run.id] = h
+            await self.bus.publish("run_updated", run.model_dump(), group_id=group.id)
+            await self._enqueue_member_run(group.id, target.id, run.id)
+            h.task = self._spawn(self._execute_run(run.id, msg.id, h, skip_relay=True))
+            runs.append(run)
+        return runs
+
+    @staticmethod
+    def pause_recipient(group, sender_id, sender_type, mentions, content):
+        """Manual relay pause is not a mute for the owner and administrator."""
+        admin = group.admin_member_id
+        if (not admin or group.pause_reason != "manual" or group.plan_mode
+                or sender_type != "human" or sender_id != "user"):
+            return None
+        names = {name.lower() for name in mentions}
+        if names == {admin.lower()} or (not names and group.trigger_mode != "mention"):
+            return admin
+        if group.trigger_mode == "smart" and owner_stop_intent(content):
+            return admin
+        return None
+
+    async def _reply_during_pause(self, group, msg):
+        admin, reason = self._resolve_usable_admin(group)
+        expected = msg.metadata.get("pause_admin")
+        if not admin or (expected and expected != admin.id):
+            notice = self.store.append_message(group_id=group.id,sender_id="system",sender_type="system",
+                msg_type="system",chain_id=msg.chain_id,content=reason or "管理员已变更，请重新发送。")
+            await self.bus.publish("message",notice.model_dump(),group_id=group.id)
+            return []
+        run = self.store.create_run(group_id=group.id,member_id=admin.id,trigger_msg_id=msg.id,
+            chain_id="paused-admin-"+uuid.uuid4().hex[:12],hop=0,model_used=admin.effective_model)
+        h = ActiveRunHandle(run.id,group.id,admin.id,control=bool(self._member_runs.get((group.id,admin.id))))
+        h.burst_ids = self._burst_ids.get(msg.id,())
+        self._active_runs[run.id] = h
+        await self.bus.publish("run_updated",run.model_dump(),group_id=group.id)
+        await self._enqueue_member_run(group.id,admin.id,run.id)
+        h.task = self._spawn(self._execute_run(run.id,msg.id,h,skip_relay=True))
+        return [run]
+
     async def handle_new_message(
         self,
         msg: Message,
@@ -1413,9 +1547,18 @@ class GroupScheduler:
         group = self.store.get_group(msg.group_id)
         if not group or msg.id <= self.store.context_floor(msg.group_id) or msg.deleted or msg.msg_type in ("system", "error", "summary"):
             return []
+        if group.plan_mode:
+            return await self._plan_reply(group, msg, extra_mentions)
+        if msg.metadata.get("plan_mode") or msg.metadata.get("channel") == "plan":
+            return []
         if await self._owner_command(group, msg):
             return []
-        if group.pause_reason in ("manual", "goal_paused") and not force_relay:
+        if group.pause_reason == "goal_paused":
+            return []
+        if msg.sender_type == "human" and (msg.metadata.get("pause_admin") or
+                self.pause_recipient(group,msg.sender_id,msg.sender_type,msg.mentions,msg.content)):
+            return await self._reply_during_pause(group,msg)
+        if group.pause_reason == "manual":
             return []
         mentions = list(msg.mentions)
         for mention in extra_mentions or []:
@@ -1662,7 +1805,7 @@ class GroupScheduler:
 
     async def retry_run(self, run_id: str) -> RunRecord | None:
         old = self.store.get_run(run_id)
-        if not old or old.trigger_msg_id is None or old.trigger_msg_id <= self.store.context_floor(old.group_id):
+        if not old or old.chain_id.startswith("plan-") or old.trigger_msg_id is None or old.trigger_msg_id <= self.store.context_floor(old.group_id):
             return None
         existing = self.store.find_active_run(old.group_id, old.member_id, old.trigger_msg_id)
         if existing is not None:
@@ -1760,6 +1903,41 @@ class GroupScheduler:
                 self.schedule_auto_flush(gid)
             return None
 
+    def note_draft(self, gid: str, client: str, active: bool):
+        # Only a presence bit, scoped to this page and conversation. No draft text.
+        now = time.monotonic()
+        self.draft_active(gid)
+        key = (gid, client)
+        if active:
+            self._draft_leases[key] = now + 15
+        else:
+            self._draft_leases.pop(key, None)
+            if gid in self._auto_window_start:
+                self.note_typing(gid)
+
+    def draft_active(self, gid: str) -> bool:
+        now = time.monotonic()
+        for key, until in list(self._draft_leases.items()):
+            if until <= now:
+                self._draft_leases.pop(key, None)
+        return any(group == gid for group, _ in self._draft_leases)
+
+    async def _review_after_draft(self, msg, speaker):
+        gid = msg.group_id
+        try:
+            while self.draft_active(gid):
+                await asyncio.sleep(0.5)
+            # New input supersedes the old review, not the submitted user turn.
+            recent = self.store.context_messages(gid, limit=60, exclude_deleted=True)
+            if any(m.id > msg.id and m.sender_type in ("human","agent") for m in recent):
+                return
+            if self.store.list_pending_deferred(gid) or not any(m.id == msg.id for m in recent):
+                return
+            await self._maybe_dispatch_admin_review(msg, speaker)
+        finally:
+            if self._draft_reviews.get(gid) is asyncio.current_task():
+                self._draft_reviews.pop(gid,None)
+
     def note_typing(self, group_id: str) -> None:
         """Extend the quiet-window deadline while the owner is actively typing."""
         window = self.speech_window(group_id)
@@ -1792,10 +1970,13 @@ class GroupScheduler:
             wait = max(0.0, delay)
             while True:
                 cap_left = cap_at - time.monotonic()
-                if cap_left <= 0:
-                    break
-                if wait > 0:
+                if wait > 0 and cap_left > 0:
                     await asyncio.sleep(min(wait, cap_left))
+                if self.draft_active(group_id):
+                    # An explicit unsent draft outranks the ordinary debounce cap.
+                    await asyncio.sleep(0.5)
+                    wait = 0
+                    continue
                 now = time.monotonic()
                 typing_until = self._typing_until.get(group_id, 0.0)
                 if now < cap_at and typing_until > now:
@@ -1870,6 +2051,9 @@ class GroupScheduler:
         not treat that as idle), otherwise the dispatches created for the batch
         (possibly empty if routing matched nobody).
         """
+        if not finish and self.draft_active(group_id) and self.store.list_pending_deferred(group_id,auto_only=True):
+            self.schedule_auto_flush(group_id)
+            return AUTO_FLUSH_ERROR
         if not finish and self.speech_held(group_id):
             return None
         try:
@@ -1892,7 +2076,8 @@ class GroupScheduler:
 
             batches: list[list[Message]] = []
             for item in claimed:
-                if (not batches or item.content.lstrip().startswith("/") or batches[-1][-1].content.lstrip().startswith("/")
+                if (not batches or batches[-1][-1].metadata.get("pause_admin") != item.metadata.get("pause_admin")
+                        or item.content.lstrip().startswith("/") or batches[-1][-1].content.lstrip().startswith("/")
                         or recipients(batches[-1][-1]) != recipients(item)):
                     batches.append([])
                 batches[-1].append(item)
@@ -2104,6 +2289,8 @@ class GroupScheduler:
             if bool(getattr(group, "admin_converged", False)):
                 return []
         trigger = self._resume_trigger_message(group_id, trigger_msg_id)
+        if trigger and (trigger.metadata.get("paused_reply") or trigger.metadata.get("pause_admin")):
+            return []
         if trigger is None:
             return []
         chain_id = f"resume-{uuid.uuid4().hex[:8]}"
@@ -2143,6 +2330,8 @@ class GroupScheduler:
 
     async def shutdown_auto_flush(self) -> None:
         tasks = [task for task in self._auto_flush_tasks.values() if not task.done()]
+        tasks.extend(t for t in self._draft_reviews.values() if not t.done())
+        self._draft_leases.clear()
         tasks += [task for task in self._auto_inflight if not task.done() and task not in tasks]
         for task in tasks:
             task.cancel()
@@ -2217,6 +2406,14 @@ class GroupScheduler:
         if speaker_member_id == admin_id or group.paused:
             return None
         if not goal_active and bool(getattr(group, "admin_converged", False)):
+            return None
+        if self.draft_active(group.id):
+            old = self._draft_reviews.get(group.id)
+            if old and old is not asyncio.current_task():
+                old.cancel()
+            self._draft_reviews[group.id] = self._spawn(self._review_after_draft(reply_msg, speaker_member_id))
+            return None
+        if self.store.list_pending_deferred(group.id,auto_only=True):
             return None
         next_hop = reply_msg.hop + 1
         if group.auto_extend_limit and self._resolve_usable_admin(group)[0] is not None:
@@ -2323,17 +2520,38 @@ class GroupScheduler:
                         await self._record_error(run, f"未注册的适配器: {member.harness}")
                         return
 
+                    direct_admin = run.chain_id.startswith("paused-admin-")
+                    if direct_admin:
+                        if group.admin_member_id != member.id or not member.effective_enabled or trigger_msg.sender_type!="human":
+                            await self._record_error(run,"管理员已变更，未派发暂停期间的消息")
+                            return
+                        skip_relay = True
+                        admin_review_hint = ("暂停接力期间群主直接向你发言。正常回答或按工作区权限亲自处理明确交办的任务。"
+                                             "不要点名派单、立项、恢复接力或推进暂停中的目标。")
+                    planning = run.chain_id.startswith("plan-")
+                    if planning != group.plan_mode or (planning and (not member.effective_enabled or member.harness not in self.PLAN_HARNESSES)):
+                        await self._record_error(run, "会话模式或成员已变化，请重新发送")
+                        return
+                    if planning:
+                        skip_relay = True
+                        group = group.model_copy(update={"read_only":True,"access_mode":"readonly"})
+                        admin_review_hint = None
                     if handle.control:
+                        if direct_admin:
+                            admin_review_hint = "暂停接力中：仅回复群主，不派发其他成员，不启动目标。"
                         if member.id != group.admin_member_id or not member.effective_enabled:
                             await self._record_error(run, "管理员已变更，本次管理请求未执行")
                             return
-                        group = group.model_copy(update={"read_only":True, "access_mode":"readonly"})
+                        group = group.model_copy(update={"read_only": True, "access_mode": "readonly",
+                                                         "control_source_mode": group.access_mode})
                         admin_review_hint = (admin_review_hint or "") + ("并行管理通道：只回答本次群主问题并调度成员，不自行执行耗时工作，"
-                                             "不得修改工作区或复用正在工作的会话。")
+                                             "不得修改工作区或复用正在工作的会话。"
+                                             "群主重复催问时先核实已有任务，避免重复派发；需要实际操作时由工作通道处理。"
+                                             "已在执行的只报进度，不能仅因管理通道只读就要求群主手动执行。")
                     session = self.store.get_worker_session(group.id, member.id)
                     run_session_epoch = int(getattr(session, "session_epoch", 0) or 0) if session else 0
                     run_goal_epoch = int(getattr(group, "goal_epoch", 0) or 0)
-                    if handle.control:
+                    if planning or handle.control:
                         session = None
                     use_resume = bool(adapter.supports_session_resume and session and session.native_session_id)
                     if run.retry_of_run_id and (admin_review_hint or "").startswith("接手 "):
@@ -2351,6 +2569,11 @@ class GroupScheduler:
                             session_rebuild_reason = f"harness_changed:{s_harness}->{member.harness}"
                         elif s_ws is not None and s_ws != cur_ws:
                             session_rebuild_reason = "workspace_changed"
+                        elif member.harness == "qoder_cli" and session.header_hash != compute_header_hash(
+                            group, member, all_members, is_admin=group.admin_member_id == member.id,
+                            admin_mode=group.admin_mode,
+                        ):
+                            session_rebuild_reason = "qoder_context_changed"
                         elif (
                             not bool(getattr(adapter, "supports_model_switch", False))
                             and s_model is not None
@@ -2430,7 +2653,7 @@ class GroupScheduler:
                         messages = shorter
                     admin_id = getattr(group, "admin_member_id", None)
                     admin_mode = getattr(group, "admin_mode", "proactive") or "proactive"
-                    is_admin = bool(admin_id and member.id == admin_id)
+                    is_admin = not planning and bool(admin_id and member.id == admin_id)
                     if is_admin and (trigger_msg.sender_type == "human" or run.chain_id.startswith("watch-")):
                         snapshot = self._worker_snapshot(group.id, member.id)
                         report_text = self.progress_report(group.id, exclude=run_id)
@@ -2500,7 +2723,7 @@ class GroupScheduler:
                         prompt_log = prompt
 
                     # Vault directory is alias-only (never secret values); never stored as a secret.
-                    vault_dir = self.vault.prompt_directory(group.id, member.id) if self.vault is not None and not handle.control else ""
+                    vault_dir = self.vault.prompt_directory(group.id, member.id) if self.vault is not None and not handle.control and not planning else ""
                     if vault_dir:
                         if member.harness == "openai_compat":
                             static_sys = (static_sys + "\n\n" + vault_dir).strip()
@@ -2559,6 +2782,13 @@ class GroupScheduler:
                     await emit_forced("启动中…", draft_text="")
 
                     async def run_attempt(*, retry=False):
+                        # A delayed Qoder retry must not let newer conversations
+                        # displace the images from the failed turn's window.
+                        if member.harness == "qoder_cli" and run.retry_of_run_id:
+                            req.attachments = [
+                                a for m in window_msgs if m.id <= trigger_msg.id
+                                for a in m.attachments
+                            ]
                         active = True
                         report.pop("argv", None)
                         req.budget_report = report if report else None
@@ -2585,7 +2815,7 @@ class GroupScheduler:
                     vault_key_error = ""
                     extra_env: dict[str, str] = {}
                     if self.vault is not None:
-                        if not handle.control:
+                        if not handle.control and not planning:
                             try:
                                 vault_token = self.vault.issue_run_token(
                                     run_id, group.id, member.id,
@@ -2618,6 +2848,7 @@ class GroupScheduler:
                         workspace_path=group.workspace_path,
                         model=member.effective_model,
                         session_id=session.native_session_id if use_resume and session else None,
+                        ephemeral=planning or handle.control,
                         timeout_sec=min(member.timeout_sec,90) if handle.control else member.timeout_sec,
                         attachments=relevant_atts,
                         runtime_dir=self.settings.runtime_dir,
@@ -2841,6 +3072,8 @@ class GroupScheduler:
                     if raw_actions:
                         if is_admin and not run.chain_id.startswith("watch-"):
                             extracted_actions = raw_actions
+                            if direct_admin:
+                                extracted_actions = [a for a in raw_actions if a.get("op") in (*STOP_OPS,"progress","clear_queue")]
                         else:
                             logger.warning(
                                 "Blocked %d [[ACTION:]] tag(s) from non-admin member %s in group %s",
@@ -2849,6 +3082,10 @@ class GroupScheduler:
                                 group.id,
                             )
 
+                    if planning:
+                        stripped_action_text, _ = extract_goal_signal(stripped_action_text)
+                        stripped_action_text, _ = extract_goal_start(stripped_action_text)
+                        stripped_action_text = stripped_action_text or "当前仅制定计划，未执行任何操作。"
                     reply_content = stripped_action_text
                     clean_goal_text = stripped_action_text
                     goal_signal: Literal["done", "need_user"] | None = None
@@ -2897,7 +3134,7 @@ class GroupScheduler:
                         extracted_actions = [a for a in extracted_actions if str(a.get("op", "")).strip().lower() in STOP_OPS]
                         goal_started_title = goal_signal = choice_signal = None
                         reply_choices = []
-                    mentions = [] if stopping_members or managing else parse_mentions(reply_content)
+                    mentions = [] if direct_admin or planning or stopping_members or managing else parse_mentions(reply_content)
                     reply_meta: dict[str, Any] = {
                         "run_id": run_id,
                         "model_used": member.effective_model or "default",
@@ -2905,8 +3142,12 @@ class GroupScheduler:
                         "input_tokens": res.input_tokens,
                         "output_tokens": res.output_tokens,
                     }
+                    if direct_admin:
+                        reply_meta["paused_reply"] = True
+                    if planning:
+                        reply_meta.update(channel="plan",execution_access="readonly")
                     if handle.control:
-                        reply_meta["channel"] = "control"
+                        reply_meta.update(channel="control", configured_access=group.control_source_mode, execution_access="readonly")
                     if goal_signal is not None:
                         reply_meta["goal_signal"] = goal_signal
                     elif goal_started_title is not None:
@@ -2978,7 +3219,7 @@ class GroupScheduler:
                         return
                     stopping_members = any(str(a.get("op", "")).strip().lower() in STOP_OPS for a in extracted_actions)
                     # Acknowledging a stop must never wake the named members or advance the goal.
-                    mentions = [] if stopping_members or managing else parse_mentions(reply_content)
+                    mentions = [] if direct_admin or planning or stopping_members or managing else parse_mentions(reply_content)
                     # Revoke the run capability token before the reply becomes visible so
                     # "reply message present" implies the token can no longer authenticate.
                     if self.vault is not None and vault_token:
@@ -3023,7 +3264,7 @@ class GroupScheduler:
                         if session_fallback is not None
                         else session_rebuild_reason
                     )
-                    advanced = None if handle.control else self._advance_cursor_compat(
+                    advanced = None if planning or handle.control else self._advance_cursor_compat(
                         group.id,
                         member.id,
                         last_seen_msg_id=max_seen_id,
@@ -3311,6 +3552,7 @@ class GroupScheduler:
     ) -> None:
         handle = self._active_runs.get(run.id)
         stopped_by = getattr(handle, "stopped_by_admin", None)
+        timed_stop = getattr(handle,"stall_stop_at",None) is not None
         updated = self.store.update_run(
             run.id,
             status="cancelled",
@@ -3325,6 +3567,8 @@ class GroupScheduler:
         meta: dict[str, Any] = {"run_id": run.id, "status": "cancelled"}
         if stopped_by:
             meta["stopped_by_admin"] = stopped_by
+        if timed_stop:
+            meta["reason"] = "stall_cancelled"
         if trace:
             meta["trace"] = trace
         sys_msg = self.store.append_message(
@@ -3332,7 +3576,8 @@ class GroupScheduler:
             sender_id="system",
             sender_type="system",
             msg_type="system",
-            content=f"已取消 {run.member_id} 的本次发言。",
+            content=(f"已确认打断 {run.member_id} 的超时任务 {run.id}，其余任务未取消。" if timed_stop
+                     else f"已取消 {run.member_id} 的本次发言。"),
             chain_id=run.chain_id,
             hop=run.hop,
             metadata=meta,
@@ -4049,6 +4294,7 @@ class GroupScheduler:
                                 cwd=self.settings.runtime_dir,
                                 model=chosen.effective_model,
                                 timeout_sec=chosen.timeout_sec,
+                                ephemeral=True,
                                 runtime_dir=self.settings.runtime_dir,
                                 access_mode="readonly",
                                 api_base=getattr(chosen, "api_base", None),

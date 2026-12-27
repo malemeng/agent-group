@@ -39,7 +39,7 @@
     { id: "agy", label: "agy (Antigravity)" },
     { id: "dsh", label: "dsh (DeepSeek Harness)" },
     { id: "codex", label: "codex (Codex CLI)" },
-    { id: "qoder_cli", label: "qoder_cli (Qoder CLI)" },
+    { id: "qoder_cli", label: "Qoder CLI · 自动成员" },
     { id: "openai_compat", label: "openai_compat (OpenAI 兼容 API)" },
     { id: "mcp_live", label: "mcp_live (MCP 活会话)" },
   ];
@@ -78,7 +78,7 @@
       label: "完全权限",
       cls: "full_access",
       wsPrefix: "📁 完全权限工作区",
-      title: "完全权限 (danger-full-access)：允许直接执行命令与写入并跳过审批",
+      title: "群配置：完全权限。并行管理通道只读；实际操作还受执行工具和系统权限限制。",
     },
   };
   const TRIGGER_MODES = {
@@ -214,7 +214,7 @@
   function getRetryButtonState(runId, defaultLabel = "重试") {
     const s = state.retryingRuns.get(runId);
     if (s === "pending") return { disabled: true, label: "重试中…" };
-    if (s === "done") return { disabled: true, label: "已重试" };
+    if (s === "done") return { disabled: true, label: "已提交重试" };
     return { disabled: false, label: defaultLabel };
   }
 
@@ -237,7 +237,14 @@
     state.retryingRuns.set(runId, "pending");
     syncRetryButtons(runId);
     try {
-      await api(`/api/runs/${runId}/retry`, { method: "POST" });
+      const retry = await api(`/api/runs/${runId}/retry`, { method: "POST" });
+      if (retry?.deduped) {
+        state.retryingRuns.delete(runId);
+        syncRetryButtons(runId);
+        showToast(retry.status === "queued" ? "同一任务还在排队，未重复提交" :
+          "同一任务仍在运行。若已卡住，请先停止该任务再重试。");
+        return false;
+      }
       state.retryingRuns.set(runId, "done");
       syncRetryButtons(runId);
       setTimeout(() => {
@@ -642,13 +649,17 @@
   async function init() {
     bindUI();
     initEmojis();
-    try {
-      state.modelCatalog = await api("/api/models/catalog");
-    } catch {}
+    // Slow CLI discovery must not block chat, SSE or opening a conversation.
+    api("/api/models/catalog").then(catalog => {
+      if (!Object.keys(state.modelCatalog).length) state.modelCatalog = catalog;
+    }).catch(() => {});
     await loadOwner();
     await loadGroups();
     if (state.groups.length && !state.currentGroupId) {
-      await selectGroup((state.groups.find(g=>!g.thread?.archived) || state.groups[0]).id);
+      let last;
+      try { last = localStorage.getItem("agent.lastThread"); } catch {}
+      const previous = state.groups.find(g => g.id === last && !g.thread?.archived);
+      await selectGroup((previous || state.groups.find(g=>!g.thread?.archived) || state.groups[0]).id);
     }
     connectSSE();
   }
@@ -746,6 +757,109 @@
     $("runInGroupSearchBtn").disabled = false;
     $("inGroupSearchStrip").hidden = true;
     $("searchResultsDrawer").hidden = true;
+  }
+
+  // A non-tabbable accessibility endpoint for MicTalk's opening hotkey.
+  // No audio, text or global keyboard listener is exposed here.
+  let voiceGroup = null, voiceTimer = null, voiceBridge = null;
+  let composing = false;
+  function syncVoiceBridge() {
+    if (!voiceBridge) return;
+    if (voiceGroup && voiceGroup !== loadedGroupId) {
+      clearTimeout(voiceTimer);
+      voiceGroup = null;
+    }
+    voiceBridge.setAttribute("aria-label", (voiceGroup ? "MicTalk active:" : "MicTalk ready:") + (loadedGroupId || ""));
+  }
+  function endVoiceEntry() {
+    clearTimeout(voiceTimer);
+    voiceGroup = null;
+    syncVoiceBridge();
+    syncDraftLease();
+  }
+  function startVoiceEntry() {
+    const input = $("composerInput"), active = document.activeElement;
+    if (!document.hasFocus() || !loadedGroupId || pendingGroupId || state.currentGroupId !== loadedGroupId ||
+        !$("view-chat").classList.contains("active") || input.readOnly || input.disabled ||
+        !$("modalBackdrop").hidden || !$("lightbox").hidden || !$("groupPickerModal").hidden ||
+        !$("msgContextMenu").hidden || !$("inGroupSearchStrip").hidden ||
+        (active !== input && (active?.matches("input,textarea,select") || active?.isContentEditable))) return;
+    if (active !== input) input.focus({preventScroll:true});
+    if (document.activeElement !== input) return;
+    voiceGroup = loadedGroupId;
+    syncVoiceBridge();
+    clearTimeout(voiceTimer);
+    voiceTimer = setTimeout(endVoiceEntry, 180000);
+    syncDraftLease();
+  }
+
+  function installVoiceEntry() {
+    voiceBridge = document.createElement("button");
+    voiceBridge.type = "button";
+    voiceBridge.id = "agentQQVoice";
+    voiceBridge.tabIndex = -1;
+    voiceBridge.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);pointer-events:none;border:0;padding:0";
+    voiceBridge.onclick = () => {
+      // Edge moves focus to the UIA button on Invoke, including the end signal.
+      if (voiceGroup) {
+        if (document.activeElement === voiceBridge && document.hasFocus()) $("composerInput").focus({preventScroll:true});
+        endVoiceEntry();
+      } else startVoiceEntry();
+    };
+    document.addEventListener("focusin", e=>{
+      if (e.target === voiceBridge) return;
+      if (voiceGroup && e.target !== $("composerInput")) endVoiceEntry();
+      voiceBridge.disabled = e.target !== $("composerInput") &&
+        (e.target.matches("input,textarea,select") || e.target.isContentEditable);
+    });
+    document.addEventListener("focusout", () => {
+      if (!voiceGroup) voiceBridge.disabled = false;
+    });
+    $("view-chat").appendChild(voiceBridge);
+    syncVoiceBridge();
+    // Direct keyboard fallback when no system-wide hotkey has consumed V.
+    document.addEventListener("keydown", e => {
+      if (e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code==="KeyV" &&
+          !e.repeat && !e.isComposing && !shortcutRecordingId && !voiceGroup) startVoiceEntry();
+    }, true);
+    document.addEventListener("keyup", e => {
+      if (e.code==="KeyV" && voiceGroup) {
+        clearTimeout(voiceTimer);
+        voiceTimer=setTimeout(endVoiceEntry,8000);
+      }
+    });
+    $("composerInput").addEventListener("compositionstart",()=>{composing=true;syncDraftLease();});
+    $("composerInput").addEventListener("compositionend",()=>{composing=false;syncDraftLease();});
+    setInterval(()=>syncDraftLease(true),4000);
+  }
+  const draftClient = globalThis.crypto?.randomUUID?.() || String(Math.random()).slice(2);
+  const activeDrafts = new Set();
+  const leaseRequests = new Map();
+  function syncDraftLease(renew=false) {
+    const gid=loadedGroupId, input=$("composerInput");
+    if (!gid || pendingGroupId || gid!==state.currentGroupId || !input) return;
+    const busy=!!(voiceGroup===gid || composing || input.value.trim() || state.pendingAttachments?.length);
+    if (busy!==activeDrafts.has(gid)) {
+      if (busy) activeDrafts.add(gid); else activeDrafts.delete(gid);
+      postDraftLease(gid,busy);
+    } else if (renew && busy) postDraftLease(gid,true);
+    if (renew) for (const id of activeDrafts) {
+      if (id===gid) continue;
+      const draft=state.composerDrafts.get(id);
+      const keep=!!(draft?.text?.trim() || draft?.pendingAttachments?.length);
+      if (!keep) activeDrafts.delete(id);
+      postDraftLease(id,keep);
+    }
+    if (!$("autoBatchHint").hidden) setAutoHint(true);
+  }
+  function postDraftLease(id,active) {
+    const prev=leaseRequests.get(id) || Promise.resolve();
+    const req=prev.then(()=>api("/api/groups/"+encodeURIComponent(id)+"/typing",{
+      method:"POST",body:JSON.stringify({client:draftClient,active}),
+      signal:AbortSignal.timeout(3500)
+    })).catch(()=>{});
+    leaseRequests.set(id,req);
+    req.then(()=>{if(leaseRequests.get(id)===req) leaseRequests.delete(id);});
   }
 
   function focusGroupComposer() {
@@ -994,9 +1108,12 @@
     if (typeof clearAllPendingDraftRenders === "function") clearAllPendingDraftRenders();
     state.currentGroup = group;
     loadedGroupId = groupId;
+    try { localStorage.setItem("agent.lastThread", groupId); } catch {}
     setGroupTitle(group);
+    if (typeof syncVoiceBridge === "function") { composing=false;syncVoiceBridge(); }
     state.members = members;
     restoreDraft(savedDraft(groupId));
+    if (typeof syncDraftLease === "function") syncDraftLease();
     state.messages = messages;
     renderGroupList();
     renderGroupHeader();
@@ -1108,22 +1225,21 @@
 
   function autoHintBlocked() {
     const reason = state.currentGroup?.pause_reason;
-    return reason === "manual" || reason === "goal_paused";
+    return reason === "goal_paused" || (reason === "manual" && !state.currentGroup?.admin_member_id);
   }
 
   function setAutoHint(visible) {
     const el = $("autoBatchHint");
     if (el) {
       el.hidden = !visible;
-      el.textContent = speechPrefs.get(state.currentGroupId)===0 ? "连发中 · 空回车让 AI 回复" : "等你补充… 空回车立即回复";
+      el.textContent = typeof activeDrafts !== "undefined" && activeDrafts.has(state.currentGroupId) ? "等你说完…" : speechPrefs.get(state.currentGroupId)===0 ? "连发中 · 空回车让 AI 回复" : "等你补充… 空回车立即回复";
     }
   }
 
   async function refreshAutoHint(groupId) {
     if (state.currentGroupId !== groupId) return;
     clearTimeout(autoHintTimer);
-    // While manually paused (or goal-paused) the server keeps the batch pending but there is
-    // nothing to wait for: hide the hint and stop polling until the group is resumed.
+    // A relay pause still allows owner-to-admin batches. Goal pause remains separate.
     if (autoHintBlocked()) {
       setAutoHint(false);
       return;
@@ -1143,7 +1259,7 @@
       setAutoHint(false);
       return;
     }
-    const pendingAuto = Number(res?.auto_count || 0) > 0;
+    const pendingAuto = Number(res?.admin_pending_count ?? res?.auto_count ?? 0) > 0;
     if (!pendingAuto) autoSentAt.delete(groupId);
     setAutoHint(pendingAuto);
     if (pendingAuto) {
@@ -1448,7 +1564,9 @@
     const key = "agent.seen." + g.id;
     try {
       const prev = localStorage.getItem(key);
-      if (prev === null || g.id === loadedGroupId) {
+      const visible = g.id === loadedGroupId && !document.hidden && document.hasFocus() &&
+        $("view-chat")?.classList.contains("active");
+      if (visible || (prev === null && !id)) {
         if (prev !== String(id)) localStorage.setItem(key, String(id));
         return false;
       }
@@ -1612,6 +1730,17 @@
     composerAccess.textContent = `${accessMeta.icon} ${accessMeta.label}`;
     composerAccess.title = `${accessMeta.title}（点击修改）`;
 
+    const planner = $("planModeBtn");
+    if (planner) {
+      planner.hidden = typeof g.plan_mode !== "boolean";
+      planner.textContent = g.plan_mode ? "退出计划模式" : "进入计划模式";
+      planner.setAttribute("aria-pressed", String(!!g.plan_mode));
+    }
+    if (g.plan_mode) {
+      composerAccess.className = "mode-pill access-pill readonly composer-access-badge";
+      composerAccess.textContent = "计划 · 只读";
+      composerAccess.title = "点击退出计划模式。群配置：" + accessMeta.label + "；仅本会话规划，不自动执行。";
+    }
     const triggerPill = $("triggerModePill");
     triggerPill.className = `mode-pill trigger-pill ${triggerMeta.cls}`;
     triggerPill.textContent = triggerMeta.label;
@@ -1627,6 +1756,8 @@
     hopEl.classList.toggle("paused", !!label);
     $("moreBtn").title = "更多群聊操作 · " + hopEl.textContent;
     $("togglePauseBtn").textContent = g.paused ? "恢复接力" : "暂停接力";
+    $("togglePauseBtn").title = g.admin_member_id && reason==="manual"
+      ? "仅暂停接力，仍可直接与管理员对话。点此恢复接力。" : "暂停/继续自动接力";
     $("continueRelayBtn").hidden = reason !== "hop_limit";
     $("togglePauseBtn").hidden = !["none", "manual"].includes(reason);
     syncControls();
@@ -2063,6 +2194,10 @@
     const adminBadge = (!isMe) ? renderAdminBadge(msg.sender_id) : "";
     const badge = (!isMe && member?.effective_group_title)
       ? `<span class="qq-title-badge" style="background:${esc(member.color)}">${esc(member.effective_group_title)}</span>` : "";
+    const channelChip = msg.metadata?.channel === "plan"
+      ? '<span class="model-chip" title="仅为方案，尚未执行">计划 · 未执行</span>'
+      : msg.metadata?.channel === "control"
+      ? '<span class="model-chip" title="只读限制仅适用于此条管理回复，不改变群权限">管理 · 只读</span>' : "";
     const modelChip = (!isMe && msg.metadata?.model_used) ? `<span class="model-chip">${esc(msg.metadata.model_used)}</span>` : "";
     const editedTag = msg.edited_at ? `<span class="hop-chip">(已编辑)</span>` : "";
     const pinTag = msg.pinned ? `<span class="hop-chip">📌</span>` : "";
@@ -2083,7 +2218,7 @@
         ${avatarHtml}
         <div class="msg-col">
           <div class="msg-meta">
-            ${isMe ? `${pinTag}${editedTag}<span class="msg-nick">${esc(nick)}</span>` : `<span class="msg-nick">${esc(nick)}</span>${adminBadge}${badge}${modelChip}${editedTag}${pinTag}`}
+            ${isMe ? `${pinTag}${editedTag}<span class="msg-nick">${esc(nick)}</span>` : `<span class="msg-nick">${esc(nick)}</span>${adminBadge}${badge}${modelChip}${channelChip}${editedTag}${pinTag}`}
           </div>
           <div class="bubble" data-bubble-id="${msg.id}">
             ${msg.deleted ? "" : renderHistoricalTraceBoxHtml(msg.metadata?.trace, msg.id)}
@@ -2559,7 +2694,7 @@
       <div class="msg-col">
         <div class="msg-meta">
           <span class="msg-nick">${esc(nick)}</span>${renderAdminBadge(draft.member_id)}${badge}
-          <span class="draft-phase-badge"><span class="draft-pulse-dot"></span><span class="draft-phase-text">${esc(phaseText)}</span></span>
+          <span class="draft-phase-badge"><span class="draft-pulse-dot"></span><span class="draft-phase-text">${draft.channel === "control" ? "管理 · 只读 · " : ""}${esc(phaseText)}</span></span>
           <span class="draft-timer">${esc(elapsed)}</span>
           <button type="button" class="draft-cancel-btn" data-draft-cancel="${esc(draft.run_id)}" ${draft.cancelling ? "disabled" : ""}>${draft.cancelling ? "取消中…" : "取消"}</button>
         </div>
@@ -2680,7 +2815,7 @@
       draftRenderMeta.set(draft.run_id, { lastMarkdownAt: now, timer: null });
     } else {
       const phaseEl = el.querySelector(".draft-phase-text");
-      if (phaseEl) phaseEl.textContent = draft.phase || "思考中…";
+      if (phaseEl) phaseEl.textContent = (draft.channel === "control" ? "管理 · 只读 · " : "") + (draft.phase || "思考中…");
       const timerEl = el.querySelector(".draft-timer");
       if (timerEl) timerEl.textContent = fmtElapsed(now - draft.startedAt);
       if (el.dataset.traceSig !== traceSig) {
@@ -2791,6 +2926,7 @@
     if (!existing && data.elapsed_ms == null) {
       draft.startedAt = Date.now();
     }
+    if (data.channel === "control") draft.channel = "control";
     draft.synthetic = !!data.synthetic;
     state.drafts.set(draft.run_id, draft);
     ensureDraftTimer();
@@ -3142,6 +3278,7 @@
     const prevPending = state.pendingAttachments;
     const attachment_ids = prevPending.map((a) => a.id);
     if (!content && !attachment_ids.length) {
+      if (typeof voiceGroup !== "undefined" && (voiceGroup===targetGroupId || composing)) return;
       if (typeof finishSpeech==="function" && speechPrefs.has(targetGroupId) &&
           (!$("autoBatchHint").hidden || state.burstPosts?.get(targetGroupId)?.size)) await finishSpeech(targetGroupId);
       return;
@@ -3165,7 +3302,7 @@
       const pending = state.burstPosts.get(targetGroupId);
       const post = api(`/api/groups/${targetGroupId}/messages`, {
         method: "POST",
-        body: JSON.stringify({ sender_id: "user", sender_type: "human", content, reply_to_id, attachment_ids, auto_dispatch: true }),
+        body: JSON.stringify({ sender_id: "user", sender_type: "human", content, reply_to_id, attachment_ids, expected_plan_mode: state.currentGroup?.plan_mode, auto_dispatch: true }),
       });
       pending.add(post);
       try { res = await post; } finally { pending.delete(post); }
@@ -3180,6 +3317,7 @@
       showToast("发送失败：" + err.message, "error");
       return;
     }
+    if (typeof syncDraftLease === "function") syncDraftLease();
     reportPostWarning(res);
     if (res?.dispatch_error) return;
     // Messages are visible immediately; the server merges this burst and wakes agents after
@@ -4042,7 +4180,7 @@
 
   function renderGroupPicker(keyword = "") {
     const kw = String(keyword || "").trim().toLowerCase();
-    const list = (state.groups || []).filter((g) =>
+    const list = (state.groups || []).filter(g => !g.thread?.archived).filter((g) =>
       !kw || String(g.thread?.title || "").toLowerCase().includes(kw) || String(g.name || "").toLowerCase().includes(kw) || String(g.id || "").toLowerCase().includes(kw)
     );
     pickerState.items = list;
@@ -4077,7 +4215,7 @@
     if (!$("groupPickerModal") || !$("modalBackdrop").hidden) return;
     cancelShortcutRecording(true);
     pickerState.open = true;
-    pickerState.active = Math.max(0, state.groups.findIndex(g => g.id === state.currentGroupId));
+    pickerState.active = Math.max(0, state.groups.filter(g => !g.thread?.archived).findIndex(g => g.id === state.currentGroupId));
     pickerState.prevFocus = document.activeElement;
     $("groupPickerModal").hidden = false;
     $("groupPickerFilter").value = "";
@@ -5163,7 +5301,7 @@
       <div class="form-field"><label>绑定工作区路径（可选）</label><input id="gsWs" value="${esc(g.workspace_path || "")}" placeholder="如 F:\\dev\\my-project" /></div>
       <div class="form-grid-2">
         <div class="form-field">
-          <label>群管理员</label>
+          <label>群管理员（新会话默认继承）</label>
           <select id="gsAdminMember">${adminOptionsHtml}</select>
         </div>
         <div class="form-field">
@@ -5174,7 +5312,7 @@
           </select>
         </div>
       </div>
-      <div class="form-hint" style="margin-top:-6px">全程主动主持：其他成员回复未 @ 时自动请管理员审视并推进或收口；轻度主持：仅无 @ 发消息路由或点「推进」按钮时主持。</div>
+      <div class="form-hint" style="margin-top:-6px">任命或卸任会影响当前会话及以后新建的会话，不改其他已有会话。主动主持会跟进成员回复；轻度主持仅在需要时接话。</div>
       ${buildGroupModeFieldsHtml("gs", g.trigger_mode || "smart", g.access_mode || "readonly")}
       <div class="form-field">
         <label>RP 氛围模式</label>
@@ -5192,6 +5330,13 @@
         <small style="color:var(--text-muted)">${speechSeconds==null ? "请重启服务后设置。" : "每发一句重新计时，自动模式最长等 2 分钟。选「等我说完」后，输入框留空按回车或点发送才回复。"}</small>
       </div>
       <div class="form-field"><label>自动接力轮数上限</label><input id="gsHops" type="number" min="1" max="50" value="${g.max_relay_hops}" /></div>
+      <div class="form-field">
+        <label for="gsStall">管理员巡检 · 仅本会话</label>
+        <select id="gsStall" ${g.stall_minutes == null ? "disabled" : ""}>
+          ${[0,10,15,30,60].map(n => `<option value="${n}" ${n===(g.stall_minutes||0)?"selected":""}>${n ? "连续 "+n+" 分钟无进展，自动打断当前任务" : "仅提醒，不自动打断"}</option>`).join("")}
+        </select>
+        <small style="color:var(--text-muted)">${g.stall_minutes == null ? "请重启后台服务后设置。" : "需智能接话和主动主持。5 分钟先提醒，有新进展重新计时。保留排队任务；长时间静默的正常工作也可能被中断。"}</small>
+      </div>
       <div class="form-field">
         <label for="gsAutoExtend">达到上限后自动续轮 · 仅本会话</label>
         <select id="gsAutoExtend" ${g.auto_extend_limit == null ? "disabled" : ""}>
@@ -5305,6 +5450,7 @@
           rp_mode: $("gsRp").value,
           max_relay_hops: Number($("gsHops").value) || 6,
           ...($("gsAutoExtend").disabled ? {} : {auto_extend_limit:Number($("gsAutoExtend").value)}),
+          ...($("gsStall").disabled ? {} : {stall_minutes:Number($("gsStall").value)}),
         };
         const waitControl = $("gsSpeech");
         if (!waitControl.disabled && Number(waitControl.value)!==speechSeconds) {
@@ -5330,7 +5476,7 @@
         if (nextAdminId !== prevAdminId || nextAdminMode !== prevAdminMode) {
           latestGroup = await api(`/api/groups/${g.id}/admin`, {
             method: "POST",
-            body: JSON.stringify({ member_id: nextAdminId, admin_mode: nextAdminMode }),
+            body: JSON.stringify({ ...(nextAdminId !== prevAdminId ? {member_id:nextAdminId} : {}), admin_mode:nextAdminMode }),
           });
         }
         if (latestGroup && typeof latestGroup === "object" && state.currentGroupId === g.id) {
@@ -5839,7 +5985,29 @@
     $("groupSettingsBtn").onclick = () => openGroupSettings();
     $("editAnnBtn").onclick = () => openGroupSettings("gsAnn");
     $("chatRpBadge").onclick = () => openGroupSettings("gsRp");
-    $("composerAccessBadge").onclick = () => openGroupSettings("gsAccessMode");
+    $("planModeBtn").onclick = async () => {
+      const gid = loadedGroupId, g = state.currentGroup;
+      if (!gid || pendingGroupId || !g || g.id !== gid || !state.currentGroupId) return;
+      const enabled = !g.plan_mode;
+      const access = ACCESS_MODES[g.access_mode]?.label || "原权限";
+      if (!confirm(enabled
+        ? "进入计划模式？仅当前会话生效。只分析和拟定方案，不自动派单或执行；到期的定时任务会跳过。"
+        : "退出计划模式？恢复群配置「" + access + "」。不会自动执行，请确认方案后另发执行指令。")) return;
+      const btn = $("planModeBtn");
+      btn.disabled = true;
+      try {
+        const result = await api(`/api/groups/${gid}/plan-mode`, {method:"POST",body:JSON.stringify({enabled})});
+        if (loadedGroupId !== gid || state.currentGroupId !== gid) return;
+        state.currentGroup = result;
+        const entry = snapshotFor(gid);
+        entry.group = result;
+        renderGroupHeader();
+        showToast(enabled ? "已开启计划模式 · 仅讨论方案" : "已退出计划模式 · 尚未执行", "success");
+        focusGroupComposer();
+      } catch(err) { showToast(err.message,"error"); }
+      finally { btn.disabled = false; }
+    };
+    $("composerAccessBadge").onclick = () => state.currentGroup?.plan_mode ? $("planModeBtn").click() : openGroupSettings("gsAccessMode");
     $("triggerModePill").onclick = () => openGroupSettings("gsTriggerMode");
     $("sendToAllBtn").onclick = sendToAllFromHint;
     $("dismissUnmentionedBtn").onclick = hideUnmentionedHint;
@@ -5858,6 +6026,7 @@
     $("rightMemberTitle").onclick = () => selectWork(false);
     window.addEventListener("focus", reconcileDrafts);
     document.addEventListener("visibilitychange", reconcileDrafts);
+    window.addEventListener("focus", () => { if (loadedGroupId) renderGroupList(); });
     setInterval(reconcileDrafts, 15000);
     setInterval(tickWork, 1000);
     $("workList").onclick = async e => {
@@ -5996,8 +6165,10 @@
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
       else if (e.key === "Escape") { $("mentionPopover").hidden = true; $("emojiPopover").hidden = true; }
     });
+    installVoiceEntry();
     $("composerInput").addEventListener("input", (e) => {
       resizeComposer();
+      syncDraftLease();
       sendTypingPing();
       if (e.target.value.endsWith("@")) showMentionPopover();
     });

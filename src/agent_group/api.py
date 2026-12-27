@@ -126,6 +126,9 @@ def create_app(
             group = store.get_group(gid)
             if not group:
                 continue
+            if group.plan_mode:
+                store.claim_schedule(task, now, "计划模式，本次已跳过")
+                continue
             member = store.get_member_view(gid, mid)
             if store.thread_info(gid)["archived"] or not store.schedule_scope_matches(task, group):
                 store.claim_schedule(task, now, "会话归档或权限变化，已暂停", disable=True)
@@ -224,7 +227,7 @@ def create_app(
             await scheduler.close_compactions()
             store.close()
 
-    app = FastAPI(title="agent-group", version="0.5.0", lifespan=lifespan)
+    app = FastAPI(title="agent-group", version="0.6.0", lifespan=lifespan)
     app.state.settings = cfg
     app.state.run_due_schedules = run_due_schedules
     app.state.store = store
@@ -477,7 +480,7 @@ def create_app(
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "version": "0.5.0"}
+        return {"ok": True, "version": "0.6.0"}
 
     @app.get("/api/health/adapters")
     async def adapters_health():
@@ -563,6 +566,29 @@ def create_app(
             raise HTTPException(403, "仅本机可管理会话")
         if not store.get_group(gid):
             raise HTTPException(404, "会话不存在")
+
+    def require_work_mode(gid: str):
+        group = store.get_group(gid)
+        if group and group.plan_mode:
+            raise HTTPException(409, "当前会话只做计划，请先退出计划模式")
+
+    @app.post("/api/groups/{group_id}/plan-mode")
+    async def change_plan_mode(group_id: str, request: Request, body: dict):
+        require_thread_access(request, group_id)
+        enabled = body.get("enabled")
+        if type(enabled) is not bool:
+            raise HTTPException(422, "需要布尔值 enabled")
+        if enabled and not scheduler.planners(group_id):
+            raise HTTPException(409, "请先添加支持计划模式的 Codex、Antigravity、Qoder CLI 或 OpenAI 兼容成员")
+        async with scheduler._auto_group_lock(group_id):
+            if scheduler._group_has_active_runs(group_id) or group_id in scheduler._compact_tasks:
+                raise HTTPException(409, "请等本会话任务结束或先打断，再切换模式")
+            try:
+                group = store.set_plan_mode(group_id, enabled)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+        await bus.publish("group_updated", group.model_dump(), group_id=group_id)
+        return group.model_dump()
 
     @app.get("/api/groups/{group_id}/schedules")
     async def list_schedules(group_id: str, request: Request):
@@ -770,6 +796,7 @@ def create_app(
 
     @app.post("/api/groups/{group_id}/admin/nudge")
     async def nudge_group_admin(group_id: str):
+        require_work_mode(group_id)
         group = store.get_group(group_id)
         if not group:
             raise HTTPException(404, "群聊不存在")
@@ -785,6 +812,7 @@ def create_app(
 
     @app.post("/api/groups/{group_id}/goal")
     async def start_group_goal(group_id: str, body: GoalCreate):
+        require_work_mode(group_id)
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
         try:
@@ -800,6 +828,7 @@ def create_app(
 
     @app.post("/api/groups/{group_id}/goal/control")
     async def control_group_goal(group_id: str, body: GoalControl):
+        require_work_mode(group_id)
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
         try:
@@ -819,6 +848,7 @@ def create_app(
 
     @app.post("/api/groups/{group_id}/continue-relay")
     async def continue_relay(group_id: str, add_hops: int = Query(default=6, ge=1, le=20)):
+        require_work_mode(group_id)
         # Capture before consuming the pause AND before publishing: see PATCH handler.
         gen_before = scheduler.auto_flush_gen(group_id)
         g, paused_msg_id, consumed = store.consume_hop_limit_pause(group_id, add_hops)
@@ -867,10 +897,17 @@ def create_app(
 
     @app.get("/api/groups/{group_id}/pending-dispatch")
     async def pending_dispatch(group_id: str):
-        if not store.get_group(group_id):
+        group = store.get_group(group_id)
+        if not group:
             raise HTTPException(404, "群聊不存在")
         pending = store.list_pending_deferred(group_id)
-        auto_count = sum(1 for m in pending if isinstance(m.metadata, dict) and m.metadata.get("auto_dispatch"))
+        auto_count = sum(1 for m in pending if m.metadata.get("auto_dispatch"))
+        if group.pause_reason=="manual" and group.admin_member_id:
+            ready = sum(1 for m in pending if m.metadata.get("auto_dispatch")
+                        and m.metadata.get("pause_admin")==group.admin_member_id)
+            return {"message_ids":[m.id for m in pending], "count":len(pending),
+                    "auto_count":auto_count, "admin_pending_count":ready,
+                    "wait_seconds":scheduler.speech_window(group_id)}
         return {"message_ids": [m.id for m in pending], "count": len(pending), "auto_count": auto_count,
                 "wait_seconds": scheduler.speech_window(group_id)}
 
@@ -879,7 +916,7 @@ def create_app(
         require_thread_access(request, group_id)
         if body == {"finish": True}:
             g = store.get_group(group_id)
-            if g.pause_reason in ("manual","goal_paused"):
+            if g.pause_reason == "goal_paused" or (g.pause_reason=="manual" and not g.admin_member_id):
                 raise HTTPException(409,"会话已暂停，请先恢复")
             runs = await scheduler.update_speech_window(group_id, None)
             if runs is AUTO_FLUSH_ERROR:
@@ -892,11 +929,18 @@ def create_app(
         return {"ok":True, "wait_seconds":seconds}
 
     @app.post("/api/groups/{group_id}/typing")
-    async def typing_ping(group_id: str):
+    async def typing_ping(group_id: str, request: Request, body: dict | None = Body(default=None)):
         """Lightweight heartbeat: while the owner is typing, extend the auto-batch quiet window."""
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
-        scheduler.note_typing(group_id)
+        if body and "active" in body:
+            require_thread_access(request,group_id)
+            client = body.get("client")
+            if not isinstance(client,str) or not 1<=len(client)<=64 or type(body["active"]) is not bool:
+                raise HTTPException(422,"无效的输入状态")
+            scheduler.note_draft(group_id,client,body["active"])
+        else:
+            scheduler.note_typing(group_id)
         return {"ok": True}
 
     @app.post("/api/groups/{group_id}/dispatch-pending")
@@ -1415,6 +1459,10 @@ def create_app(
             raise HTTPException(404, "群聊不存在")
         _require_group_access(request, group_id, write=True)
 
+        if payload.expected_plan_mode is not None and payload.expected_plan_mode != group.plan_mode:
+            raise HTTPException(409, "会话模式已改变，请刷新后确认再发送")
+        if group.plan_mode and payload.sender_type != "human":
+            raise HTTPException(409, "计划模式不接受外部成员代发")
         if payload.reply_to_id is not None:
             parent = store.get_message(payload.reply_to_id)
             if not parent or parent.group_id != group_id:
@@ -1451,8 +1499,16 @@ def create_app(
         meta = {
             k: v
             for k, v in payload.metadata.items()
-            if k not in ("deferred_dispatch", "dispatched_at", "auto_dispatch")
+            if k not in ("deferred_dispatch", "dispatched_at", "auto_dispatch","plan_mode","channel","pause_admin","paused_reply")
         }
+        current = store.get_group(group_id)
+        if not current or current.plan_mode != group.plan_mode:
+            raise HTTPException(409, "会话模式已改变，请重新确认")
+        direct_admin = scheduler.pause_recipient(current, payload.sender_id, payload.sender_type, mentions, content)
+        if direct_admin:
+            meta["pause_admin"] = direct_admin
+        if group.plan_mode:
+            meta["plan_mode"] = True
         if defer:
             meta["deferred_dispatch"] = True
         if auto:
@@ -1557,6 +1613,8 @@ def create_app(
         if not msg:
             raise HTTPException(404, "消息不存在")
         _require_group_access(request, msg.group_id, write=True)
+        if msg.metadata.get("plan_mode") or msg.metadata.get("channel")=="plan":
+            raise HTTPException(409, "不能重跑历史计划，请重新发送指令")
         if msg.id <= store.context_floor(msg.group_id):
             raise HTTPException(409, "该消息属于旧上下文，请重新发送")
         runs = await scheduler.handle_new_message(msg, force_relay=True)
@@ -1600,6 +1658,9 @@ def create_app(
         old = store.get_run(run_id)
         if old is not None:
             _require_group_access(request, old.group_id, write=True)
+            require_work_mode(old.group_id)
+            if old.chain_id.startswith("plan-"):
+                raise HTTPException(409,"计划任务请在计划模式中重新提问")
             if old.trigger_msg_id and old.trigger_msg_id <= store.context_floor(old.group_id):
                 raise HTTPException(409, "该任务属于旧上下文，请重新发送")
         active_before = (
@@ -1629,6 +1690,7 @@ def create_app(
 
     @app.post("/api/groups/{group_id}/roundtable")
     async def start_roundtable(group_id: str, body: dict[str, Any] | None = None):
+        require_work_mode(group_id)
         if not store.get_group(group_id):
             raise HTTPException(404, "群聊不存在")
         payload = body or {}
@@ -1657,6 +1719,7 @@ def create_app(
 
     @app.post("/api/groups/{group_id}/summarize")
     async def summarize_group(group_id: str, body: dict[str, Any] | None = None):
+        require_work_mode(group_id)
         member_id = (body or {}).get("member_id")
         try:
             msg = await scheduler.summarize_group(group_id, member_id=member_id)

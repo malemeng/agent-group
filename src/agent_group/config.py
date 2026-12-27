@@ -178,4 +178,9 @@ def discover_qoder_cli_exe() -> str | None:
     user_bin = Path.home() / ".qoder-cn" / "bin" / "qoderclicn" / "qoderclicn.exe"
     if user_bin.is_file():
         return str(user_bin)
-    return None
+    # Prefer the CN client when both editions exist. Do not launch shell wrappers.
+    found = shutil.which("qodercli.exe" if os.name == "nt" else "qodercli")
+    if found:
+        return found
+    intl = Path.home() / ".qoder" / "bin" / "qodercli" / "qodercli.exe"
+    return str(intl) if intl.is_file() else None

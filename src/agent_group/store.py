@@ -126,6 +126,8 @@ CREATE TABLE IF NOT EXISTS groups (
     access_mode TEXT NOT NULL DEFAULT 'readonly',
     max_relay_hops INTEGER NOT NULL DEFAULT 6,
     relay_hop_offset INTEGER NOT NULL DEFAULT 0,
+    plan_mode INTEGER NOT NULL DEFAULT 0,
+    stall_minutes INTEGER NOT NULL DEFAULT 0,
     auto_extend_limit INTEGER NOT NULL DEFAULT 0,
     relay_extensions INTEGER NOT NULL DEFAULT 0,
     goal_extensions INTEGER NOT NULL DEFAULT 0,
@@ -196,6 +198,12 @@ CREATE TABLE IF NOT EXISTS group_members (
     PRIMARY KEY (group_id, member_id),
     FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
     FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE
+);
+
+-- Missing row means legacy group. A NULL member means deliberate dismissal.
+CREATE TABLE IF NOT EXISTS thread_admin_defaults (
+    root TEXT PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+    member_id TEXT REFERENCES members(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -358,8 +366,11 @@ class GroupStore:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
+        legacy_members = not self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_members'"
+        ).fetchone()
         self._conn.executescript(SCHEMA_SQL)
-        self._migrate_schema()
+        self._migrate_schema(legacy_members)
         self._repair_thread_names()
         self._conn.commit()
         self._redactor = None
@@ -386,7 +397,7 @@ class GroupStore:
             from .vault import fail_closed_redact
             return fail_closed_redact(value)
 
-    def _migrate_schema(self) -> None:
+    def _migrate_schema(self, legacy_members: bool = False) -> None:
         """Safely add columns introduced in newer schema versions and backfill FTS if needed."""
         migrations: dict[str, list[tuple[str, str]]] = {
             "groups": [
@@ -407,6 +418,8 @@ class GroupStore:
                 ("goal_nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("pending_action_json", "TEXT"),
                 ("admin_converged", "INTEGER NOT NULL DEFAULT 0"),
+                ("plan_mode", "INTEGER NOT NULL DEFAULT 0"),
+                ("stall_minutes", "INTEGER NOT NULL DEFAULT 0"),
                 ("auto_extend_limit", "INTEGER NOT NULL DEFAULT 0"),
                 ("relay_extensions", "INTEGER NOT NULL DEFAULT 0"),
                 ("goal_extensions", "INTEGER NOT NULL DEFAULT 0"),
@@ -457,8 +470,7 @@ class GroupStore:
             self._conn.execute("UPDATE members SET timeout_sec = 28800 WHERE timeout_sec = 180")
             self._conn.execute("PRAGMA user_version = 1")
 
-        # Safe migration: backfill group_members for any existing group with 0 rows
-        # so INNER JOIN isolation keeps legacy groups intact with all existing members.
+        # An empty roster is intentional once group_members exists.
         empty_groups = self._conn.execute(
             """
             SELECT g.id FROM groups g
@@ -467,7 +479,7 @@ class GroupStore:
             ) AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id=g.id AND c.root<>g.id)
             """
         ).fetchall()
-        if empty_groups:
+        if legacy_members and empty_groups:
             all_member_ids = [r["id"] for r in self._conn.execute("SELECT id FROM members").fetchall()]
             if all_member_ids:
                 now = utc_now()
@@ -878,6 +890,8 @@ class GroupStore:
             access_mode=access_mode,
             max_relay_hops=int(row["max_relay_hops"]),
             relay_hop_offset=int(row["relay_hop_offset"]),
+            plan_mode=bool(row["plan_mode"]),
+            stall_minutes=int(row["stall_minutes"]),
             auto_extend_limit=int(row["auto_extend_limit"]),
             relay_extensions=int(row["relay_extensions"]),
             goal_extensions=int(row["goal_extensions"]),
@@ -1091,15 +1105,46 @@ class GroupStore:
                     "pinned": bool(row and row["pinned"]), "archived": bool(row and row["archived"]),
                     "manual": bool(row and row["stage"] == 3)}
 
+    @staticmethod
+    def _thread_admin(conn: sqlite3.Connection, root: str) -> str | None:
+        """Resolve a new conversation's admin without changing any existing role."""
+        saved = conn.execute(
+            "SELECT member_id FROM thread_admin_defaults WHERE root=?", (root,)
+        ).fetchone()
+        if saved is not None:
+            candidate = saved["member_id"]
+        else:
+            parent = conn.execute("SELECT admin_member_id FROM groups WHERE id=?", (root,)).fetchone()
+            candidate = parent["admin_member_id"] if parent else None
+            if not candidate:
+                # Older builds stored appointments on the child only. Infer a
+                # default only if active siblings agree, never guess by recency.
+                rows = conn.execute(
+                    """SELECT DISTINCT g.admin_member_id FROM conversations c
+                       JOIN groups g ON g.id=c.id
+                       WHERE c.root=? AND c.id<>c.root AND c.archived=0
+                         AND g.admin_member_id IS NOT NULL LIMIT 2""", (root,)
+                ).fetchall()
+                candidate = rows[0][0] if len(rows) == 1 else None
+        if not candidate:
+            return None
+        eligible = conn.execute(
+            """SELECT m.id FROM group_members gm JOIN members m ON m.id=gm.member_id
+               WHERE gm.group_id=? AND gm.member_id=? AND m.adapter_type='cli_worker'
+               AND COALESCE(gm.enabled_override,m.enabled)=1""", (root,candidate)
+        ).fetchone()
+        return eligible[0] if eligible else None
+
     def create_thread(self, gid: str) -> str:
         tid = "thread-" + uuid.uuid4().hex
         now = utc_now()
         with self._tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             root = self.thread_info(gid)["root"]
-            cols = ",".join((*self._shared, "admin_member_id"))
-            if not conn.execute(f"""INSERT INTO groups(id,{cols},created_at,updated_at)
-                SELECT ?,{cols},?,? FROM groups WHERE id=?""", (tid,now,now,root)).rowcount:
+            cols = ",".join(self._shared)
+            admin = self._thread_admin(conn, root)
+            if not conn.execute(f"""INSERT INTO groups(id,{cols},admin_member_id,created_at,updated_at)
+                SELECT ?,{cols},?,?,? FROM groups WHERE id=?""", (tid,admin,now,now,root)).rowcount:
                 raise ValueError("找不到所属群聊")
             conn.execute("INSERT INTO conversations(id,root,title) VALUES(?,?,'新会话')", (tid,root))
         return tid
@@ -1243,6 +1288,7 @@ class GroupStore:
                 UPDATE groups
                 SET name=?, announcement=?, workspace_path=?, read_only=?, trigger_mode=?, access_mode=?,
                     max_relay_hops=?, paused=?, rp_mode=?, auto_extend_limit=COALESCE(?, auto_extend_limit),
+                    stall_minutes=COALESCE(?, stall_minutes),
                     paused_trigger_msg_id=CASE WHEN ? THEN NULL ELSE paused_trigger_msg_id END,
                     summary_upto_msg_id=CASE WHEN ? IS NULL OR summary=? THEN summary_upto_msg_id ELSE COALESCE((SELECT CAST(value AS INTEGER) FROM kv_settings WHERE key='context-floor:'||groups.id),0) END,
                     summary=COALESCE(?, summary),
@@ -1260,6 +1306,7 @@ class GroupStore:
                     1 if paused else 0,
                     rp_mode,
                     fields.get("auto_extend_limit"),
+                    fields.get("stall_minutes"),
                     clear_paused_trigger,
                     fields.get("summary"), summary, fields.get("summary"),
                     avatar_url,
@@ -1270,12 +1317,39 @@ class GroupStore:
                 ),
             )
             root = self.thread_info(group_id)["root"]
+            if "admin_member_id" in fields:
+                # Appointment/dismissal is explicit. A goal's temporary host,
+                # a mode change or updating unrelated settings must not override it.
+                conn.execute(
+                    """INSERT INTO thread_admin_defaults(root,member_id)
+                       VALUES (?,(SELECT member_id FROM group_members WHERE group_id=? AND member_id=?))
+                       ON CONFLICT(root) DO UPDATE SET member_id=excluded.member_id""",
+                    (root,root,admin_member_id),
+                )
             if any(k in fields for k in self._shared):
                 cols = ",".join(self._shared)
                 conn.execute(f"""UPDATE groups SET ({cols})=(SELECT {cols} FROM groups WHERE id=?)
                     WHERE id<>? AND (id=? OR id IN (SELECT id FROM conversations WHERE root=?))""",
                     (group_id,group_id,root,root))
         return self.get_group(group_id)
+
+    def set_plan_mode(self, gid: str, enabled: bool) -> Group:
+        # Independent from group-wide permissions; do not propagate to sibling threads.
+        with self._tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            group = self.get_group(gid)
+            if not group:
+                raise ValueError("会话不存在")
+            if group.plan_mode == enabled:
+                return group
+            if enabled and (group.paused or group.goal_status not in ("idle","done") or group.pending_action_json):
+                raise ValueError("请先解除暂停、结束当前目标或处理待确认操作")
+            if conn.execute("SELECT 1 FROM runs WHERE group_id=? AND status IN ('running','queued')", (gid,)).fetchone():
+                raise ValueError("会话仍有进行中的任务")
+            if conn.execute("SELECT 1 FROM messages WHERE "+self._DEFERRED_WHERE, (gid,)).fetchone():
+                raise ValueError("还有待派发消息，请先完成连发再切换模式")
+            conn.execute("UPDATE groups SET plan_mode=?,updated_at=? WHERE id=?", (int(enabled),utc_now(),gid))
+            return self.get_group(gid)
 
     def try_auto_extend(self, group: Group, *, goal: bool, next_hop: int) -> Group | None:
         """Spend at most one extension per observed cap, even across SQLite connections."""
@@ -1435,6 +1509,10 @@ class GroupStore:
             else existing.admin_member_id
         )
         with self._tx() as conn:
+            if next_admin != existing.admin_member_id:
+                root = self.thread_info(group_id)["root"]
+                conn.execute("INSERT OR IGNORE INTO thread_admin_defaults(root,member_id) VALUES (?,?)",
+                             (root, self._thread_admin(conn, root)))
             conn.execute(
                 """
                 UPDATE groups
@@ -1616,6 +1694,7 @@ class GroupStore:
             if conn.execute("SELECT 1 FROM conversations WHERE root=? AND id<>?", (group_id,group_id)).fetchone():
                 raise ValueError("请先处理此群下的其他会话（含归档）")
             conn.execute("DELETE FROM kv_settings WHERE key=?", ("context-floor:"+group_id,))
+            conn.execute("DELETE FROM kv_settings WHERE key=?", ("setting:speech-window:"+group_id,))
             cur = conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
             return cur.rowcount > 0
 
@@ -1641,6 +1720,8 @@ class GroupStore:
                 (group_id, member_id),
             )
             if cur.rowcount > 0:
+                conn.execute("UPDATE thread_admin_defaults SET member_id=NULL WHERE root=? AND member_id=?",
+                             (group_id,member_id))
                 conn.execute(
                     "UPDATE groups SET admin_member_id = NULL, updated_at = ? WHERE (id = ? OR id IN (SELECT id FROM conversations WHERE root=?)) AND admin_member_id = ?",
                     (utc_now(), group_id, group_id, member_id),
@@ -2068,19 +2149,28 @@ class GroupStore:
             group = conn.execute("SELECT * FROM groups WHERE id=?", (group_id,)).fetchone()
             if not group:
                 return [], False
+            view = self._row_to_group(group)
+            blocked = view.pause_reason in ("manual", "goal_paused")
+            args = (group_id,)
+            # Use exactly the same filter for SELECT and UPDATE. Never claim held
+            # worker requests or pre-upgrade backlog on a paused admin turn.
+            direct = view.pause_reason == "manual" and view.admin_member_id and not view.plan_mode
+            if direct:
+                clause += " AND sender_id='user' AND json_extract(metadata_json,'$.pause_admin')=?"
+                args = (group_id,view.admin_member_id)
+                blocked = False
             rows = conn.execute(
-                f"SELECT * FROM messages WHERE {clause} ORDER BY id",
-                (group_id,),
+                f"SELECT * FROM messages WHERE {clause} ORDER BY id", args,
             ).fetchall()
-            blocked = self._row_to_group(group).pause_reason in ("manual", "goal_paused")
             if not rows or blocked:
-                return self._hydrate_messages(conn, rows), blocked
-            self._begin_human_chain(conn, group_id)
+                return self._hydrate_messages(conn, rows), bool(blocked or direct)
+            if not direct:
+                self._begin_human_chain(conn, group_id)
             now = utc_now()
             conn.execute(
                 "UPDATE messages SET metadata_json=json_set(metadata_json, "
                 "'$.dispatched_at', ?) WHERE " + clause,
-                (now, group_id),
+                (now, *args),
             )
             return self._hydrate_messages(conn, rows), False
 
@@ -2952,6 +3042,9 @@ class GroupStore:
             "schema_version": 1,
             "exported_at": utc_now(),
             "group": group.model_dump(),
+            "context_floor": self.context_floor(group_id),
+            "speech_window": self.get_setting("speech-window:" + group_id),
+            "thread": self.thread_info(group_id),
             "members": [m.model_dump() for m in self.list_group_members(group_id)],
             "messages": safe_messages,
             "attachments": [self._export_attachment_dict(a) for a in safe_atts],
@@ -2968,6 +3061,13 @@ class GroupStore:
         raw_admin_mode = grp_raw.get("admin_mode")
         admin_mode: AdminMode = raw_admin_mode if raw_admin_mode in ("proactive", "light") else "proactive"
         safe_avatar_url = _is_safe_imported_avatar_url(grp_raw.get("avatar_url"))
+        roster = bundle.get("members", [])
+        if not isinstance(roster, list) or not all(isinstance(m, dict) for m in roster):
+            raise ValueError("成员列表格式错误")
+        ids = [m["id"] for m in roster if isinstance(m.get("id"), str) and self.get_member(m["id"])]
+        def option(key, choices):
+            value = grp_raw.get(key)
+            return value if type(value) is int and value in choices else 0
         group = self.create_group(
             GroupCreate(
                 name=f"{grp_raw.get('name', '导入的群聊')} (导入)",
@@ -2977,6 +3077,7 @@ class GroupStore:
                 access_mode=access_mode,
                 max_relay_hops=int(grp_raw.get("max_relay_hops") or 6),
                 rp_mode=grp_raw.get("rp_mode") or "light",
+                member_ids=ids if "members" in bundle else None,
                 avatar_url=safe_avatar_url,
                 admin_mode=admin_mode,
             ),
@@ -3007,7 +3108,8 @@ class GroupStore:
                 UPDATE groups
                 SET paused = ?, relay_hop_offset = ?,
                     active_goal = ?, goal_status = ?, goal_round = ?,
-                    goal_max_rounds = ?, goal_summary = ?
+                    goal_max_rounds = ?, goal_summary = ?,
+                    plan_mode=?, stall_minutes=?, auto_extend_limit=?, goal_extensions=?, relay_extensions=?
                 WHERE id = ?
                 """,
                 (
@@ -3018,14 +3120,17 @@ class GroupStore:
                     imp_goal_round,
                     imp_goal_max_rounds,
                     imp_goal_summary,
+                    int(grp_raw.get("plan_mode") is True), option("stall_minutes", (10,15,30,60)),
+                    option("auto_extend_limit", range(4)), option("goal_extensions", range(4)),
+                    option("relay_extensions", range(4)),
                     new_id,
                 ),
             )
 
         # Restore per-group overrides if members exist
-        for m in bundle.get("members", []):
+        for m in roster:
             mid = m.get("id")
-            if mid and self.get_member(mid):
+            if mid in ids:
                 self.update_group_member_override(
                     new_id,
                     mid,
@@ -3088,7 +3193,8 @@ class GroupStore:
                 attachment_ids=att_ids,
                 chain_id=msg.get("chain_id", f"imp-{uuid.uuid4().hex[:8]}"),
                 hop=int(msg.get("hop", 0)),
-                metadata=msg.get("metadata", {}),
+                metadata={k:v for k,v in (msg.get("metadata") or {}).items()
+                          if k not in ("auto_dispatch", "deferred_dispatch")},
                 created_at=msg.get("created_at"),
             )
             is_deleted = bool(msg.get("deleted"))
@@ -3104,4 +3210,29 @@ class GroupStore:
             if isinstance(msg.get("id"), int):
                 old_to_new_msg[msg["id"]] = created.id
 
+        # Restore boundaries against the new message IDs, never the source DB's IDs.
+        floor = bundle.get("context_floor")
+        if type(floor) is not int:
+            floor = max((m["id"] for m in bundle.get("messages", [])
+                         if type(m.get("id")) is int and m.get("sender_type") == "system"
+                         and m.get("content") == "已清空上下文 · 从这里开始新对话"), default=0)
+        def mapped(boundary):
+            return max((new for old,new in old_to_new_msg.items() if old <= boundary), default=0)
+        marker = mapped(floor)
+        summary_id = grp_raw.get("summary_upto_msg_id")
+        upto = mapped(summary_id) if type(summary_id) is int else 0
+        with self._tx() as conn:
+            if marker:
+                conn.execute("INSERT OR REPLACE INTO kv_settings(key,value) VALUES (?,?)",
+                             ("context-floor:" + new_id, str(marker)))
+            conn.execute("UPDATE groups SET summary_upto_msg_id=? WHERE id=?", (max(marker, upto), new_id))
+        seconds = bundle.get("speech_window")
+        if type(seconds) is int and seconds in (0,2,5,10,20,30):
+            self.set_setting("speech-window:" + new_id, seconds)
+        thread = bundle.get("thread")
+        if isinstance(thread, dict) and isinstance(thread.get("title"), str) and thread["title"].strip():
+            self.edit_thread(new_id, {"title": thread["title"].strip()[:60], "pinned": thread.get("pinned") is True})
+            if not thread.get("manual"):
+                with self._tx() as conn:
+                    conn.execute("UPDATE conversations SET stage=2 WHERE id=?", (new_id,))
         return self.get_group(new_id) or group

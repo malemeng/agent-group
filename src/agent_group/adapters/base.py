@@ -121,6 +121,7 @@ class RunRequest:
     cancel_event: asyncio.Event | None = None
     budget_report: dict[str, Any] | None = None
     on_argv_built: Callable[[], None] | None = None
+    ephemeral: bool = False  # Plan, control and compaction must not save a native session.
 
 
 _SAFE_CHILD_ENV = {

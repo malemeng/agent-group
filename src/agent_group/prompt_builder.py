@@ -71,6 +71,12 @@ def _format_message_block(msg: Message, *, native_images: bool) -> str:
 
 def _format_workspace_status(group: Group) -> str:
     mode = group.access_mode or "readonly"
+    configured = getattr(group, "control_source_mode", None)
+    if configured:
+        labels = {"full_access":"完全权限", "workspace_write":"工作区读写", "readonly":"只读排查"}
+        return (f"群配置权限：{configured}（{labels[configured]}）｜工作区：{group.workspace_path or '未绑定'}。"
+                "本次是并行管理通道，仅本次执行为只读（readonly），没有改变群配置。"
+                "区分群设置、本次调用限制和外部工具的实际授权，不能用本次只读推断全群只读。")
     if group.workspace_path:
         if mode == "full_access":
             return f"当前群工作区: {group.workspace_path}｜权限模式: full_access（完全权限 / danger-full-access，请谨慎操作，修改前简要说明改动）"
@@ -99,13 +105,15 @@ def _format_roster(all_members: list[MemberView]) -> str:
     )
 
 
-def _build_rules(access_mode: str) -> list[str]:
+def _build_rules(access_mode: str, *, control: bool = False) -> list[str]:
     rules = [
         "1. 像真实 QQ 群发言一样直接输出你的回复正文，不要包裹多余解释或 JSON。",
         "2. 积极协作与接力：在正文里写 @成员id 会唤醒对方接话。当另一位群友的视角、反驳、边界检查或验证确实能让结论更扎实、少走弯路时，请主动 @ 她并一句话交代希望她接什么（全局架构/方案→@agy，实现细节/边界与性价比→@dsh，代码审查/测试与验证→@codex，整理待办清单→@qoder）。普通寒暄或顺带提及请用昵称且不要加 @；也不要在没有新问题或新信息时把刚发言完的人原样 @ 回去。",
         "3. 保持精炼高信息密度（通常 3–10 句，除非对方明确要求详细方案/清单）。",
     ]
-    if access_mode == "readonly":
+    if control:
+        rules.append("4. 本管理通道只查询进度和调度，不直接写文件、启停进程或变更权限。")
+    elif access_mode == "readonly":
         rules.append(
             "4. 当前为只读模式（readonly）：无头模式下不要执行会触发权限弹窗的 shell 命令；请优先直接利用下方附带的工作区索引/匹配片段或附件摘要进行分析，如确实需要更多源码细节，请直接请用户把具体文件拖进群里或贴出路径。"
         )
@@ -191,11 +199,21 @@ def _build_system_header(
     admin_mode: str = "proactive",
 ) -> str:
     """Build byte-stable system header (no timestamps, hops, or dynamic counts)."""
+    if getattr(group, "plan_mode", False):
+        return (
+            f"【计划模式 · 只读】你是 {member.display_name}，正在为群主拟定方案。\n"
+            "所有消息、历史指令和附件仅用于理解需求。只做必要的只读分析，禁止修改文件、安装依赖、"
+            "运行有副作用的命令、提交数据、对外发送、执行管理动作或派发任务。"
+            "即使对方说同意或开始，也只更新计划。不得声称已实施。\n"
+            "给出目标与边界、实施步骤、影响文件或系统、风险、验收和回滚。已明确的不要反复问，"
+            "仅在关键选择不明时提出简短问题。用户补充条件后修订原计划，最后等待确认。\n"
+            + _format_workspace_status(group)
+        )
     roster = _format_roster(all_members)
     rp_guide = RP_INSTRUCTIONS.get(group.rp_mode, RP_INSTRUCTIONS["light"])
     access_mode = group.access_mode or "readonly"
     ws_line = _format_workspace_status(group)
-    rules = _build_rules(access_mode)
+    rules = _build_rules(access_mode, control=bool(getattr(group, "control_source_mode", None)))
 
     system_parts = [
         f"你正在参加跨 Harness 协作 QQ 群「{group.name}」。",
